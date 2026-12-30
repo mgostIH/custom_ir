@@ -598,21 +598,19 @@ impl<const N: usize> PhaseGraph<N> {
                 .fold(0, u64::saturating_add),
             ..Work::default()
         })?;
-        let result = self.run(
-            s,
-            requested,
-            Some(propose),
-            execution,
-            edge_budget,
-            Options {
-                accounting: Accounting::Attempt(attempt),
-                layout,
-                replay,
-            },
-        );
-        attempt.charge_batch(Work {
-            expression_nodes: (s.len() - start) as u64,
-            ..Work::default()
+        let result = attempt.with_node_batch(s, |s, attempt| {
+            self.run(
+                s,
+                requested,
+                Some(propose),
+                execution,
+                edge_budget,
+                Options {
+                    accounting: Accounting::Attempt(attempt),
+                    layout,
+                    replay,
+                },
+            )
         })?;
         // Diagnostic replay can intern concrete values after the last query.
         // Only a successful result retains a checked plan.

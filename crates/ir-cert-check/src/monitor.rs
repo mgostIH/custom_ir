@@ -183,6 +183,19 @@ impl<'a> Kernel<'a> {
         }
         Ok(values.pop().flatten().expect("reachable root"))
     }
+
+    fn evaluates_to(
+        &mut self,
+        root: ExprId,
+        assignment: &[(DeclId, ExprId)],
+        expected: ExprId,
+    ) -> Result<bool> {
+        let value = self.evaluate(root, assignment)?;
+        let expected = self.literal(expected)?;
+        // Borrowing a literal avoids allocating it, not scanning its bytes.
+        self.budget.charge(value.little_endian().len(), self.at)?;
+        Ok(value.as_ref() == expected)
+    }
 }
 
 pub(crate) fn initial(k: &mut Kernel<'_>, p: &Procedure) -> Result<()> {
@@ -268,9 +281,7 @@ pub(crate) fn advance(
         let x = p.entry.memory[i];
         if !p.cells[i].read
             || k.width(step.next)? != k.width(point.state)?
-            || k.evaluate(r.step, &[(r.state, point.state), (r.byte, x)])?
-                .as_ref()
-                != k.literal(step.next)?
+            || !k.evaluates_to(r.step, &[(r.state, point.state), (r.byte, x)], step.next)?
         {
             return Err(k.at.invalid("monitor step equation"));
         }
@@ -298,7 +309,7 @@ pub(crate) fn terminal(
         return k.equal(actual, point.state, proof, facts);
     }
     if proof != Evidence::Direct
-        || k.evaluate(r.observe, &[(r.state, point.state)])?.as_ref() != k.literal(actual)?
+        || !k.evaluates_to(r.observe, &[(r.state, point.state)], actual)?
     {
         return Err(k.at.invalid("monitor observation"));
     }

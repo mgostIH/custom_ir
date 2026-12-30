@@ -36,15 +36,18 @@ pub fn counterexample(
     budget: &mut AttemptBudget,
     assertion: Term,
 ) -> Result<Option<Model>, Error> {
-    lemma::clean(s)?;
+    let site = || super::QuerySite {
+        kind: super::QueryKind::W6Structure,
+        ..super::QuerySite::default()
+    };
+    lemma::clean(s).inspect_err(|e| super::telemetry::refused(e, site))?;
     expect(s, assertion, Sort::Bool)?;
     let before = s.len();
     let bad = s.not(assertion);
-    charge_nodes(s, budget, before)?;
-    let before = s.len();
-    super::telemetry::kind(super::QueryKind::W6Structure);
-    let result = budget.query(s, &[bad]);
-    charge_nodes(s, budget, before)?;
+    charge_nodes(s, budget, before).inspect_err(|e| super::telemetry::refused(e, site))?;
+    super::telemetry::site(site);
+    let result = budget.with_node_batch(s, |s, budget| budget.query(s, &[bad]))?;
+    lemma::reserve(s, budget, 0)?;
     match result? {
         SolveResult::Unsat(_) => Ok(None),
         SolveResult::Sat(model) => Ok(Some(model)),

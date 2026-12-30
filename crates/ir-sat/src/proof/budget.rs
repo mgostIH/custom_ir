@@ -130,6 +130,21 @@ pub(super) fn check_limited(
     saved.solver.check_sat_assuming(roots)
 }
 
+/// Solver nodes survive unwinding, including a panic in a telemetry sink.
+/// Account the batch exactly once without changing the mid-batch allowance.
+struct NodeBatch<'a> {
+    solver: &'a mut Solver,
+    attempt: &'a mut AttemptBudget,
+    start: usize,
+}
+
+impl Drop for NodeBatch<'_> {
+    fn drop(&mut self) {
+        let spent = &mut self.attempt.spent.expression_nodes;
+        *spent = spent.saturating_add(self.solver.len().saturating_sub(self.start) as u64);
+    }
+}
+
 struct Retained<'a> {
     budget: &'a mut AttemptBudget,
     prior: u64,
@@ -231,6 +246,22 @@ impl AttemptBudget {
     pub fn charge_batch(&mut self, work: Work) -> Result<(), Exhaustion> {
         self.spent = self.spent.add(work);
         self.check(self.spent)
+    }
+
+    pub(super) fn with_node_batch<T>(
+        &mut self,
+        s: &mut Solver,
+        run: impl FnOnce(&mut Solver, &mut Self) -> T,
+    ) -> Result<T, Exhaustion> {
+        let batch = NodeBatch {
+            start: s.len(),
+            solver: s,
+            attempt: self,
+        };
+        let result = run(batch.solver, batch.attempt);
+        drop(batch);
+        self.check(self.spent)?;
+        Ok(result)
     }
 
     pub(super) fn reserve_nodes(&mut self, live: usize, count: usize) -> Result<(), Exhaustion> {

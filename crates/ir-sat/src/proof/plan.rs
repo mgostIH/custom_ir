@@ -18,16 +18,20 @@ pub struct SourceId {
     pub image_namespace: u32,
     pub entry: ir_core::provenance::Address,
     pub original: [u8; 32],
+    /// Full versioned SubjectKey, including mapped permissions and linkage.
+    pub subject: [u8; 32],
     pub image: Option<[u8; 32]>,
     pub abi: [u8; 32],
 }
 
 impl SourceId {
     pub fn new(program: &crate::receipt::Program, image_namespace: u32) -> Self {
+        let (original, subject) = super::SubjectKey::source_keys(program);
         Self {
             image_namespace,
             entry: program.entry(),
-            original: *crate::receipt::ir_key(program.original().function()).bytes(),
+            original,
+            subject,
             image: match program.origin() {
                 crate::receipt::Origin::Machine(body) => Some(*body.image.bytes()),
                 crate::receipt::Origin::SuppliedIr { .. } => None,
@@ -321,14 +325,23 @@ impl RawObligationPlan {
         expression: ExprId,
     ) -> Result<PremiseOccurrenceId, Error> {
         self.condition(context, expression)?;
+        Ok(self.push_premise(context, expression, None))
+    }
+
+    fn push_premise(
+        &mut self,
+        context: ContextId,
+        expression: ExprId,
+        instance: Option<RawInstance>,
+    ) -> PremiseOccurrenceId {
         let id = PremiseOccurrenceId(context.arena, self.premises.len());
         self.premises.push(RawPremise {
             id,
             context,
             expression,
-            instance: None,
+            instance,
         });
-        Ok(id)
+        id
     }
 
     pub fn instance(
@@ -341,12 +354,15 @@ impl RawObligationPlan {
             body,
             value,
         } = instance;
+        if self.arena.expressions().sort(body)? != RawSort::Bool {
+            return Err(Error::InvalidTerm);
+        }
         self.arena.visible(context, &[body], Some(binder))?;
         self.arena.visible(context, &[value], None)?;
+        // Instantiation checks the replacement sort before rebuilding. A
+        // sort-preserving substitution of ground terms cannot escape scope.
         let expression = self.arena.instantiate(binder, body, value)?;
-        let id = self.premise(context, expression)?;
-        self.premises[id.index()].instance = Some(instance);
-        Ok(id)
+        Ok(self.push_premise(context, expression, Some(instance)))
     }
 
     fn goal(&self, id: ObligationId, context: ContextId) -> Result<&RawGoal, Error> {
@@ -381,16 +397,23 @@ impl RawObligationPlan {
         purpose: QueryPurpose,
     ) -> Result<QueryId, Error> {
         self.arena.visible(context, fixed, None)?;
+        for &root in fixed {
+            if self.arena.expressions().sort(root)? != RawSort::Bool {
+                return Err(Error::InvalidTerm);
+            }
+        }
         if !premises.is_sorted_by(|a, b| a.index() < b.index()) {
             return Err(Error::InvalidContext);
         }
-        let mut assumptions = Vec::with_capacity(premises.len() + 1);
+        let extra = usize::from(!matches!(purpose, QueryPurpose::Conjunction));
+        let mut roots = Vec::with_capacity(fixed.len() + premises.len() + extra);
+        roots.extend_from_slice(fixed);
         for &id in premises {
             let p = self.premises.get(id.index()).ok_or(Error::InvalidContext)?;
             if p.id != id || !self.arena.contexts().contains(p.context, context) {
                 return Err(Error::InvalidContext);
             }
-            assumptions.push(p.expression);
+            roots.push(p.expression);
         }
         match &purpose {
             QueryPurpose::Conjunction => (),
@@ -399,30 +422,37 @@ impl RawObligationPlan {
                 if goal.role != RawRole::Witness(*kind) {
                     return Err(Error::InvalidTerm);
                 }
-                assumptions.push(goal.assertion);
+                roots.push(goal.assertion);
             }
             QueryPurpose::RejectAny(ids) => {
                 if !ids.is_sorted_by(|a, b| a.index() < b.index()) {
                     return Err(Error::InvalidContext);
                 }
-                let mut bad = None;
+                // A late bad slot must not leave an interned prefix behind.
                 for &id in ids {
-                    let goal = self.goal(id, context)?;
-                    if goal.role != RawRole::Violation {
+                    if self.goal(id, context)?.role != RawRole::Violation {
                         return Err(Error::InvalidTerm);
                     }
-                    let assertion = goal.assertion;
+                }
+                let mut bad = None;
+                for &id in ids {
+                    let assertion = self.obligations[id.index()].goal.assertion;
                     bad = Some(if let Some(prev) = bad {
                         self.arena.apply(RawOp::Or, &[prev, assertion])?
                     } else {
                         assertion
                     });
                 }
-                assumptions.push(bad.unwrap_or_else(|| self.arena.boolean(false)));
+                roots.push(bad.unwrap_or_else(|| self.arena.boolean(false)));
             }
         }
-        let mut plan = QueryPlan::capture(self.arena.expressions(), fixed, &assumptions)?;
-        plan.purpose = purpose;
+        // Fixed roots were checked above; premises and goals are scoped
+        // ground Booleans by construction. No fallible pass after interning.
+        let plan = QueryPlan {
+            roots: roots.into_boxed_slice(),
+            temporary_start: fixed.len(),
+            purpose,
+        };
         let id = QueryId(context.arena, self.queries.len());
         self.queries.push(RawQuery {
             id,

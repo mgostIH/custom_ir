@@ -526,6 +526,65 @@ fn symbolic_wide_seed_machine_carry_and_observation_are_exact() {
 }
 
 #[test]
+fn borrowed_monitor_roots_pay_for_each_wide_comparison() {
+    fn cost(width: u16, steps: usize, literal_observation: bool) -> usize {
+        let mut a = raw();
+        let zero = |a: &mut Artifact| {
+            let bytes = vec![0; usize::from(width).div_ceil(8)];
+            let value = CheckedBitVector::new(nz(width), bytes).expect("word");
+            expr(a, bv(width), Op::Bits(value), &[])
+        };
+        let initial = zero(&mut a);
+        let other = zero(&mut a);
+        let (state, x) = var(&mut a, width, Ownership::Mutable);
+        let (byte, _) = var(&mut a, 8, Ownership::Mutable);
+        let octet = bits(&mut a, 8, 0);
+        let entry = Environment {
+            regs: vec![initial],
+            memory: vec![octet; steps],
+            monitor: Some(Point {
+                cursor: 0,
+                state: initial,
+            }),
+            ..Environment::default()
+        };
+        let mut p = procedure(
+            vec![block(vec![], Terminator::Return(vec![]))],
+            entry.clone(),
+        );
+        p.cells = cells(100, steps, false);
+        p.reference = Some(Reference {
+            base: 100,
+            length: steps as u32,
+            initial,
+            state,
+            byte,
+            step: x,
+            observe: if literal_observation { other } else { x },
+            result: 0,
+        });
+        let mut end = exit(1);
+        end.consume = (0..steps)
+            .map(|i| Consumption {
+                address: 100 + i as u64,
+                next: if i % 2 == 0 { other } else { initial },
+            })
+            .collect();
+        add(&mut a, p, vec![phase(0, entry, octet, &[], vec![end])]);
+        let checked = verify_v3(&v3(a, &[0])).expect("unchanged state");
+        let budget = checked.budget();
+        // Wire work includes the variable-length statement size prefix.
+        budget.work() - budget.certificate_bytes()
+    }
+
+    // Subtract the same-width baseline to isolate repeated comparisons.
+    let extra_steps = |w| cost(w, 4, false) - cost(w, 0, false);
+    let extra_observation = |w| cost(w, 0, true) as isize - cost(w, 0, false) as isize;
+    assert_eq!(extra_steps(u16::MAX) - extra_steps(8), 4 * (8192 - 1));
+    assert_eq!(extra_observation(u16::MAX) - extra_observation(8), 8192 - 1);
+}
+
+#[test]
 fn symbolic_refutation_regenerates_cnf_and_aggregates_embedded_slr1() {
     let mut t = raw();
     let x = expr(&mut t, Sort::Bool, Op::Bool(true), &[]);

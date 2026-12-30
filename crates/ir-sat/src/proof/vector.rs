@@ -14,6 +14,11 @@ pub(crate) fn check_counterexample(
     budget: &mut AttemptBudget,
     bad: Term,
 ) -> Result<sat_smt::SolveResult, Exhaustion> {
+    super::telemetry::site(|| super::QuerySite {
+        kind: super::QueryKind::RejectAny,
+        label: Some("vector counterexample".into()),
+        ..super::QuerySite::default()
+    });
     budget.query(s, &[bad])
 }
 

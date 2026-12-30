@@ -3,7 +3,7 @@
 
 use super::{
     Clauses, ContextArena, Error, EvidenceKind, Goal, LiveExpr, Obligation, ObligationId,
-    ObligationPlan, Origin, QueryPlan, QueryPurpose, Universal, WitnessKind, Work,
+    ObligationPlan, Origin, QueryPlan, QueryPurpose, Universal, WitnessKind,
     check::Accounting,
     logic::{self, Candidate, DomainQuery},
     segment::boolean,
@@ -237,9 +237,8 @@ impl ContractPlan {
                     .sum::<usize>()
         };
         accounting.with_retained(bytes, |mut accounting| {
-            let start = s.len();
             if let Accounting::Attempt(attempt) = &mut accounting {
-                attempt.reserve_nodes(start, 0)?;
+                attempt.reserve_nodes(s.len(), 0)?;
             }
             let mut evidence = CheckedInhabitation {
                 seed: self.inhabitation,
@@ -249,15 +248,19 @@ impl ContractPlan {
                     queries: Vec::with_capacity(count),
                 },
             };
-            let result = self.discharge(s, &mut accounting, scope, proposal, &mut evidence);
-            if let Accounting::Attempt(attempt) = &mut accounting {
-                attempt.charge_batch(Work {
-                    expression_nodes: (s.len() - start) as u64,
-                    ..Work::default()
-                })?;
-                attempt.reserve_nodes(s.len(), 0)?;
-            }
-            let required = result?;
+            let discharge = |s: &mut Solver, accounting: &mut Accounting<'_>| {
+                self.discharge(s, accounting, scope, proposal, &mut evidence)
+            };
+            let required = match &mut accounting {
+                Accounting::SolverLifetime(_) => discharge(s, &mut accounting),
+                Accounting::Attempt(attempt) => {
+                    let result = attempt.with_node_batch(s, |s, attempt| {
+                        discharge(s, &mut Accounting::Attempt(attempt))
+                    })?;
+                    attempt.reserve_nodes(s.len(), 0)?;
+                    result
+                }
+            }?;
             debug_assert_eq!(evidence.plan.storage_bytes(), bytes());
             Ok((induct(s, accounting)?, required, evidence))
         })

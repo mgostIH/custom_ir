@@ -67,6 +67,74 @@ impl SubjectKey {
     pub fn entry(&self) -> Address {
         self.origin.entry()
     }
+
+    /// The IR key alone omits the executable mapping and call bindings.
+    /// Hash the same subject bytes used in the ordered problem identity.
+    pub(super) fn source_keys(program: &Program) -> ([u8; 32], [u8; 32]) {
+        let subject = Self::new(program);
+        let mut hash = arch_common::sha256::Sha256::new();
+        hash.update(b"ir-sat/source\0");
+        hash.update(&SPINE_VERSION.to_le_bytes());
+        subject.encode(|bytes| hash.update(bytes));
+        (*subject.original.bytes(), hash.finish())
+    }
+
+    fn encode(&self, mut write: impl FnMut(&[u8])) {
+        fn address(write: &mut impl FnMut(&[u8]), at: Address) {
+            write(&at.context.0.to_le_bytes());
+            write(&at.pc.to_le_bytes());
+        }
+        write(self.original.bytes());
+        address(&mut write, self.entry());
+        write(&[match self.isa {
+            receipt::MachineKind::X86SysVElf64 => 0,
+            receipt::MachineKind::X86Win64Pe32Plus => 1,
+            receipt::MachineKind::GbaAapcs => 2,
+            receipt::MachineKind::MipsO32N64 => 3,
+        }]);
+        write(self.abi.bytes());
+        write(&[self.specialized.into()]);
+        match &self.origin {
+            receipt::Origin::SuppliedIr { source, .. } => {
+                write(&[0]);
+                write(source.bytes());
+            }
+            receipt::Origin::Machine(m) => {
+                write(&[
+                    1,
+                    m.policy.canonical_memory.into(),
+                    m.policy.canonical_control_targets.into(),
+                    m.policy.default_mxcsr.into(),
+                ]);
+                write(m.image.bytes());
+                write(m.mapping.bytes());
+                write(m.bytes.bytes());
+                write(&(m.extents.len() as u64).to_le_bytes());
+                for extent in &m.extents {
+                    address(&mut write, extent.start);
+                    write(&extent.bytes.get().to_le_bytes());
+                }
+            }
+        }
+        write(&(self.calls.len() as u64).to_le_bytes());
+        for call in &self.calls {
+            write(&call.site.0.to_le_bytes());
+            address(&mut write, call.source);
+            address(&mut write, call.resume);
+            write(&[call.direct.is_some().into()]);
+            if let Some((target, original)) = call.direct {
+                address(&mut write, target);
+                write(&[original.is_some().into()]);
+                if let Some(at) = original {
+                    address(&mut write, at);
+                }
+            }
+        }
+        write(&(self.returns.len() as u64).to_le_bytes());
+        for block in &self.returns {
+            write(&block.0.to_le_bytes());
+        }
+    }
 }
 
 /// Live replay binds both the v5 observation/premises and restrictions on
@@ -163,10 +231,6 @@ impl ProblemKey {
     /// V2: little-endian integers, u64 sequence lengths, full 32-byte
     /// component keys. Sets/maps are in key order. No process-local IDs.
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        fn address(out: &mut Vec<u8>, at: Address) {
-            out.extend(at.context.0.to_le_bytes());
-            out.extend(at.pc.to_le_bytes());
-        }
         fn count(out: &mut Vec<u8>, n: usize) {
             out.extend((n as u64).to_le_bytes());
         }
@@ -174,56 +238,7 @@ impl ProblemKey {
         out.extend(SPINE_VERSION.to_le_bytes());
         count(&mut out, self.subjects.len());
         for subject in &self.subjects {
-            out.extend(subject.original.bytes());
-            address(&mut out, subject.entry());
-            out.push(match subject.isa {
-                receipt::MachineKind::X86SysVElf64 => 0,
-                receipt::MachineKind::X86Win64Pe32Plus => 1,
-                receipt::MachineKind::GbaAapcs => 2,
-                receipt::MachineKind::MipsO32N64 => 3,
-            });
-            out.extend(subject.abi.bytes());
-            out.push(subject.specialized.into());
-            match &subject.origin {
-                receipt::Origin::SuppliedIr { source, .. } => {
-                    out.push(0);
-                    out.extend(source.bytes());
-                }
-                receipt::Origin::Machine(m) => {
-                    out.extend([
-                        1,
-                        m.policy.canonical_memory.into(),
-                        m.policy.canonical_control_targets.into(),
-                        m.policy.default_mxcsr.into(),
-                    ]);
-                    out.extend(m.image.bytes());
-                    out.extend(m.mapping.bytes());
-                    out.extend(m.bytes.bytes());
-                    count(&mut out, m.extents.len());
-                    for extent in &m.extents {
-                        address(&mut out, extent.start);
-                        out.extend(extent.bytes.get().to_le_bytes());
-                    }
-                }
-            }
-            count(&mut out, subject.calls.len());
-            for call in &subject.calls {
-                out.extend(call.site.0.to_le_bytes());
-                address(&mut out, call.source);
-                address(&mut out, call.resume);
-                out.push(call.direct.is_some().into());
-                if let Some((target, original)) = call.direct {
-                    address(&mut out, target);
-                    out.push(original.is_some().into());
-                    if let Some(at) = original {
-                        address(&mut out, at);
-                    }
-                }
-            }
-            count(&mut out, subject.returns.len());
-            for block in &subject.returns {
-                out.extend(block.0.to_le_bytes());
-            }
+            subject.encode(|bytes| out.extend_from_slice(bytes));
         }
         out.extend(self.input_relation.domain.bytes());
         count(&mut out, self.input_relation.relation.len());

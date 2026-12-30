@@ -155,8 +155,8 @@ mod driver {
     use ir_image::elf;
     use ir_sat::{
         proof::{
-            AttemptBudget, Error, Exhaustion, Judgment, Peaks, RawExprArena, RawKind, RawOp,
-            Solver, Work,
+            AttemptBudget, Error, Exhaustion, Judgment, Peaks, QueryKind, QueryOutcome, QueryRun,
+            RawExprArena, RawKind, RawOp, Solver, Work, with_query_telemetry,
             w6_sequence::{
                 CheckedSequence, ComparePoints, Counterexample, LEFT, Outcome, OutputRegionId,
                 RETURN_PC, RIGHT, Reduction, SP, Sequence, Violation, check,
@@ -682,12 +682,20 @@ mod driver {
             live_nodes: u64::MAX,
             retained_bytes: 0,
         });
-        assert!(matches!(
-            check(&scalar, Sequence::Prefix { n: 1 }, &mut no_storage),
-            Err(Error::Resource(Exhaustion::BudgetExceeded(
-                "retained_bytes"
-            )))
-        ));
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let output = events.clone();
+        let refused = with_query_telemetry(
+            QueryRun::Proof,
+            move |event| output.borrow_mut().push(event.clone()),
+            || check(&scalar, Sequence::Prefix { n: 1 }, &mut no_storage),
+        );
+        let reason = Exhaustion::BudgetExceeded("retained_bytes");
+        assert!(matches!(refused, Err(Error::Resource(e)) if e == reason));
+        let events = events.borrow();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].site.kind, QueryKind::W6Sequence);
+        assert_eq!(events[0].outcome, QueryOutcome::Exhausted(reason));
+        assert_eq!(events[0].solver, None);
         // UD2 lifts to both Op::Trap and TrapExit. The first fault ends the path.
         let entry = scalar.entry();
         let trap = Program::lift(

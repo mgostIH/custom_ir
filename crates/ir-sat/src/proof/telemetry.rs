@@ -189,9 +189,11 @@ pub(super) fn observe(
     roots: usize,
     check: impl FnOnce(&mut Solver) -> Result<SolveResult, Exhaustion>,
 ) -> Result<SolveResult, Exhaustion> {
-    if SESSION.with_borrow(Option::is_none) {
+    // Consume this query's metadata before any fallible solver code. A
+    // caller may catch an unwind and issue another check in this session.
+    let Some(site) = SESSION.with_borrow_mut(|s| s.as_mut().map(|s| s.site.take())) else {
         return check(s);
-    }
+    };
     let before = Work::solver(s);
     let terms = s.len();
     let checks = s.stats().checks;
@@ -206,6 +208,39 @@ pub(super) fn observe(
         Ok(SolveResult::Unknown(reason)) => QueryOutcome::Unknown(reason.clone()),
         Err(reason) => QueryOutcome::Exhausted(*reason),
     };
+    emit(
+        site.unwrap_or_default(),
+        roots + s.assertions().len(),
+        outcome,
+        work,
+        solver,
+    );
+    result
+}
+
+/// A well-typed query was refused while preparing its roots, before the
+/// solver boundary. No solver work or previous check's gauges belong to it.
+pub(super) fn refused(error: &super::Error, build: impl FnOnce() -> QuerySite) {
+    if SESSION.with_borrow(Option::is_none) {
+        return;
+    }
+    let outcome = if let super::Error::Resource(reason) = error {
+        QueryOutcome::Exhausted(*reason)
+    } else if let super::Error::Solver(reason) = error {
+        QueryOutcome::Unknown(reason.clone())
+    } else {
+        return;
+    };
+    emit(build(), 1, outcome, Work::default(), None);
+}
+
+fn emit(
+    site: QuerySite,
+    original_roots: usize,
+    outcome: QueryOutcome,
+    work: Work,
+    solver: Option<CheckTelemetry>,
+) {
     // The sink itself is outside observation. A callback can start a nested
     // session without recursively reporting into the current one.
     let mut session = SESSION.take().expect("active observer");
@@ -213,8 +248,8 @@ pub(super) fn observe(
         id: QueryId(0, session.next),
         run: session.run,
         source: session.source,
-        site: session.site.take().unwrap_or_default(),
-        original_roots: roots + s.assertions().len(),
+        site,
+        original_roots,
         outcome,
         work,
         solver,
@@ -222,5 +257,32 @@ pub(super) fn observe(
     session.next += 1;
     let restore = Restore(Some(session));
     (restore.0.as_ref().expect("saved observer").sink)(&record);
-    result
+}
+
+#[test]
+fn caught_check_panic_consumes_its_site() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut s = Solver::new();
+    let mut attempt = super::lemma::unlimited();
+    let records = Rc::new(RefCell::new(Vec::new()));
+    let output = Rc::clone(&records);
+    with_query_telemetry(
+        QueryRun::Proof,
+        move |record| output.borrow_mut().push(record.site.clone()),
+        || {
+            kind(QueryKind::Seed);
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                observe(&mut s, 1, |_| panic!("abandoned check"))
+            }));
+            assert!(panic.is_err());
+            let yes = s.tt();
+            attempt.query(&mut s, &[yes]).expect("unannotated check");
+            super::vector::check_counterexample(&mut s, &mut attempt, yes).expect("vector check");
+        },
+    );
+    let records = records.borrow();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0], QuerySite::default());
+    assert_eq!(records[1].kind, QueryKind::RejectAny);
+    assert_eq!(records[1].label.as_deref(), Some("vector counterexample"));
 }
