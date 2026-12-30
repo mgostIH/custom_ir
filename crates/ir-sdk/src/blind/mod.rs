@@ -226,6 +226,212 @@ mod tests {
         assert_eq!(summary.modular_linear_left, Some(true));
         assert_eq!(summary.modular_linear_right, Some(true));
         assert_eq!(summary.affine_fit_matched, Some(true));
+
+        // Trapping/failed Arm C probes must never fabricate affine_fit_matched: Some(true).
+        let trap_fn = parse(
+            "fn @trap_synth() -> () { entry:
+                %in:bv64 = read_reg[7,bv64]
+                %len:bv64 = read_reg[6,bv64]
+                %out:bv64 = read_reg[2,bv64]
+                trap_exit[unimplemented]
+            }",
+        )
+        .expect("valid trap IR");
+        let trap_input = StageInput {
+            spec: &spec,
+            functions: [&trap_fn, &trap_fn],
+            domain,
+            ranges: [&[], &[]],
+            placement,
+        };
+        let (trap_summary, trap_wit, trap_stats, _) = run_arm_c_probes(&trap_input, deadline, 30);
+        assert!(trap_wit.is_none());
+        assert_eq!(trap_summary.affine_fit_matched, None);
+        assert!(trap_stats.inconclusive_replays > 0);
+        assert!(trap_stats.membership_queries >= 3);
+
+        // Tight budget (remaining_work = 12) must not fabricate affine_fit_matched when basis misses.
+        let (short_summary, _, _, short_timed_out) = run_arm_c_probes(&input, deadline, 12);
+        assert!(short_timed_out);
+        assert_eq!(short_summary.affine_fit_matched, None);
+    }
+
+    #[test]
+    fn budget_exhaustion_cache_dir_and_hook_scope_are_enforced() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ir-sdk-blind-guards-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        // Same looping stripped ELF64.
+        let code = [
+            0x31, 0xc0, 0x48, 0x85, 0xf6, 0x74, 0x0a, 0x32, 0x07, 0x48, 0xff, 0xc7, 0x48, 0xff,
+            0xce, 0xeb, 0xf1, 0xc3,
+        ];
+        let (elf, entry) = minimal_stripped_elf64(&code);
+        let ref_path = dir.join("ref.elf");
+        let cand_path = dir.join("cand.elf");
+        fs::write(&ref_path, &elf).expect("write ref");
+        fs::write(&cand_path, &elf).expect("write cand");
+
+        // 1. remaining_work exhausted stops before Arm B/C/hook.
+        struct PanicIfCalledHook(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl BlindEngineHook for PanicIfCalledHook {
+            fn run(&mut self, _: &BlindHookContext<'_>) -> BlindHookResult {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                panic!("hook must not be called when work budget is exhausted");
+            }
+        }
+        let tight_spec = BlindTaskSpec::from_cli(BlindCliArgs {
+            ref_path: ref_path.clone(),
+            ref_entry: Some(entry),
+            cand_path: cand_path.clone(),
+            cand_entry: Some(entry),
+            min_len: 0,
+            max_len: None,
+            abi: SUPPORTED_ABI.to_owned(),
+            max_wall_s: 15.0,
+            max_work_units: 1,
+            cache_dir: Some(dir.join("cache_tight")),
+        })
+        .expect("tight spec");
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut guard_hook = PanicIfCalledHook(std::sync::Arc::clone(&called));
+        let sub_tight = run_blind_equiv_with_hook(&tight_spec, BlindArm::D, Some(&mut guard_hook));
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(sub_tight.claimed_outcome, BlindOutcome::Incomplete);
+        assert_eq!(
+            sub_tight.incomplete_reason,
+            Some(IncompleteReason::SolverBudget)
+        );
+        assert_eq!(sub_tight.first_failed_milestone.as_deref(), Some("probe"));
+
+        // Zero budget passed directly to Arm A / Arm B does not clamp upward.
+        let domain = DisjointIoDomain::new(0, Some(4)).expect("domain");
+        let placement = select_placement(domain, [&[], &[]]).expect("placement");
+        let noop_fn = synth_io_fn("");
+        let stage_in = StageInput {
+            spec: &tight_spec,
+            functions: [&noop_fn, &noop_fn],
+            domain,
+            ranges: [&[], &[]],
+            placement,
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let (zero_a, zero_stats) = run_arm_a_core(&stage_in, deadline, 0);
+        assert_eq!(zero_stats.work_units, 0);
+        assert!(matches!(
+            zero_a,
+            arms_abc::StageOutcome::Incomplete {
+                reason: IncompleteReason::SolverBudget,
+                ..
+            }
+        ));
+        let trans = analyze_pair_transitions([&noop_fn, &noop_fn]).expect("trans");
+        let (zero_b, zero_b_stats) = run_arm_b_core(&stage_in, &trans, None, deadline, 0);
+        assert_eq!(zero_b_stats.work_units, 0);
+        assert!(matches!(
+            zero_b,
+            arms_abc::StageOutcome::Incomplete {
+                reason: IncompleteReason::SolverBudget,
+                ..
+            }
+        ));
+
+        // 2. cache_dir == None refuses emitting LiveTheoremOnly or PortableTheorem.
+        let no_cache_spec = BlindTaskSpec::from_cli(BlindCliArgs {
+            ref_path: ref_path.clone(),
+            ref_entry: Some(entry),
+            cand_path: cand_path.clone(),
+            cand_entry: Some(entry),
+            min_len: 0,
+            max_len: None,
+            abi: SUPPORTED_ABI.to_owned(),
+            max_wall_s: 15.0,
+            max_work_units: 2_000,
+            cache_dir: None,
+        })
+        .expect("no cache spec");
+        struct PositiveHook(TheoremScope, bool);
+        impl BlindEngineHook for PositiveHook {
+            fn run(&mut self, _: &BlindHookContext<'_>) -> BlindHookResult {
+                let outcome = if self.1 {
+                    BlindHookOutcome::PortableTheorem {
+                        theorem_scope: self.0,
+                        certificate_bytes: b"cert".to_vec(),
+                        notes: "portable".to_owned(),
+                    }
+                } else {
+                    BlindHookOutcome::LiveTheoremOnly {
+                        theorem_scope: self.0,
+                        evidence_bytes: b"live".to_vec(),
+                        notes: "live".to_owned(),
+                    }
+                };
+                BlindHookResult {
+                    outcome,
+                    extra_milestones: Vec::new(),
+                    extra_membership_queries: 0,
+                    extra_sat_gates: 0,
+                    extra_cdcl_ticks: 0,
+                    extra_checker_work: 0,
+                    extra_inconclusive_replays: 0,
+                    extra_unsupported_replays: 0,
+                    extra_budget_exhausted_replays: 0,
+                    extra_out_of_domain_models: 0,
+                }
+            }
+        }
+        for portable in [false, true] {
+            let mut h = PositiveHook(TheoremScope::PortableMachine, portable);
+            let sub = run_blind_equiv_with_hook(&no_cache_spec, BlindArm::D, Some(&mut h));
+            assert_eq!(sub.claimed_outcome, BlindOutcome::Incomplete);
+            assert_eq!(
+                sub.incomplete_reason,
+                Some(IncompleteReason::CertificateBudget)
+            );
+            assert_eq!(
+                sub.first_failed_milestone.as_deref(),
+                Some("missing_cache_dir")
+            );
+        }
+
+        // 3. Hook returning disallowed theorem_scope under is_total == true is rejected.
+        let cached_spec = BlindTaskSpec::from_cli(BlindCliArgs {
+            ref_path,
+            ref_entry: Some(entry),
+            cand_path,
+            cand_entry: Some(entry),
+            min_len: 0,
+            max_len: None,
+            abi: SUPPORTED_ABI.to_owned(),
+            max_wall_s: 15.0,
+            max_work_units: 2_000,
+            cache_dir: Some(dir.join("cache_ok")),
+        })
+        .expect("cached spec");
+        for bad_scope in [
+            TheoremScope::PartialCorrectness,
+            TheoremScope::Conditional,
+            TheoremScope::CheckedArithLemma,
+            TheoremScope::RefutedVc,
+        ] {
+            for portable in [false, true] {
+                let mut h = PositiveHook(bad_scope, portable);
+                let sub = run_blind_equiv_with_hook(&cached_spec, BlindArm::D, Some(&mut h));
+                assert_eq!(sub.claimed_outcome, BlindOutcome::Incomplete);
+                assert_eq!(
+                    sub.incomplete_reason,
+                    Some(IncompleteReason::CheckerUnsupported)
+                );
+                assert_eq!(sub.first_failed_milestone.as_deref(), Some("verify"));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

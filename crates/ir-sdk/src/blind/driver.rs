@@ -80,10 +80,26 @@ struct DriverState {
     sub: BlindSubmission,
 }
 
+fn theorem_scope_allowed(requires_total: bool, scope: TheoremScope) -> bool {
+    if requires_total {
+        matches!(
+            scope,
+            TheoremScope::PortableMachine | TheoremScope::PortableOriginalIr
+        )
+    } else {
+        matches!(
+            scope,
+            TheoremScope::PortableMachine
+                | TheoremScope::PortableOriginalIr
+                | TheoremScope::PartialCorrectness
+        )
+    }
+}
+
 impl DriverState {
     fn new(spec: &BlindTaskSpec, arm: BlindArm) -> Self {
         let started = Instant::now();
-        let timeout = Duration::from_secs_f64(spec.max_wall_s.max(0.0));
+        let timeout = Duration::try_from_secs_f64(spec.max_wall_s).unwrap_or(Duration::ZERO);
         let deadline = started.checked_add(timeout).unwrap_or(started);
         Self {
             started,
@@ -95,6 +111,10 @@ impl DriverState {
 
     fn remaining_work(&self) -> u64 {
         self.max_work_units.saturating_sub(self.sub.metrics.work_units)
+    }
+
+    fn out_of_work(&self) -> bool {
+        self.remaining_work() == 0
     }
 
     fn push_milestone(&mut self, name: impl Into<String>, wall_seconds: f64, work_units: u64) {
@@ -148,25 +168,43 @@ impl DriverState {
                 evidence_bytes,
                 notes,
             } => {
+                if !theorem_scope_allowed(spec.requires_total, theorem_scope) {
+                    return self.finish_incomplete(
+                        IncompleteReason::CheckerUnsupported,
+                        "verify",
+                        "disallowed theorem_scope for task termination contract",
+                    );
+                }
+                let Some(cache_dir) = &spec.cache_dir else {
+                    return self.finish_incomplete(
+                        IncompleteReason::CertificateBudget,
+                        "missing_cache_dir",
+                        "cannot emit live_theorem_only without cache_dir for evidence persistence",
+                    );
+                };
+                if evidence_bytes.is_empty() {
+                    return self.finish_incomplete(
+                        IncompleteReason::CertificateBudget,
+                        "export",
+                        "refusing live_theorem_only with empty evidence bytes",
+                    );
+                }
+                let rel = match write_certificate_atomic(cache_dir, &evidence_bytes) {
+                    Ok(rel) => rel,
+                    Err(err) => {
+                        return self.finish_incomplete(
+                            IncompleteReason::CertificateBudget,
+                            "export",
+                            format!("failed to persist live evidence: {err}"),
+                        );
+                    }
+                };
                 self.sub.claimed_outcome = BlindOutcome::LiveTheoremOnly;
                 self.sub.proof_origin = "live_kernel".to_owned();
                 self.sub.theorem_scope = Some(theorem_scope);
                 self.sub.first_failed_milestone = Some("export".to_owned());
                 self.sub.metrics.certificate_bytes = evidence_bytes.len() as u64;
-                if let Some(cache_dir) = &spec.cache_dir
-                    && !evidence_bytes.is_empty()
-                {
-                    match write_certificate_atomic(cache_dir, &evidence_bytes) {
-                        Ok(rel) => self.sub.certificate_path = Some(rel),
-                        Err(err) => {
-                            return self.finish_incomplete(
-                                IncompleteReason::CertificateBudget,
-                                "export",
-                                format!("failed to persist live evidence: {err}"),
-                            );
-                        }
-                    }
-                }
+                self.sub.certificate_path = Some(rel);
                 self.sub.notes = notes;
                 self.finalize()
             }
@@ -239,6 +277,13 @@ pub fn run_blind_equiv_with_hook(
             "deadline reached after lifting",
         );
     }
+    if state.out_of_work() {
+        return state.finish_incomplete(
+            IncompleteReason::SolverBudget,
+            "probe",
+            "work unit budget exhausted before differential probe",
+        );
+    }
 
     let functions = [
         admitted.sides[0].program.original().function(),
@@ -296,6 +341,13 @@ pub fn run_blind_equiv_with_hook(
             "deadline reached before transition recovery",
         );
     }
+    if state.out_of_work() {
+        return state.finish_incomplete(
+            IncompleteReason::SolverBudget,
+            "fit",
+            "work unit budget exhausted before transition recovery",
+        );
+    }
 
     // 5. Fit: structural transition recovery (`+T`).
     let fit_t0 = Instant::now();
@@ -315,6 +367,14 @@ pub fn run_blind_equiv_with_hook(
         .saturating_add(transitions[1].work_units)
         .max(1);
     state.push_milestone("fit", fit_t0.elapsed().as_secs_f64(), trans_work);
+
+    if state.out_of_work() {
+        return state.finish_incomplete(
+            IncompleteReason::SolverBudget,
+            "construct",
+            "work unit budget exhausted before transition equivalence check",
+        );
+    }
 
     // 6–7. Construct & Check (Arm B total lockstep/stream check).
     let check_t0 = Instant::now();
@@ -360,6 +420,13 @@ pub fn run_blind_equiv_with_hook(
             IncompleteReason::Timeout,
             "probe",
             "deadline reached before algebraic probes",
+        );
+    }
+    if state.out_of_work() {
+        return state.finish_incomplete(
+            IncompleteReason::AlgebraBudget,
+            "check",
+            "work unit budget exhausted before algebraic probes",
         );
     }
 
@@ -427,6 +494,13 @@ pub fn run_blind_equiv_with_hook(
             "deadline reached before Wave 2 engine hook",
         );
     }
+    if state.out_of_work() {
+        return state.finish_incomplete(
+            IncompleteReason::SolverBudget,
+            "verify",
+            "work unit budget exhausted before Wave 2 engine hook",
+        );
+    }
 
     let hook_ctx = BlindHookContext {
         spec,
@@ -492,12 +566,27 @@ pub fn run_blind_equiv_with_hook(
         .out_of_domain_models
         .saturating_add(result.extra_out_of_domain_models);
 
+    if state.timed_out() {
+        return state.finish_incomplete(
+            IncompleteReason::Timeout,
+            "verify",
+            "deadline reached during Wave 2 engine hook",
+        );
+    }
+
     match result.outcome {
         BlindHookOutcome::PortableTheorem {
             theorem_scope,
             certificate_bytes,
             notes,
         } => {
+            if !theorem_scope_allowed(spec.requires_total, theorem_scope) {
+                return state.finish_incomplete(
+                    IncompleteReason::CheckerUnsupported,
+                    "verify",
+                    "hook returned disallowed theorem_scope for task termination contract",
+                );
+            }
             if certificate_bytes.is_empty() {
                 return state.finish_incomplete(
                     IncompleteReason::CheckerUnsupported,
@@ -505,22 +594,28 @@ pub fn run_blind_equiv_with_hook(
                     "hook returned portable_theorem with empty certificate bytes",
                 );
             }
+            let Some(cache_dir) = &spec.cache_dir else {
+                return state.finish_incomplete(
+                    IncompleteReason::CertificateBudget,
+                    "missing_cache_dir",
+                    "cannot emit portable_theorem without cache_dir for certificate persistence",
+                );
+            };
+            let rel = match write_certificate_atomic(cache_dir, &certificate_bytes) {
+                Ok(rel) => rel,
+                Err(err) => {
+                    return state.finish_incomplete(
+                        IncompleteReason::CertificateBudget,
+                        "export",
+                        format!("failed to persist portable certificate: {err}"),
+                    );
+                }
+            };
             state.sub.claimed_outcome = BlindOutcome::PortableTheorem;
             state.sub.proof_origin = "independent_checker".to_owned();
             state.sub.theorem_scope = Some(theorem_scope);
             state.sub.metrics.certificate_bytes = certificate_bytes.len() as u64;
-            if let Some(cache_dir) = &spec.cache_dir {
-                match write_certificate_atomic(cache_dir, &certificate_bytes) {
-                    Ok(rel) => state.sub.certificate_path = Some(rel),
-                    Err(err) => {
-                        return state.finish_incomplete(
-                            IncompleteReason::CertificateBudget,
-                            "export",
-                            format!("failed to persist portable certificate: {err}"),
-                        );
-                    }
-                }
-            }
+            state.sub.certificate_path = Some(rel);
             state.sub.notes = notes;
             state.finalize()
         }

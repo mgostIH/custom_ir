@@ -543,11 +543,9 @@ fn extract_divergence_input(
 }
 
 fn ram_limits_for_budget(remaining_work: u64) -> RamLimits {
-    let ticks = remaining_work.saturating_mul(25_000).clamp(50_000, 20_000_000);
-    let gates = remaining_work.saturating_mul(200).clamp(5_000, 200_000);
     RamLimits {
-        max_ticks: ticks,
-        max_gates: gates,
+        max_ticks: remaining_work.saturating_mul(25_000).min(20_000_000),
+        max_gates: remaining_work.saturating_mul(200).min(200_000),
         ..RamLimits::default()
     }
 }
@@ -569,8 +567,18 @@ pub fn run_arm_a_core(
             stats,
         );
     }
-    let max_cases = (remaining_work as usize).clamp(1, DEFAULT_MAX_CASES);
-    let max_branch_runs = (remaining_work as usize / 4).clamp(0, DEFAULT_MAX_BRANCH_RUNS);
+    if remaining_work == 0 {
+        return (
+            StageOutcome::Incomplete {
+                reason: IncompleteReason::SolverBudget,
+                milestone: "probe",
+                notes: "work unit budget exhausted before differential probe".to_owned(),
+            },
+            stats,
+        );
+    }
+    let max_cases = remaining_work.min(DEFAULT_MAX_CASES as u64) as usize;
+    let max_branch_runs = (remaining_work / 4).min(DEFAULT_MAX_BRANCH_RUNS as u64) as usize;
     let limits = IoSearchLimits {
         max_cases,
         max_input_len: DEFAULT_MAX_INPUT_LEN,
@@ -642,6 +650,16 @@ pub fn run_arm_a_core(
         .is_some_and(|m| m <= BOUNDED_COMPLETE_MAX_LEN)
     {
         let left_budget = remaining_work.saturating_sub(stats.work_units);
+        if left_budget == 0 {
+            return (
+                StageOutcome::Incomplete {
+                    reason: IncompleteReason::SolverBudget,
+                    milestone: "check",
+                    notes: "work unit budget exhausted before bounded symbolic check".to_owned(),
+                },
+                stats,
+            );
+        }
         let ram_limits = ram_limits_for_budget(left_budget);
         let cmp = with_contract(input.domain, input.ranges, |contract| {
             compare_with_stats(input.functions[0], input.functions[1], contract, ram_limits)
@@ -805,6 +823,16 @@ pub fn run_arm_b_core(
             stats,
         );
     }
+    if remaining_work == 0 {
+        return (
+            StageOutcome::Incomplete {
+                reason: IncompleteReason::SolverBudget,
+                milestone: "construct",
+                notes: "work unit budget exhausted before transition equivalence check".to_owned(),
+            },
+            stats,
+        );
+    }
     for (idx, summary) in transitions.iter().enumerate() {
         for cand in &summary.report.candidates {
             if cand.irreducible || cand.has_unresolved_call || cand.has_opaque_effect {
@@ -892,6 +920,11 @@ pub fn run_arm_b_core(
                 );
             }
             let budget_left = remaining_work.saturating_sub(stats.work_units);
+            if budget_left == 0 {
+                last_reason = IncompleteReason::SolverBudget;
+                last_note = "work unit budget exhausted during stream schedule search".to_owned();
+                break;
+            }
             let ram_limits = ram_limits_for_budget(budget_left);
             let res = with_contract(input.domain, ordered_ranges, |contract| {
                 compare_stream(
@@ -1153,7 +1186,7 @@ pub fn run_arm_c_probes(
 
     let replay_res = with_contract(input.domain, input.ranges, |contract| {
         let diff = IoDifferential::new(input.functions, contract, input.placement)?;
-        let mut budget_left = remaining_work.max(1);
+        let mut budget_left = remaining_work;
         let mut cache: BTreeMap<u128, [u64; 2]> = BTreeMap::new();
         let mut witness_found = None;
 
@@ -1169,22 +1202,31 @@ pub fn run_arm_c_probes(
             } else {
                 (x as u32).to_le_bytes().to_vec()
             };
-            if budget_left == 0 || Instant::now() >= deadline {
+            if budget_left < 3 || Instant::now() >= deadline {
                 *timed_out = true;
                 return None;
             }
-            budget_left = budget_left.saturating_sub(1);
-            summary.membership_queries = summary.membership_queries.saturating_add(1);
-            stats.membership_queries = stats.membership_queries.saturating_add(1);
-            stats.work_units = stats.work_units.saturating_add(1);
-            let replay = diff.replay(&probe_bytes, DEFAULT_STEPS_PER_RUN).ok()?;
+            budget_left = budget_left.saturating_sub(3);
+            summary.membership_queries = summary.membership_queries.saturating_add(3);
+            stats.membership_queries = stats.membership_queries.saturating_add(3);
+            stats.work_units = stats.work_units.saturating_add(3);
+            let replay = match diff.replay(&probe_bytes, DEFAULT_STEPS_PER_RUN) {
+                Ok(replay) => replay,
+                Err(_) => {
+                    stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
+                    return None;
+                }
+            };
             if replay.refutes() {
                 if let Ok(w) = make_witness(input.spec, &probe_bytes, &replay) {
                     *witness_found = Some(w);
                 }
                 return None;
             }
-            let [a, b] = replay.trials[0].as_ref().ok()?;
+            let Ok([a, b]) = replay.trials[0].as_ref() else {
+                stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
+                return None;
+            };
             let fold_obs = |o: &ir_sat::compare::IoOutcome| -> u64 {
                 let mut acc = o.rax;
                 for (i, &byte) in o.output.iter().take(8).enumerate() {
@@ -1263,7 +1305,8 @@ pub fn run_arm_c_probes(
             }
         }
 
-        // Fit an untrusted affine hypothesis on 8-bit domain if both sides appeared linear.
+        // Fit an untrusted affine hypothesis on 8-bit domain only after every
+        // required basis point succeeds; never substitute 0 for a failed probe.
         if probe_len == 1 && !timed_out {
             let linear_alg = if summary.gf2_linear_left == Some(true)
                 && summary.gf2_linear_right == Some(true)
@@ -1277,40 +1320,59 @@ pub fn run_arm_c_probes(
                 None
             };
             if let Some(alg) = linear_alg {
-                let fit_l = AffineFit::fit(alg, byte_width, |_| true, |p| {
-                    check_and_get(p, &mut timed_out, &mut witness_found)
-                        .map_or(0, |[vl, _]| u128::from(vl))
-                });
-                let fit_r = AffineFit::fit(alg, byte_width, |_| true, |p| {
-                    check_and_get(p, &mut timed_out, &mut witness_found)
-                        .map_or(0, |[_, vr]| u128::from(vr))
-                });
+                let dims = match alg {
+                    Algebra::Gf2 => byte_width.bits(),
+                    Algebra::Modular => 1,
+                };
+                let mut basis_ready =
+                    check_and_get(0, &mut timed_out, &mut witness_found).is_some();
+                if basis_ready {
+                    for i in 0..dims {
+                        if check_and_get(1u128 << i, &mut timed_out, &mut witness_found).is_none() {
+                            basis_ready = false;
+                            break;
+                        }
+                    }
+                }
                 if witness_found.is_some() {
                     return Ok(witness_found);
                 }
-                if let (Some(fl), Some(fr)) = (fit_l, fit_r) {
-                    summary.affine_fit_matched = Some(fl == fr);
+                if basis_ready {
+                    let fit_l = AffineFit::fit(alg, byte_width, |_| true, |p| {
+                        cache.get(&p).map_or(0, |[vl, _]| u128::from(*vl))
+                    });
+                    let fit_r = AffineFit::fit(alg, byte_width, |_| true, |p| {
+                        cache.get(&p).map_or(0, |[_, vr]| u128::from(*vr))
+                    });
+                    if let (Some(fl), Some(fr)) = (fit_l, fit_r) {
+                        summary.affine_fit_matched = Some(fl == fr);
+                    }
                 }
             }
         }
 
         // Generic monoid composition preflight probe via `ir_sat::discovery::monoid::probe_action`.
-        let block: Vec<u8> = if input.domain.admits_length(4) {
-            vec![0x01, 0x02, 0x03, 0x04]
+        if budget_left > 0 && !timed_out {
+            let block: Vec<u8> = if input.domain.admits_length(4) {
+                vec![0x01, 0x02, 0x03, 0x04]
+            } else {
+                Vec::new()
+            };
+            let action = ByteWindowAction {
+                sample_block: &block,
+            };
+            stats.work_units = stats.work_units.saturating_add(1);
+            match probe_action(&action, &block, 0, 65_536) {
+                Ok(report) => {
+                    summary.monoid_splits_checked = report.splits;
+                    summary.monoid_noncommuting_split = report.noncommuting_split;
+                }
+                Err(err) => {
+                    summary.monoid_declined = Some(format!("{err:?}"));
+                }
+            }
         } else {
-            Vec::new()
-        };
-        let action = ByteWindowAction {
-            sample_block: &block,
-        };
-        match probe_action(&action, &block, 0, 65_536) {
-            Ok(report) => {
-                summary.monoid_splits_checked = report.splits;
-                summary.monoid_noncommuting_split = report.noncommuting_split;
-            }
-            Err(err) => {
-                summary.monoid_declined = Some(format!("{err:?}"));
-            }
+            summary.monoid_declined = Some("work_or_time_budget_exhausted".to_owned());
         }
 
         Ok(witness_found)

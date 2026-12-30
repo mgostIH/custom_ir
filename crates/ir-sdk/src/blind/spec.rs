@@ -7,6 +7,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     str::FromStr,
+    time::Duration,
 };
 
 use arch_common::{hex_bytes, sha256};
@@ -17,16 +18,16 @@ use serde::{Deserialize, Serialize};
 pub const PUBLIC_TASK_SCHEMA: &str = "w7_public_task_v2";
 pub const SUBMISSION_SCHEMA: &str = "w7_submission_v2";
 pub const SUPPORTED_ABI: &str = DisjointIoDomain::POLICY;
-pub const DEFAULT_CONTRACT_VERSION: &str = "w7_v2";
+pub const DEFAULT_CONTRACT_VERSION: &str = "w7_disjoint_io_v2";
 pub const DEFAULT_TARGET_ARCH: &str = "x86_64";
-pub const DEFAULT_OBSERVATION_NAME: &str = "sysv_rax_out64";
+pub const DEFAULT_OBSERVATION_NAME: &str = "RAX,out[0..64];initial_out=shared_arbitrary:v2";
 pub const DEFAULT_SPEC_NAME: &str = "total_disjoint_io_equiv";
 pub const DEFAULT_ENV_POLICY: &str = DisjointIoDomain::POLICY;
 pub const DEFAULT_INSTRUCTION_POLICY: &str = "x86_64_lossless_v1";
-pub const DEFAULT_MEMORY_MODEL: &str = "flat_ram_disjoint_io_v1";
-pub const DEFAULT_ADDRESS_GUARD_POLICY: &str = "retained_lossless_v1";
-pub const DEFAULT_LIFTING_POLICY: &str = "stripped_elf64_checked_mxcsr_v1";
-pub const DEFAULT_SUPPORTED_FRAGMENT: &str = "sysv_flat_ram_disjoint_io_v1";
+pub const DEFAULT_MEMORY_MODEL: &str = "flat_byte_ram_disjoint_io_v1";
+pub const DEFAULT_ADDRESS_GUARD_POLICY: &str = "canonical48_no_overread_v1";
+pub const DEFAULT_LIFTING_POLICY: &str = "x86_64_fixed_fetch_v1";
+pub const DEFAULT_SUPPORTED_FRAGMENT: &str = "x86_64_sse_ssse3_scalar_v1";
 pub const CERTIFICATE_FILENAME: &str = "certificate.bin";
 
 pub const MAX_PUBLIC_TASK_BYTES: usize = 16 << 20;
@@ -370,13 +371,21 @@ struct RawPublicTask {
     allowed_hints: Vec<String>,
 }
 
+fn deserialize_present_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSubjectDescriptor {
     role: String,
     image_filename: String,
     image_sha256: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
     entry_pc: Option<u64>,
     abi: String,
     instruction_policy: String,
@@ -391,7 +400,7 @@ struct RawEvaluationBinding {
     contract_version: String,
     track: BlindTrack,
     subject_sha256s: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
     entry_pcs: Option<Vec<u64>>,
     subject_abis: Vec<String>,
     subject_instruction_policies: Vec<String>,
@@ -547,6 +556,11 @@ fn check_cache_dir_safe(dir: &Path) -> Result<(), BlindSpecError> {
 }
 
 /// Atomically persist certificate or live-kernel evidence bytes as `cache/certificate.bin`.
+///
+/// On Linux, `ir_core::io::write_atomic_bytes` pins the parent directory descriptor via
+/// `/proc/self/fd/<fd>` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`; callers therefore
+/// require `/proc/self/fd` to be mounted (matching `pinned_output=True` on Wave 2's
+/// `make_blind_equiv_driver` and `custom-ir index elf`).
 pub fn write_certificate_atomic(cache_dir: &Path, bytes: &[u8]) -> Result<String, BlindSpecError> {
     if bytes.is_empty() {
         return Err(BlindSpecError::new("refusing to write empty certificate"));
@@ -556,15 +570,44 @@ pub fn write_certificate_atomic(cache_dir: &Path, bytes: &[u8]) -> Result<String
             "certificate exceeds {MAX_CERTIFICATE_BYTES}-byte limit"
         )));
     }
-    check_cache_dir_safe(cache_dir)?;
-    if !cache_dir.exists() {
-        fs::create_dir_all(cache_dir).map_err(|e| {
-            BlindSpecError::new(format!("cannot create cache_dir {}: {e}", cache_dir.display()))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700));
+    match fs::symlink_metadata(cache_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(BlindSpecError::new(format!(
+                    "refusing symlink cache_dir {}",
+                    cache_dir.display()
+                )));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(BlindSpecError::new(format!(
+                    "cache_dir is not a directory: {}",
+                    cache_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(cache_dir).map_err(|e| {
+                BlindSpecError::new(format!(
+                    "cannot create cache_dir {}: {e}",
+                    cache_dir.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                    BlindSpecError::new(format!(
+                        "cannot set mode 0700 on cache_dir {}: {e}",
+                        cache_dir.display()
+                    ))
+                })?;
+            }
+        }
+        Err(err) => {
+            return Err(BlindSpecError::new(format!(
+                "cannot stat cache_dir {}: {err}",
+                cache_dir.display()
+            )));
         }
     }
     check_cache_dir_safe(cache_dir)?;
@@ -777,20 +820,24 @@ impl BlindTaskSpec {
         let cand_bytes = read_regular_nofollow(&args.cand_path, MAX_IMAGE_FILE_BYTES)?;
         let ref_sha = hex_bytes(&sha256::digest(&ref_bytes));
         let cand_sha = hex_bytes(&sha256::digest(&cand_bytes));
-        let ref_name = args
+        let mut ref_name = args
             .ref_path
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("ref.bin")
             .to_owned();
-        let cand_name = args
+        let mut cand_name = args
             .cand_path
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("cand.bin")
             .to_owned();
+        if ref_name == cand_name {
+            ref_name = format!("ref_{ref_name}");
+            cand_name = format!("cand_{cand_name}");
+        }
         let track = match (args.ref_entry, args.cand_entry) {
             (Some(_), Some(_)) => BlindTrack::SuppliedEntry,
             (None, None) => BlindTrack::RecoveredEntry,
@@ -808,9 +855,27 @@ impl BlindTaskSpec {
         id_input.extend_from_slice(cand_sha.as_bytes());
         id_input.push(0);
         id_input.extend_from_slice(&args.min_len.to_le_bytes());
-        id_input.extend_from_slice(&args.max_len.unwrap_or(u64::MAX).to_le_bytes());
-        id_input.extend_from_slice(&args.ref_entry.unwrap_or(0).to_le_bytes());
-        id_input.extend_from_slice(&args.cand_entry.unwrap_or(0).to_le_bytes());
+        match args.max_len {
+            None => id_input.push(0),
+            Some(max) => {
+                id_input.push(1);
+                id_input.extend_from_slice(&max.to_le_bytes());
+            }
+        }
+        match args.ref_entry {
+            None => id_input.push(0),
+            Some(pc) => {
+                id_input.push(1);
+                id_input.extend_from_slice(&pc.to_le_bytes());
+            }
+        }
+        match args.cand_entry {
+            None => id_input.push(0),
+            Some(pc) => {
+                id_input.push(1);
+                id_input.extend_from_slice(&pc.to_le_bytes());
+            }
+        }
         let task_hash = hex_bytes(&sha256::digest(&id_input));
         let task_id = format!("task-{}", &task_hash[..16]);
 
@@ -879,10 +944,22 @@ impl BlindTaskSpec {
                 "contract_version, observation_name, and spec_name must be non-empty",
             ));
         }
+        if self.target_arch != DEFAULT_TARGET_ARCH {
+            return Err(BlindSpecError::new(format!(
+                "unsupported target_arch {:?}, expected {DEFAULT_TARGET_ARCH:?}",
+                self.target_arch
+            )));
+        }
         if self.abi != SUPPORTED_ABI {
             return Err(BlindSpecError::new(format!(
                 "unsupported ABI {:?}, expected {SUPPORTED_ABI:?}",
                 self.abi
+            )));
+        }
+        if self.environment_policy != SUPPORTED_ABI {
+            return Err(BlindSpecError::new(format!(
+                "unsupported environment_policy {:?}, expected {SUPPORTED_ABI:?}",
+                self.environment_policy
             )));
         }
         if self.max_len.is_some_and(|max| max < self.min_len) {
@@ -898,6 +975,11 @@ impl BlindTaskSpec {
                 "max_wall_s must be finite and strictly positive",
             ));
         }
+        Duration::try_from_secs_f64(self.max_wall_s).map_err(|e| {
+            BlindSpecError::new(format!(
+                "max_wall_s exceeds supported Duration range: {e}"
+            ))
+        })?;
         if self.max_work_units == 0 {
             return Err(BlindSpecError::new("max_work_units must be > 0"));
         }
@@ -907,7 +989,15 @@ impl BlindTaskSpec {
         if !is_lower_hex(&self.spec_digest, 64) {
             return Err(BlindSpecError::new("spec_digest must be 64 lowercase hex chars"));
         }
+        let mut seen_names = BTreeSet::new();
         for (i, subj) in self.subjects.iter().enumerate() {
+            validate_image_filename(&subj.image_filename)?;
+            if !seen_names.insert(subj.image_filename.as_str()) {
+                return Err(BlindSpecError::new(format!(
+                    "duplicate image_filename {:?}",
+                    subj.image_filename
+                )));
+            }
             if subj.abi != SUPPORTED_ABI {
                 return Err(BlindSpecError::new(format!(
                     "subject {i} has unsupported ABI {:?}",
@@ -1053,12 +1143,23 @@ mod tests {
         bad.abi = "other_abi".to_owned();
         assert!(bad.validate().is_err());
 
-        // Non-finite and non-positive wall budget.
-        for wall in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        // Non-finite, non-positive, and Duration-overflow wall budgets.
+        for wall in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e20, f64::MAX] {
             let mut bad = spec.clone();
             bad.max_wall_s = wall;
             assert!(bad.validate().is_err(), "wall={wall}");
         }
+
+        // Bad target_arch, environment_policy, and duplicate image_filename.
+        let mut bad = spec.clone();
+        bad.target_arch = "arm64".to_owned();
+        assert!(bad.validate().is_err());
+        let mut bad = spec.clone();
+        bad.environment_policy = "other_env".to_owned();
+        assert!(bad.validate().is_err());
+        let mut bad = spec.clone();
+        bad.subjects[1].image_filename = bad.subjects[0].image_filename.clone();
+        assert!(bad.validate().is_err());
 
         // Zero work units.
         let mut bad = spec.clone();
@@ -1084,6 +1185,50 @@ mod tests {
         let bad_t1_path = dir2.join("bad_t1.json");
         fs::write(&bad_t1_path, raw_bad_t1).expect("write");
         assert!(BlindTaskSpec::from_public_task(&bad_t1_path, None).is_err());
+
+        // Track 2 must reject explicit null entry_pc / entry_pcs.
+        let mut null_entry_pc: serde_json::Value =
+            serde_json::from_str(&raw_t2).expect("parse t2");
+        null_entry_pc["subjects"][0]["entry_pc"] = serde_json::Value::Null;
+        let null_pc_path = dir2.join("null_entry_pc.json");
+        fs::write(
+            &null_pc_path,
+            serde_json::to_vec(&null_entry_pc).expect("json"),
+        )
+        .expect("write");
+        assert!(BlindTaskSpec::from_public_task(&null_pc_path, None).is_err());
+
+        let mut null_entry_pcs: serde_json::Value =
+            serde_json::from_str(&raw_t2).expect("parse t2");
+        null_entry_pcs["binding"]["entry_pcs"] = serde_json::Value::Null;
+        let null_pcs_path = dir2.join("null_entry_pcs.json");
+        fs::write(
+            &null_pcs_path,
+            serde_json::to_vec(&null_entry_pcs).expect("json"),
+        )
+        .expect("write");
+        assert!(BlindTaskSpec::from_public_task(&null_pcs_path, None).is_err());
+
+        // from_cli distinguishes max_len: None from Some(u64::MAX) in task_id.
+        let base_cli = |max_len| BlindCliArgs {
+            ref_path: dir.join("ref.elf"),
+            ref_entry: Some(4096),
+            cand_path: dir.join("cand.elf"),
+            cand_entry: Some(8192),
+            min_len: 0,
+            max_len,
+            abi: SUPPORTED_ABI.to_owned(),
+            max_wall_s: 30.0,
+            max_work_units: 100,
+            cache_dir: None,
+        };
+        let id_none = BlindTaskSpec::from_cli(base_cli(None))
+            .expect("none")
+            .task_id;
+        let id_max = BlindTaskSpec::from_cli(base_cli(Some(u64::MAX)))
+            .expect("max")
+            .task_id;
+        assert_ne!(id_none, id_max);
 
         // Symlinked public_task.json must be rejected.
         #[cfg(unix)]
