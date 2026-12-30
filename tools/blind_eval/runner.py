@@ -116,6 +116,8 @@ class ArmDriver:
 def make_blind_equiv_driver(
     custom_ir_bin: Path,
     cache_dir_name: str = "cache",
+    *,
+    pinned_output: bool = False,
 ) -> ArmDriver:
     """Create an `ArmDriver` invoking `<custom_ir_bin> blind-equiv --arm <ARM>`."""
     if cache_dir_name != "cache":
@@ -129,6 +131,7 @@ def make_blind_equiv_driver(
         decode_with_context=lambda raw, cache_dir, arm: decode_submission(
             raw, cache_dir=cache_dir, expected_arm=arm
         ),
+        pinned_output=pinned_output,
     )
 
 
@@ -498,19 +501,22 @@ def _run_arms(
                     metrics=ResourceMetrics(wall_seconds=total_wall),
                     notes=milestone,
                 )
-            task_verifier = (
-                verifier_fn
-                if verifier_fn is not None
-                else (
-                    make_standalone_verifier(
+            if verifier_fn is not None:
+                task_verifier: VerifierFn | None = verifier_fn
+            elif checker_bin is not None:
+                remaining_wall = max(0.0, pub.max_wall_seconds - total_wall)
+                if remaining_wall <= 0.0:
+                    def task_verifier(_p: tuple[Path, ...], _b: EvaluationBinding, _c: bytes) -> VerificationResult:
+                        raise subprocess.TimeoutExpired([str(checker_bin), "lifted"], pub.max_wall_seconds)
+                else:
+                    task_verifier = make_standalone_verifier(
                         checker_bin,
                         expected_problem_builder=expected_problem_builder,
-                        timeout_s=pub.max_wall_seconds,
+                        timeout_s=remaining_wall,
+                        max_work_units=pub.max_work_units,
                     )
-                    if checker_bin is not None
-                    else None
-                )
-            )
+            else:
+                task_verifier = None
             rec = adjudicate_submission(
                 pub, abs_pub_dir, ct.truth, submission,
                 discovery_root=Path("/task"),

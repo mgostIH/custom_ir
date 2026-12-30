@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import errno
 import hashlib
 import hmac
 import json
@@ -19,7 +20,6 @@ import time
 from typing import Any
 
 from .adjudicate import VerifierFn
-from .files import read_regular
 from .schema import (
     Arm,
     EvaluationBinding,
@@ -216,23 +216,40 @@ def _read_certificate_from_cache(cache_dir: Path, raw_name: Any, *, max_cert_byt
         or "\r" in name
     ):
         raise SchemaError(f"invalid relative certificate_path: {name!r}")
-    if not isinstance(cache_dir, Path) or cache_dir.is_symlink() or not cache_dir.is_dir():
+    if not isinstance(cache_dir, Path):
         raise SchemaError("invalid cache_dir for certificate loading")
-    cert_path = cache_dir / name
-    if cert_path.is_symlink():
-        raise SchemaError(f"refusing symlink certificate_path: {name!r}")
     try:
-        resolved_cache = cache_dir.resolve(strict=True)
-        resolved_cert = cert_path.resolve(strict=True)
-        resolved_cert.relative_to(resolved_cache)
+        cache_fd = os.open(cache_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except (OSError, ValueError) as exc:
-        raise SchemaError(f"certificate_path escapes or is missing from cache_dir: {name!r}") from exc
-    if resolved_cert.parent != resolved_cache:
-        raise SchemaError(f"certificate_path must be a direct child of cache_dir: {name!r}")
+        raise SchemaError(f"invalid cache_dir for certificate loading: {exc}") from exc
     try:
-        return read_regular(cert_path, max_bytes=max_cert_bytes)
-    except (OSError, ValueError) as exc:
-        raise SchemaError(f"failed to read regular certificate_path {name!r}: {exc}") from exc
+        try:
+            cert_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=cache_fd,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise SchemaError(f"refusing symlink certificate_path: {name!r}") from exc
+            if exc.errno == errno.ENOENT:
+                raise SchemaError(f"missing certificate_path in cache_dir: {name!r}") from exc
+            raise SchemaError(f"failed to read regular certificate_path {name!r}: {exc}") from exc
+        try:
+            with os.fdopen(cert_fd, "rb") as stream:
+                st = os.fstat(cert_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise SchemaError(f"failed to read regular certificate_path {name!r}: not a regular file")
+                if st.st_nlink != 1:
+                    raise SchemaError(f"refusing hardlinked certificate_path: {name!r}")
+                raw = stream.read(max_cert_bytes + 1)
+                if len(raw) > max_cert_bytes:
+                    raise SchemaError(f"certificate_path {name!r} exceeds {max_cert_bytes} byte limit")
+                return raw
+        except OSError as exc:
+            raise SchemaError(f"failed to read regular certificate_path {name!r}: {exc}") from exc
+    finally:
+        os.close(cache_fd)
 
 
 def _decode_witness(raw: Any) -> PrivateWitness | None:
@@ -420,6 +437,8 @@ def parse_framed_certificate(
     max_certificate_bytes: int = DEFAULT_MAX_CERT_BYTES,
 ) -> tuple[bytes, bytes] | str:
     """Parse `LE64(expected_len) || expected || packet`, returning `(expected, packet)` or error code."""
+    _require_strict_int(max_expected_bytes, "max_expected_bytes", minimum=0)
+    _require_strict_int(max_certificate_bytes, "max_certificate_bytes", minimum=0)
     if not isinstance(certificate_bytes, bytes):
         return "invalid_certificate_type"
     if not certificate_bytes:
@@ -497,14 +516,14 @@ def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _run_checker_bounded(
-    checker_bin: Path,
+    checker_abs: Path,
     framed: bytes,
     *,
     timeout_s: float,
     max_stderr_bytes: int,
 ) -> tuple[int, bytes, bool, BaseException | None]:
-    """Run `[checker_bin, 'lifted']` with bounded stderr, clean env, and process-group kill."""
-    cmd = [str(checker_bin), "lifted"]
+    """Run `[checker_abs, 'lifted']` with bounded stderr, clean env, and process-group kill."""
+    cmd = [str(checker_abs), "lifted"]
     deadline = time.monotonic() + timeout_s
     proc = subprocess.Popen(
         cmd,
@@ -541,10 +560,10 @@ def _run_checker_bounded(
                 pass
 
     writer = threading.Thread(target=_write_stdin, daemon=True)
-    writer.start()
     stderr = bytearray()
     stderr_exceeded = False
     try:
+        writer.start()
         assert proc.stderr is not None
         with selectors.DefaultSelector() as reader:
             reader.register(proc.stderr, selectors.EVENT_READ)
@@ -563,28 +582,45 @@ def _run_checker_bounded(
                         reader.unregister(key.fd)
                     else:
                         stderr.extend(chunk)
-        remaining = deadline - time.monotonic()
-        if stderr_exceeded:
-            code = proc.wait()
-        elif remaining <= 0:
-            raise subprocess.TimeoutExpired(cmd, timeout_s)
-        else:
-            code = proc.wait(timeout=remaining)
-    except subprocess.TimeoutExpired:
+        if not stderr_exceeded:
+            # Wait until `proc` has exited WITHOUT reaping so its PGID cannot be
+            # reused before we kill any surviving same-group grandchildren.
+            sleep_s = 0.001
+            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout_s)
+                time.sleep(min(sleep_s, remaining))
+                sleep_s = min(sleep_s * 2, 0.01)
         _kill_process_group(proc)
-        proc.wait()
-        raise
+        code = proc.wait()
     finally:
-        if proc.poll() is None:
+        if proc.returncode is None:
             _kill_process_group(proc)
             proc.wait()
+        if proc.stdin is not None and not writer.is_alive():
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         if proc.stderr is not None:
             try:
                 proc.stderr.close()
             except OSError:
                 pass
-        writer.join(timeout=1.0)
+        if writer.is_alive():
+            writer.join(timeout=1.0)
     return (code, bytes(stderr), stderr_exceeded, write_err[0] if write_err else None)
+
+
+def _pin_checker_abs_path(checker_bin: Path) -> Path | None:
+    try:
+        abs_str = os.path.abspath(os.fspath(checker_bin))
+    except (TypeError, ValueError):
+        return None
+    if "\x00" in abs_str or not os.path.isabs(abs_str):
+        return None
+    return Path(abs_str)
 
 
 def make_standalone_verifier(
@@ -596,6 +632,7 @@ def make_standalone_verifier(
     max_expected_bytes: int = DEFAULT_MAX_EXPECTED_BYTES,
     max_certificate_bytes: int = DEFAULT_MAX_CERT_BYTES,
     max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES,
+    max_work_units: int | None = None,
 ) -> VerifierFn:
     """Build a fail-closed standalone checker verifier invoking `<checker_bin> lifted`.
 
@@ -612,9 +649,12 @@ def make_standalone_verifier(
     _require_strict_int(max_expected_bytes, "max_expected_bytes", minimum=0)
     _require_strict_int(max_certificate_bytes, "max_certificate_bytes", minimum=0)
     _require_strict_int(max_stderr_bytes, "max_stderr_bytes", minimum=0)
+    if max_work_units is not None:
+        _require_strict_int(max_work_units, "max_work_units", minimum=1)
     timeout_val = _require_nonneg_float(timeout_s, "timeout_s")
     if timeout_val <= 0.0:
         raise SchemaError("timeout_s must be strictly positive")
+    checker_abs = _pin_checker_abs_path(checker_bin)
 
     def verify(
         paths: tuple[Path, ...],
@@ -630,6 +670,8 @@ def make_standalone_verifier(
         if isinstance(parsed, str):
             return VerificationResult(False, None, parsed, work)
         expected, packet = parsed
+        if max_work_units is not None and work > max_work_units:
+            return VerificationResult(False, None, "checker_work_budget_exceeded", work)
 
         if expected_problem_builder is None:
             return VerificationResult(False, None, "missing_trusted_expected_builder", work)
@@ -643,11 +685,13 @@ def make_standalone_verifier(
         if snap_err is not None:
             return VerificationResult(False, None, snap_err, work)
 
+        if checker_abs is None:
+            return VerificationResult(False, None, "checker_bin_unavailable", work)
         try:
-            st = os.stat(checker_bin)
+            st = os.stat(checker_abs)
         except OSError:
             return VerificationResult(False, None, "checker_bin_unavailable", work)
-        if not stat.S_ISREG(st.st_mode) or not os.access(checker_bin, os.X_OK):
+        if not stat.S_ISREG(st.st_mode) or not os.access(checker_abs, os.X_OK):
             return VerificationResult(False, None, "checker_bin_unavailable", work)
 
         try:
@@ -667,7 +711,7 @@ def make_standalone_verifier(
         framed = struct.pack("<Q", len(built_expected)) + built_expected + packet
         try:
             returncode, stderr, stderr_exceeded, stdin_err = _run_checker_bounded(
-                checker_bin,
+                checker_abs,
                 framed,
                 timeout_s=timeout_val,
                 max_stderr_bytes=max_stderr_bytes,

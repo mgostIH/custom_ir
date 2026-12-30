@@ -1031,6 +1031,9 @@ class BlindHarnessSelfTests(unittest.TestCase):
         outside = self.tmp / "outside.cert"
         outside.write_bytes(b"secret")
         (cdir / "link.cert").symlink_to(outside)
+        hard_cert = self.tmp / "hard_src.cert"
+        hard_cert.write_bytes(b"data")
+        os.link(hard_cert, cdir / "hardlink.cert")
         (cdir / "subdir").mkdir(mode=0o700)
         (cdir / "pipe.cert").unlink(missing_ok=True)
         os.mkfifo(cdir / "pipe.cert")
@@ -1090,9 +1093,10 @@ class BlindHarnessSelfTests(unittest.TestCase):
             ("sub\\a.cert", "invalid relative certificate_path"),
             (str(outside), "invalid relative certificate_path"),
             ("link.cert", "refusing symlink certificate_path"),
+            ("hardlink.cert", "refusing hardlinked certificate_path"),
             ("subdir", "failed to read regular certificate_path"),
             ("pipe.cert", "failed to read regular certificate_path"),
-            ("missing.cert", "escapes or is missing from cache_dir"),
+            ("missing.cert", "missing certificate_path in cache_dir"),
             ("big.cert", "exceeds 16 byte limit"),
         ):
             with self.subTest(cert_path=bad_cert):
@@ -1132,6 +1136,11 @@ class BlindHarnessSelfTests(unittest.TestCase):
             parse_framed_certificate(self._frame(b"ab", b"cd"), max_certificate_bytes=4),
             "certificate_too_large",
         )
+        for bad_limit in (True, 1.5, float("nan"), -1):
+            with self.assertRaisesRegex(SchemaError, "must be an int"):
+                parse_framed_certificate(b"x", max_expected_bytes=bad_limit)  # type: ignore[arg-type]
+            with self.assertRaisesRegex(SchemaError, "must be an int"):
+                parse_framed_certificate(b"x", max_certificate_bytes=bad_limit)  # type: ignore[arg-type]
 
         paths = self._write_snapshots()
         expected = f"{self.binding.subject_sha256s[0]}:{self.binding.subject_sha256s[1]}".encode("ascii")
@@ -1205,6 +1214,72 @@ sys.exit(0)
         self.assertFalse(res_noisy.verified)
         self.assertEqual(res_noisy.detail, "checker_stderr_limit_exceeded")
         self.assertEqual(res_noisy.work_units, len(cert))
+
+        # Relative checker path resolves to one absolute path (never PATH lookup), even after chdir.
+        rel_dir = self.tmp / "relbin"
+        rel_dir.mkdir(mode=0o700)
+        rel_checker = rel_dir / "rel_checker"
+        rel_checker.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdin.buffer.read()\nsys.exit(0)\n", encoding="utf-8")
+        rel_checker.chmod(0o700)
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(rel_dir)
+            rel_verifier = make_standalone_verifier(
+                Path("./rel_checker"), expected_problem_builder=builder
+            )
+            os.chdir(self.tmp)
+            res_rel = rel_verifier(paths, self.binding, cert)
+        finally:
+            os.chdir(old_cwd)
+        self.assertTrue(res_rel.verified)
+
+        # Surviving grandchild holding stdin open is killed before wait returns (no hanging writer).
+        pid_file = self.tmp / "grandchild.pid"
+        big_packet = b"P" * (2 << 20)
+        big_cert = self._frame(expected, big_packet)
+        gc_checker = self._make_fake_checker(
+            "checker_gc.py",
+            f"""#!/usr/bin/env python3
+import subprocess, sys, time
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=sys.stdin,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+with open({str(pid_file)!r}, "w", encoding="utf-8") as f:
+    f.write(str(child.pid))
+sys.exit(0)
+""",
+        )
+        import time
+
+        t0 = time.monotonic()
+        res_gc = make_standalone_verifier(
+            gc_checker, expected_problem_builder=builder, timeout_s=5.0
+        )(paths, self.binding, big_cert)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertTrue(res_gc.verified)
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail(f"grandchild {gc_pid} survived checker completion")
+
+        # Work budget pre-launch check rejects without invoking checker_bin.
+        res_work = make_standalone_verifier(
+            self.tmp / "never_invoked",
+            expected_problem_builder=lambda _p, _b: self.fail("builder ran over work budget"),
+            max_work_units=len(cert) - 1,
+        )(paths, self.binding, cert)
+        self.assertFalse(res_work.verified)
+        self.assertEqual(res_work.detail, "checker_work_budget_exceeded")
+        self.assertEqual(res_work.work_units, len(cert))
 
         # Timeout propagates as TimeoutExpired so adjudicate_submission records INCOMPLETE/TIMEOUT.
         slow_checker = self._make_fake_checker(

@@ -455,13 +455,44 @@ int main(int argc, char **argv) {
             self.assertEqual(rec_nb.outcome, OutcomeKind.REJECTED)
             self.assertEqual(rec_nb.rejection_reason, "checker_rejected:missing_trusted_expected_builder")
 
-            # ArmDriver.pinned_output=True mounts a fresh /proc inside the driver namespace.
+            # ArmDriver.pinned_output=True mounts a fresh PID-namespace /proc
+            # containing only PID 1 (bwrap reaper) and PID 2 (/program), never host PIDs.
             proc_probe = root / "proc_probe"
             subprocess.run(
                 [
                     "gcc", "-x", "c", "-", "-o", str(proc_probe),
                 ],
-                input="#include <unistd.h>\nint main(void) { return access(\"/proc/self/fd\", F_OK) == 0 ? 0 : 19; }\n",
+                input=r"""
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(void) {
+    if (access("/proc/self/fd", F_OK) != 0) return 19;
+    if (getpid() != 2) return 20;
+    int fd1 = open("/proc/1/cmdline", O_RDONLY);
+    int fd2 = open("/proc/2/cmdline", O_RDONLY);
+    if (fd1 < 0 || fd2 < 0) return 21;
+    char b1[64] = {0}, b2[64] = {0};
+    ssize_t n1 = read(fd1, b1, sizeof(b1) - 1);
+    ssize_t n2 = read(fd2, b2, sizeof(b2) - 1);
+    close(fd1);
+    close(fd2);
+    if (n1 <= 0 || strcmp(b1, "bwrap") != 0) return 22;
+    if (n2 <= 0 || strcmp(b2, "/program") != 0) return 23;
+    DIR *d = opendir("/proc");
+    if (!d) return 24;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        char *end = NULL;
+        long pid = strtol(e->d_name, &end, 10);
+        if (*e->d_name && end && *end == '\0' && pid != 1 && pid != 2) { closedir(d); return 25; }
+    }
+    closedir(d);
+    return 0;
+}
+""",
                 text=True, check=True,
             )
             pinned_off = run_blind_eval(
@@ -474,6 +505,7 @@ int main(int argc, char **argv) {
                 driver=ArmDriver(proc_probe, json.loads, pinned_output=True),
             )
             self.assertEqual(pinned_on.records_by_arm["B"][0].rejection_reason, "malformed_submission")
+            self.assertTrue(make_blind_equiv_driver(probe, pinned_output=True).pinned_output)
 
     def test_unverifiable_overflow_owner_fails_closed(self) -> None:
         for overflow in (None, 0, os.geteuid()):
