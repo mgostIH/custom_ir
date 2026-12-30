@@ -13,6 +13,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -112,6 +113,7 @@ int main(int argc, char **argv) {
     uint64_t pmask = (uint64_t)pgsz - 1u;
     uint64_t min_page = UINT64_MAX, max_page = 0u;
     int saw_load = 0;
+    int entry_ok = 0;
     for (uint16_t i = 0; i < eh.e_phnum; ++i) {
         Elf64_Phdr ph;
         memcpy(&ph, img + eh.e_phoff + (size_t)i * eh.e_phentsize, sizeof(ph));
@@ -121,13 +123,19 @@ int main(int argc, char **argv) {
             free(img);
             return 5;
         }
+        uint64_t seg_end_raw = ph.p_vaddr + ph.p_memsz;
+        if (seg_end_raw > UINT64_MAX - pmask) { free(img); return 5; }
         uint64_t seg_start = ph.p_vaddr & ~pmask;
-        uint64_t seg_end = ((ph.p_vaddr + ph.p_memsz) + pmask) & ~pmask;
+        uint64_t seg_end = (seg_end_raw + pmask) & ~pmask;
+        if (seg_end <= seg_start) { free(img); return 5; }
+        if ((ph.p_flags & PF_X) && eh.e_entry >= ph.p_vaddr && eh.e_entry < seg_end_raw) {
+            entry_ok = 1;
+        }
         if (seg_start < min_page) min_page = seg_start;
         if (seg_end > max_page) max_page = seg_end;
         saw_load = 1;
     }
-    if (!saw_load || max_page <= min_page) { free(img); return 5; }
+    if (!saw_load || !entry_ok || max_page <= min_page) { free(img); return 5; }
     void *mapped = mmap((void *)min_page, (size_t)(max_page - min_page), PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (mapped == MAP_FAILED) { perror("mmap"); free(img); return 6; }
@@ -143,8 +151,10 @@ int main(int argc, char **argv) {
         if (ph.p_flags & PF_R) prot |= PROT_READ;
         if (ph.p_flags & PF_W) prot |= PROT_WRITE;
         if (ph.p_flags & PF_X) prot |= PROT_EXEC;
+        uint64_t seg_end = (ph.p_vaddr + ph.p_memsz + pmask) & ~pmask;
         size_t p0 = (size_t)(((ph.p_vaddr & ~pmask) - min_page) / (uint64_t)pgsz);
-        size_t p1 = (size_t)(((((ph.p_vaddr + ph.p_memsz) + pmask) & ~pmask) - min_page) / (uint64_t)pgsz);
+        size_t p1 = (size_t)((seg_end - min_page) / (uint64_t)pgsz);
+        if (p1 < p0 || p1 > npages) { free(page_prot); free(img); return 5; }
         for (size_t p = p0; p < p1; ++p) page_prot[p] |= prot;
     }
     for (size_t p = 0; p < npages; ++p) {
@@ -260,13 +270,19 @@ def _build_stripped_elf_loader(work: Path) -> Path:
     return exe
 
 
-def _exec_stripped_elf(loader: Path, elf_path: Path, input_hex: str) -> str:
+def _exec_stripped_elf_observed(
+    loader: Path, elf_path: Path, input_hex: str, observed_out_len: int
+) -> tuple[str, str]:
     proc = subprocess.run([str(loader), str(elf_path), input_hex], capture_output=True, text=True)
     if proc.returncode != 0:
         raise CorpusValidationError(
             f"stripped ELF execution failed for {elf_path.name} rc={proc.returncode}: {proc.stderr.strip()}"
         )
-    return proc.stdout.strip()
+    parts = proc.stdout.strip().split()
+    if len(parts) != 2 or len(parts[1]) != 128:
+        raise CorpusValidationError(f"malformed loader output for {elf_path.name}")
+    obs_bytes = max(0, min(64, observed_out_len))
+    return (parts[0], parts[1][: obs_bytes * 2])
 
 
 def _verify_no_symbols_or_leaks(
@@ -335,12 +351,14 @@ def build_corpus(
     *,
     families: tuple[FamilySpec, ...] = FAMILIES,
     configs: tuple[tuple[str, str, str, str], ...] = _CONFIGS,
-    salt: str = "w7-r101-corpus-v1",
+    salt: str | None = None,
 ) -> BuiltCorpus:
     """Compile, strip, verify by executing stripped ELF snapshots, and materialize corpus."""
     _safe_reset_corpus_root(output_root)
     # Require objcopy so `.comment` compiler banners are guaranteed removed.
     _tool_path("objcopy")
+    # Default to a fresh CSPRNG salt so public task IDs and opaque names never reveal labels.
+    effective_salt = secrets.token_hex(16) if salt is None else salt
     public_root = output_root / "public"
     private_root = output_root / "private"
     public_root.mkdir(parents=True)
@@ -350,21 +368,39 @@ def build_corpus(
     truths: list[GroundTruth] = []
     manifest_rows: list[dict[str, object]] = []
     seen_variant_ids: set[str] = set()
+    seen_task_ids: set[str] = set()
     seen_cand_owner: dict[str, tuple[str, str, str]] = {}
 
     with tempfile.TemporaryDirectory(prefix="blind-corpus-build-") as td:
         build_root = Path(td)
         loader = _build_stripped_elf_loader(build_root)
         for spec in families:
-            obs_digest = _sha256_text(f"{salt}:obs:{spec.observation_name}")
-            spec_digest = _sha256_text(f"{salt}:spec:{spec.spec_name}:{spec.min_len}:{spec.max_len}")
+            if not spec.positive_inputs_hex:
+                raise CorpusValidationError(f"family {spec.family_id} has no positive input vectors")
+            for vec_hex in spec.positive_inputs_hex:
+                vlen = len(bytes.fromhex(vec_hex))
+                if vlen < spec.min_len or (spec.max_len is not None and vlen > spec.max_len):
+                    raise CorpusValidationError(
+                        f"positive vector len={vlen} outside domain [{spec.min_len}, {spec.max_len}] "
+                        f"for {spec.family_id}"
+                    )
+            obs_digest = _sha256_text(f"{effective_salt}:obs:{spec.observation_name}")
+            spec_digest = _sha256_text(
+                f"{effective_salt}:spec:{spec.spec_name}:{spec.min_len}:{spec.max_len}"
+            )
             ref_digest = _sha256_text(spec.ref_c)
             for compiler, opt_level, stratum, polarity in configs:
                 variant_id = f"{spec.family_id}_{compiler}_{opt_level.lstrip('-')}_{stratum}_{polarity}"
                 if variant_id in seen_variant_ids:
                     raise CorpusValidationError(f"duplicate variant_id {variant_id!r}")
                 seen_variant_ids.add(variant_id)
-                task_id = _opaque_task_id(salt, variant_id)
+                if salt is None:
+                    task_id = f"task-{secrets.token_hex(8)}"
+                    while task_id in seen_task_ids:
+                        task_id = f"task-{secrets.token_hex(8)}"
+                else:
+                    task_id = _opaque_task_id(effective_salt, variant_id)
+                seen_task_ids.add(task_id)
                 cand_c = spec.pos_c if polarity == "pos" else spec.neg_c
                 expected = (
                     ExpectedOutcome.EQUIVALENT if polarity == "pos" else ExpectedOutcome.DIFFERENT
@@ -398,8 +434,8 @@ def build_corpus(
                     )
                 seen_cand_owner.setdefault(res_cand.sha256, owner_key)
 
-                public_spec_name = f"spec-{hashlib.sha256(f'{salt}:{task_id}:spec'.encode()).hexdigest()[:12]}"
-                public_obs_name = f"obs-{hashlib.sha256(f'{salt}:{task_id}:obs'.encode()).hexdigest()[:12]}"
+                public_spec_name = f"spec-{hashlib.sha256(f'{effective_salt}:{task_id}:spec'.encode()).hexdigest()[:12]}"
+                public_obs_name = f"obs-{hashlib.sha256(f'{effective_salt}:{task_id}:obs'.encode()).hexdigest()[:12]}"
                 subj_ref = SubjectDescriptor(
                     role="reference",
                     image_filename=res_ref.image_filename,
@@ -493,13 +529,15 @@ def build_corpus(
                     pub_dir / res_cand.image_filename, pub_dir, spec, (output_root, private_root)
                 )
 
-                # Verify directly by executing the stripped public ELF64 images.
+                # Verify directly by executing the stripped public ELF64 images
+                # and comparing ONLY the declared observation (return scalar + observed slice).
                 if expected == ExpectedOutcome.EQUIVALENT:
                     ref_pub = pub_dir / res_ref.image_filename
                     cand_pub = pub_dir / res_cand.image_filename
                     for vec_hex in spec.positive_inputs_hex:
-                        out_r = _exec_stripped_elf(loader, ref_pub, vec_hex)
-                        out_c = _exec_stripped_elf(loader, cand_pub, vec_hex)
+                        obs_len = spec.observed_out_len(len(bytes.fromhex(vec_hex)))
+                        out_r = _exec_stripped_elf_observed(loader, ref_pub, vec_hex, obs_len)
+                        out_c = _exec_stripped_elf_observed(loader, cand_pub, vec_hex, obs_len)
                         if out_r != out_c:
                             raise CorpusValidationError(
                                 f"stripped positive pair {variant_id} diverged on {vec_hex}: {out_r} != {out_c}"
@@ -509,9 +547,11 @@ def build_corpus(
                         paths: tuple[Path, ...],
                         _b: EvaluationBinding,
                         w: PrivateWitness,
+                        _spec: FamilySpec = spec,
                     ) -> tuple[bool, str]:
-                        out_r = _exec_stripped_elf(loader, paths[0], w.input_bytes_hex)
-                        out_c = _exec_stripped_elf(loader, paths[1], w.input_bytes_hex)
+                        obs_len = _spec.observed_out_len(len(bytes.fromhex(w.input_bytes_hex)))
+                        out_r = _exec_stripped_elf_observed(loader, paths[0], w.input_bytes_hex, obs_len)
+                        out_c = _exec_stripped_elf_observed(loader, paths[1], w.input_bytes_hex, obs_len)
                         if out_r != out_c:
                             return (True, f"{out_r} != {out_c}")
                         return (False, "equal")

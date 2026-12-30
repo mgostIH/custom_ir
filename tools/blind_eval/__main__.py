@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 from typing import Any
 
 from .corpus import build_corpus
@@ -80,20 +82,33 @@ def main(argv: list[str] | None = None) -> int:
         }
     )
     report_path = out_root / "report.json"
-    report_path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    if report_path.is_symlink() or report_path.is_dir():
+        raise RuntimeError(f"refusing to write through unsafe report path {report_path}")
+    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    fd, raw_tmp = tempfile.mkstemp(prefix=".report-", suffix=".json", dir=out_root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(serialized)
+        Path(raw_tmp).replace(report_path)
+    except Exception:
+        Path(raw_tmp).unlink(missing_ok=True)
+        raise
     failed = report.index_summary["subjects_indexed_fail"]
-    status = "BLIND_EVAL_FAIL" if (report.any_release_blocker or failed > 0) else "BLIND_EVAL_OK"
+    rejected = report.rejected_count
+    status = (
+        "BLIND_EVAL_FAIL"
+        if (report.any_release_blocker or failed > 0 or rejected > 0)
+        else "BLIND_EVAL_OK"
+    )
     print(
         f"{status} tasks={len(corpus.tasks)} arms={len(ALL_ARMS)} "
         f"indexed_ok={report.index_summary['subjects_indexed_ok']} "
         f"indexed_fail={failed} "
+        f"rejected={rejected} "
         f"release_blocker={report.any_release_blocker} "
         f"manifest={corpus.manifest_sha256[:16]}"
     )
-    return 1 if (report.any_release_blocker or failed > 0) else 0
+    return 1 if (report.any_release_blocker or failed > 0 or rejected > 0) else 0
 
 
 if __name__ == "__main__":

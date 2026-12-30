@@ -1,9 +1,9 @@
 """Honest blind A-F (+ E0/E1/F0/F1) evaluation runner atop `tools/blind_harness/`.
 
-Indexes every stripped ELF inside an isolated per-arm/per-task cache using the
-frozen `custom-ir` release binary, adjudicates strictly via `adjudicate_submission`,
-and reports real admission/lifting telemetry without spoofing unimplemented
-autonomous discovery-to-cert-v2 CLI verdicts.
+Indexes every stripped ELF inside a fresh isolated per-arm/per-task cache using
+the frozen `custom-ir` release binary, adjudicates strictly via
+`adjudicate_submission`, and reports real admission/lifting telemetry without
+spoofing unimplemented autonomous discovery-to-cert-v2 CLI verdicts.
 """
 
 from __future__ import annotations
@@ -16,7 +16,11 @@ import subprocess
 import time
 from typing import Any
 
-from tools.blind_harness.adjudicate import adjudicate_submission, prepare_arm_cache
+from tools.blind_harness.adjudicate import (
+    CorpusValidationError,
+    adjudicate_submission,
+    prepare_arm_cache,
+)
 from tools.blind_harness.metrics import (
     compute_metrics,
     compute_paired_transitions,
@@ -32,6 +36,7 @@ from tools.blind_harness.schema import (
     SchemaError,
     SubmittedResult,
 )
+from tools.blind_harness.strip import sha256_file
 
 from .corpus import BuiltCorpus, CorpusTask
 
@@ -69,6 +74,7 @@ class EvalReport:
     paired: list[dict[str, Any]]
     index_summary: dict[str, Any]
     index_failures: list[dict[str, str]]
+    rejected_count: int
     records_by_arm: dict[str, tuple[AdjudicatedRecord, ...]]
     any_release_blocker: bool
 
@@ -80,8 +86,11 @@ def _index_subject(
     out_dir: Path,
     tag: str,
     timeout_s: float,
-) -> tuple[bool, float, int, dict[str, Any]]:
-    """Run real `custom-ir index elf` inside the arm's isolated cache dir."""
+) -> tuple[str, float, int, dict[str, Any]]:
+    """Run real `custom-ir index elf` inside the arm's isolated cache dir.
+
+    Returns status in `{"ok", "timeout", "failed"}`.
+    """
     idx_path = out_dir / f"{tag}.index"
     prof_path = out_dir / f"{tag}.profile.json"
     t0 = time.monotonic()
@@ -106,24 +115,24 @@ def _index_subject(
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
-        return (False, time.monotonic() - t0, 0, {"error": f"timeout_after_{timeout_s}s"})
+        return ("timeout", time.monotonic() - t0, 0, {"error": f"timeout_after_{timeout_s:.3f}s"})
     except OSError as exc:
-        return (False, time.monotonic() - t0, 0, {"error": str(exc)[:240]})
+        return ("failed", time.monotonic() - t0, 0, {"error": str(exc)[:240]})
     elapsed = time.monotonic() - t0
     if proc.returncode != 0:
-        return (False, elapsed, 0, {"error": proc.stderr.strip()[:240] or f"rc={proc.returncode}"})
+        return ("failed", elapsed, 0, {"error": proc.stderr.strip()[:240] or f"rc={proc.returncode}"})
     if not idx_path.is_file() or idx_path.stat().st_size == 0:
-        return (False, elapsed, 0, {"error": "missing_or_empty_index"})
+        return ("failed", elapsed, 0, {"error": "missing_or_empty_index"})
     idx_bytes = idx_path.stat().st_size
     if not prof_path.is_file():
-        return (False, elapsed, idx_bytes, {"error": "missing_profile_json"})
+        return ("failed", elapsed, idx_bytes, {"error": "missing_profile_json"})
     try:
         loaded = json.loads(prof_path.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
-            return (False, elapsed, idx_bytes, {"error": "non_object_profile_json"})
-    except (OSError, json.JSONDecodeError) as exc:
-        return (False, elapsed, idx_bytes, {"error": f"corrupt_profile_json:{exc}"[:240]})
-    return (True, elapsed, idx_bytes, loaded)
+            return ("failed", elapsed, idx_bytes, {"error": "non_object_profile_json"})
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return ("failed", elapsed, idx_bytes, {"error": f"corrupt_profile_json:{exc}"[:240]})
+    return ("ok", elapsed, idx_bytes, loaded)
 
 
 def run_blind_eval(
@@ -136,13 +145,16 @@ def run_blind_eval(
     bootstrap_resamples: int = 200,
 ) -> EvalReport:
     """Execute real stripped-ELF indexing and honest adjudication per arm."""
-    if not custom_ir_bin.is_file() or not os.access(custom_ir_bin, os.X_OK):
-        raise FileNotFoundError(f"executable custom-ir binary not found: {custom_ir_bin}")
+    resolved_bin = custom_ir_bin.resolve()
+    if not resolved_bin.is_file() or not os.access(resolved_bin, os.X_OK):
+        raise FileNotFoundError(f"executable custom-ir binary not found: {resolved_bin}")
     if len(set(arms)) != len(arms):
         raise SchemaError("duplicate arms supplied to run_blind_eval")
     if not arms:
         raise SchemaError("at least one arm is required")
 
+    resolved_cache_root = cache_root.resolve()
+    resolved_private_root = corpus.private_root.resolve()
     selected = corpus.tasks if tasks is None else tasks
     expected_ids = frozenset(ct.task.task_id for ct in selected)
 
@@ -152,6 +164,10 @@ def run_blind_eval(
 
     indexed_ok = 0
     indexed_fail = 0
+    subjects_attempted = 0
+    subjects_skipped = 0
+    subjects_timed_out = 0
+    rejected_count = 0
     index_times: list[float] = []
     index_sizes: list[int] = []
     profile_keys: set[str] = set()
@@ -162,20 +178,62 @@ def run_blind_eval(
         for ct in selected:
             pub = ct.task
             binding = pub.binding
-            cache_manifest = prepare_arm_cache(cache_root, arm, pub.task_id)
-            cdir = cache_manifest.cache_dir
+            resolved_pub_dir = ct.public_dir.resolve()
+            cache_manifest = prepare_arm_cache(resolved_cache_root, arm, pub.task_id)
+            cdir = cache_manifest.cache_dir.resolve()
+            # Refuse pre-populated arm caches so implicit files such as
+            # `accepted_premises.json` cannot leak state across runs or arms.
+            existing_entries = {p.name for p in cdir.iterdir()}
+            if existing_entries != {"cache_manifest.json"}:
+                raise CorpusValidationError(
+                    f"arm cache dir is not fresh for ({arm.value}, {pub.task_id}): {sorted(existing_entries)}"
+                )
 
             accessed: list[str] = []
             total_wall = 0.0
             total_idx_bytes = 0
             all_indexed = True
+            saw_timeout = False
             fail_details: list[str] = []
             for idx, subj in enumerate(pub.subjects):
-                elf_path = ct.public_dir / subj.image_filename
+                raw_elf = resolved_pub_dir / subj.image_filename
+                if raw_elf.is_symlink():
+                    indexed_fail += 1
+                    all_indexed = False
+                    err = f"symlinked_subject_image_s{idx}"
+                    fail_details.append(err)
+                    index_failures.append(
+                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
+                    )
+                    continue
+                elf_path = raw_elf.resolve()
+                try:
+                    elf_path.relative_to(resolved_pub_dir)
+                except ValueError:
+                    indexed_fail += 1
+                    all_indexed = False
+                    err = f"escaped_subject_image_s{idx}"
+                    fail_details.append(err)
+                    index_failures.append(
+                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
+                    )
+                    continue
                 accessed.append(str(elf_path))
+                if not elf_path.is_file() or sha256_file(elf_path) != subj.image_sha256:
+                    indexed_fail += 1
+                    all_indexed = False
+                    err = f"subject_hash_mismatch_before_index_s{idx}"
+                    fail_details.append(err)
+                    index_failures.append(
+                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
+                    )
+                    continue
+
                 remaining_s = pub.max_wall_seconds - total_wall
                 if remaining_s <= 0.0:
                     indexed_fail += 1
+                    subjects_skipped += 1
+                    saw_timeout = True
                     all_indexed = False
                     err = f"timeout_budget_exhausted_before_s{idx}"
                     fail_details.append(f"s{idx}:{err}")
@@ -183,19 +241,24 @@ def run_blind_eval(
                         {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
                     )
                     continue
-                ok, dt, sz, prof = _index_subject(
-                    custom_ir_bin, elf_path, subj.entry_pc, cdir, f"s{idx}", remaining_s
+
+                subjects_attempted += 1
+                status, dt, sz, prof = _index_subject(
+                    resolved_bin, elf_path, subj.entry_pc, cdir, f"s{idx}", remaining_s
                 )
                 total_wall += dt
                 total_idx_bytes += sz
                 index_times.append(dt)
-                if ok:
+                if status == "ok":
                     indexed_ok += 1
                     index_sizes.append(sz)
                     profile_keys.update(str(k) for k in prof.keys())
                 else:
                     indexed_fail += 1
                     all_indexed = False
+                    if status == "timeout":
+                        subjects_timed_out += 1
+                        saw_timeout = True
                     err = str(prof.get("error", "index_failed"))
                     fail_details.append(f"s{idx}:{err}")
                     index_failures.append(
@@ -207,8 +270,12 @@ def run_blind_eval(
             # Work units remain 0 (output `.index` byte size is reported separately in
             # `index_summary.total_index_bytes`, never conflated with solver work).
             if not all_indexed:
-                inc_reason = IncompleteReason.TRANSITION_RECOVERY
-                milestone = "custom_ir_index_elf"
+                if saw_timeout:
+                    inc_reason = IncompleteReason.TIMEOUT
+                    milestone = "index_timeout"
+                else:
+                    inc_reason = IncompleteReason.TRANSITION_RECOVERY
+                    milestone = "custom_ir_index_elf"
                 note = f"index_failed: {'; '.join(fail_details)}"
             else:
                 inc_reason = IncompleteReason.NO_APPLICABLE_THEORY
@@ -251,16 +318,18 @@ def run_blind_eval(
             )
             rec = adjudicate_submission(
                 pub,
-                ct.public_dir,
+                resolved_pub_dir,
                 ct.truth,
                 sub,
-                discovery_root=ct.public_dir,
+                discovery_root=resolved_pub_dir,
                 arm_cache_dir=cdir,
-                cache_root=cache_root,
-                private_paths=(corpus.private_root,),
+                cache_root=resolved_cache_root,
+                private_paths=(resolved_private_root,),
                 runner_wall_seconds=total_wall,
                 runner_work_units=0,
             )
+            if rec.outcome == OutcomeKind.REJECTED:
+                rejected_count += 1
             arm_records.append(rec)
 
         rec_tuple = tuple(arm_records)
@@ -283,11 +352,15 @@ def run_blind_eval(
     any_blocker = any(m["release_blocker"] for m in arm_metrics.values())
     index_summary = {
         "arms_executed": len(arms),
+        "subjects_attempted": subjects_attempted,
+        "subjects_skipped": subjects_skipped,
+        "subjects_timed_out": subjects_timed_out,
         "subjects_indexed_ok": indexed_ok,
         "subjects_indexed_fail": indexed_fail,
+        "rejected_count": rejected_count,
         "total_index_seconds": round(sum(index_times), 4),
-        "mean_index_seconds_per_subject": (
-            round(sum(index_times) / len(index_times), 4) if index_times else 0.0
+        "mean_index_seconds_per_attempted_subject": (
+            round(sum(index_times) / subjects_attempted, 4) if subjects_attempted else 0.0
         ),
         "total_index_bytes": sum(index_sizes),
         "observed_profile_keys": sorted(profile_keys),
@@ -298,6 +371,7 @@ def run_blind_eval(
         paired=paired,
         index_summary=index_summary,
         index_failures=index_failures,
+        rejected_count=rejected_count,
         records_by_arm=records_by_arm,
         any_release_blocker=any_blocker,
     )

@@ -30,6 +30,21 @@ class FamilySpec:
     positive_inputs_hex: tuple[str, ...]
     negative_witness_hex: str
 
+    def observed_out_len(self, input_len: int) -> int:
+        if self.observation_name == "ret_and_out1":
+            return 1
+        if self.observation_name == "ret_and_out4":
+            return 4
+        if self.observation_name == "ret_and_out16":
+            return 16
+        if self.observation_name == "ret_and_out_len":
+            cap = self.max_len if self.max_len is not None else 64
+            return min(input_len, cap)
+        if self.observation_name == "ret_and_out_plus3":
+            cap = self.max_len if self.max_len is not None else 32
+            return min(input_len, cap) + 3
+        raise ValueError(f"unknown observation_name {self.observation_name!r}")
+
 
 _COMMON_HEADER = """\
 #include <stdint.h>
