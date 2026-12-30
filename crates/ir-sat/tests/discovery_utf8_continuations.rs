@@ -142,16 +142,20 @@ fn compiled_originals_and_shared_finishes() -> Result<(), Box<dyn std::error::Er
                     match ch {
                         '\\' => match chars.next() {
                             Some('u') => {
-                                let hex: String = chars.by_ref().take(4).collect();
-                                let code = u32::from_str_radix(&hex, 16)
-                                    .unwrap_or_else(|e| panic!("invalid JSON \\u escape {hex:?}: {e}"));
+                                let parse_hex4 = |chars: &mut std::str::Chars<'_>| -> u32 {
+                                    let hex: String = chars.by_ref().take(4).collect();
+                                    assert!(
+                                        hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+                                        "invalid JSON \\u escape {hex:?}"
+                                    );
+                                    u32::from_str_radix(&hex, 16)
+                                        .expect("validated 4 ASCII hex digits")
+                                };
+                                let code = parse_hex4(&mut chars);
                                 let decoded = if (0xD800..=0xDBFF).contains(&code) {
                                     assert_eq!(chars.next(), Some('\\'), "unpaired high surrogate");
                                     assert_eq!(chars.next(), Some('u'), "unpaired high surrogate");
-                                    let low_hex: String = chars.by_ref().take(4).collect();
-                                    let low = u32::from_str_radix(&low_hex, 16).unwrap_or_else(|e| {
-                                        panic!("invalid JSON low surrogate {low_hex:?}: {e}")
-                                    });
+                                    let low = parse_hex4(&mut chars);
                                     assert!(
                                         (0xDC00..=0xDFFF).contains(&low),
                                         "invalid low surrogate {low:#x}"
@@ -173,7 +177,7 @@ fn compiled_originals_and_shared_finishes() -> Result<(), Box<dyn std::error::Er
                             Some('r') => current.push('\r'),
                             Some('t') => current.push('\t'),
                             Some(other) => panic!("unsupported JSON escape \\{other}"),
-                            None => break,
+                            None => panic!("truncated JSON escape"),
                         },
                         '"' => {
                             in_string = false;
