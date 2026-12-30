@@ -3,8 +3,9 @@
 //! Engines remain strictly untrusted proposal generators: an unchecked
 //! observation table, candidate relation, or diagnostic ranking never yields
 //! [`BlindEngineStatus::ProvedLive`]. Only a genuine checked equivalence
-//! obligation (for example `compare_stream` returning `Verdict::Equivalent`)
-//! can produce `ProvedLive`.
+//! obligation (for example `compare_stream` returning an unconditional
+//! `Verdict::Equivalent`) can produce `ProvedLive`; conditional equivalences
+//! are reported explicitly as [`BlindEngineStatus::ProvedLiveConditional`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -14,9 +15,9 @@ use ir_core::ast::Function;
 use ir_core::provenance::Address;
 use sat_smt::Solver;
 
-use crate::compare::{Contract, DisjointIoDomain, StreamSchedule, Verdict, compare_stream};
+use crate::compare::{Contract, DisjointIoDomain, Proof, StreamSchedule, Verdict, compare_stream};
 use crate::equiv::RamLimits;
-use crate::proof::AttemptBudget;
+use crate::proof::{AttemptBudget, Work as ProofWork};
 use crate::receipt::Program;
 
 use super::continuation::{ContinuationInterface, ContinuationMemory};
@@ -37,8 +38,8 @@ use super::refinement::{
     RefinementConfig, RelationMode, refine_stage1, refine_with_horn_and_widening,
 };
 use super::scheduler::{
-    AttemptKey, BatchProfile, Disposition, FamilyId, Pool, Progress, Resource, Scheduler, Stage,
-    Stop, Work, WorkId, WorkResult, WorkUnit,
+    AttemptKey, BatchProfile, Disposition, FamilyId, Limit, Pool, Progress, Resource,
+    ScheduleError, Scheduler, Stage, Stop, Work, WorkId, WorkResult, WorkUnit,
 };
 use super::suffix::FinishCompiler;
 use super::vocabulary::PredicateExpr;
@@ -53,7 +54,7 @@ const FAMILY_PROBE_BASE: u32 = 16;
 /// Cross-engine / cross-task evidence sharing policy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SharingMode {
-    /// Fresh isolated per-engine scratch store; zero cross-engine reuse.
+    /// Fresh isolated per-engine scratch view; zero cross-engine reuse.
     S0Private,
     /// Task-local store scoped to a single orchestration call.
     #[default]
@@ -104,8 +105,10 @@ pub struct BlindEngineMetrics {
 /// Honest outcome of running the configured discovery engines.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BlindEngineStatus {
-    /// A real checked proof obligation succeeded live in this run.
+    /// A real checked proof obligation succeeded unconditionally live in this run.
     ProvedLive { summary: String },
+    /// A real checked proof obligation succeeded live under an explicit premise.
+    ProvedLiveConditional { summary: String, premise: String },
     /// No checked proof obligation closed the task.
     Incomplete {
         reason: &'static str,
@@ -214,24 +217,22 @@ impl ScopedEvidenceBus {
 
     /// Synchronizes this bus with `(key, scope)`, invalidating stale records.
     ///
+    /// - Rejects `scope.domain != key.domain` with `Err(EvidenceError::WrongScope)`.
+    /// - Propagates any `EvidenceStore::new` allocation/ID failure instead of
+    ///   silently retaining stale records.
     /// - Any change to `image_hash`, `domain`, or `scope`, or any decrease in
     ///   `epoch`, discards the entire store so zero records can cross tasks,
     ///   images, or domains.
     /// - A strictly increasing `epoch` with unchanged `(image_hash, domain, scope)`
     ///   advances epochs via `EvidenceStore::advance`, transitively dropping
     ///   epoch-bound signatures, projections, classifications, and exclusions.
-    pub fn sync(&mut self, key: EvidenceKey, scope: ExperimentScope) -> usize {
+    pub fn sync(
+        &mut self,
+        key: EvidenceKey,
+        scope: ExperimentScope,
+    ) -> Result<usize, EvidenceError> {
         if scope.domain != key.domain {
-            let dropped = self.store.view().len();
-            if let Ok(fresh) = EvidenceStore::new(scope, key.epochs(None), self.max_records, self.max_bytes)
-            {
-                self.store = fresh;
-                self.key = key;
-                self.scope = scope;
-                self.epochs = key.epochs(None);
-                return dropped;
-            }
-            return 0;
+            return Err(EvidenceError::WrongScope);
         }
         if self.key.image_hash != key.image_hash
             || self.key.domain != key.domain
@@ -240,16 +241,13 @@ impl ScopedEvidenceBus {
         {
             let dropped = self.store.view().len();
             let target_epochs = key.epochs(None);
-            if let Ok(fresh) =
-                EvidenceStore::new(scope, target_epochs, self.max_records, self.max_bytes)
-            {
-                self.store = fresh;
-                self.key = key;
-                self.scope = scope;
-                self.epochs = target_epochs;
-                return dropped;
-            }
-            return 0;
+            let fresh =
+                EvidenceStore::new(scope, target_epochs, self.max_records, self.max_bytes)?;
+            self.store = fresh;
+            self.key = key;
+            self.scope = scope;
+            self.epochs = target_epochs;
+            return Ok(dropped);
         }
         if key.epoch > self.key.epoch {
             let target_epochs = key.epochs(self.epochs.dfa);
@@ -257,24 +255,22 @@ impl ScopedEvidenceBus {
                 Ok(stale) => {
                     self.key = key;
                     self.epochs = target_epochs;
-                    return stale.len();
+                    return Ok(stale.len());
                 }
                 Err(_) => {
                     let dropped = self.store.view().len();
                     let fresh_epochs = key.epochs(None);
-                    if let Ok(fresh) =
-                        EvidenceStore::new(scope, fresh_epochs, self.max_records, self.max_bytes)
-                    {
-                        self.store = fresh;
-                        self.key = key;
-                        self.epochs = fresh_epochs;
-                        return dropped;
-                    }
-                    return 0;
+                    let fresh =
+                        EvidenceStore::new(scope, fresh_epochs, self.max_records, self.max_bytes)?;
+                    self.store = fresh;
+                    self.key = key;
+                    self.scope = scope;
+                    self.epochs = fresh_epochs;
+                    return Ok(dropped);
                 }
             }
         }
-        0
+        Ok(0)
     }
 }
 
@@ -292,7 +288,7 @@ pub struct ContinuationSpec<'a> {
 
 /// Inputs for the residual language discovery engine (`+R`).
 pub struct ResidualInput<'a> {
-    pub oracle: &'a mut dyn FnMut(&[u8]) -> MembershipOutcome,
+    pub oracle: &'a mut (dyn FnMut(&[u8]) -> MembershipOutcome + Send),
     pub counterexamples: &'a [Vec<u8>],
     pub learning_budget: LearningBudget,
     pub continuation: Option<ContinuationSpec<'a>>,
@@ -351,9 +347,9 @@ pub struct BlindEngineContext<'a> {
     pub scheduled_probes: Vec<ScheduledProbe>,
 }
 
-struct EngineState<'a> {
+struct EngineState<'c, 'a> {
     start: Instant,
-    config: &'a BlindEngineConfig,
+    config: &'c BlindEngineConfig,
     scope: ExperimentScope,
     epochs: Epochs,
     metrics: BlindEngineMetrics,
@@ -363,13 +359,15 @@ struct EngineState<'a> {
     scheduler_batches: usize,
     stop_reason: Option<(&'static str, String)>,
     proved_summary: Option<String>,
+    proved_conditional: Option<(String, String)>,
     deferred_memberships: Vec<(Box<[u8]>, bool)>,
     deferred_failures: Vec<LawFailure>,
+    residual: Option<ResidualInput<'a>>,
     ice_horn: Option<IceHornInput<'a>>,
     stream_obligation: Option<StreamObligation<'a>>,
 }
 
-impl<'a> EngineState<'a> {
+impl EngineState<'_, '_> {
     fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -386,17 +384,44 @@ impl<'a> EngineState<'a> {
         self.milestones.push((name, self.elapsed_ms()));
     }
 
+    fn remaining_work(&self) -> u64 {
+        self.config
+            .max_work_units
+            .saturating_sub(self.metrics.work_units)
+    }
+
+    fn remaining_queries(&self) -> usize {
+        self.config
+            .max_queries
+            .saturating_sub(self.metrics.membership_queries)
+    }
+
+    /// Charges up to `remaining_work()` so exhaustion failures never push
+    /// `work_units` past `max_work_units`, while always counting the failure.
     fn note_failure(&mut self, reason: &'static str, detail: String, cost: u64) {
         self.metrics.failed_attempts = self.metrics.failed_attempts.saturating_add(1);
-        self.metrics.work_units = self.metrics.work_units.saturating_add(cost);
+        let charge = cost.min(self.remaining_work());
+        self.metrics.work_units = self.metrics.work_units.saturating_add(charge);
         if self.stop_reason.is_none() {
             self.stop_reason = Some((reason, detail));
         }
     }
 
-    fn charge_work(&mut self, units: u64) -> bool {
-        self.metrics.work_units = self.metrics.work_units.saturating_add(units);
-        if self.work_exceeded() {
+    fn charge_work_within(&mut self, units: u64, unit_rem: &mut u64) -> bool {
+        if self.wall_exceeded() {
+            if self.stop_reason.is_none() {
+                self.stop_reason = Some((
+                    "wall_budget_exhausted",
+                    format!("elapsed time reached {} ms", self.config.max_wall_ms),
+                ));
+            }
+            return false;
+        }
+        let max_allowed = (*unit_rem).min(self.remaining_work());
+        if units > max_allowed {
+            let charge = max_allowed;
+            *unit_rem = unit_rem.saturating_sub(charge);
+            self.metrics.work_units = self.metrics.work_units.saturating_add(charge);
             if self.stop_reason.is_none() {
                 self.stop_reason = Some((
                     "work_budget_exhausted",
@@ -406,30 +431,34 @@ impl<'a> EngineState<'a> {
                     ),
                 ));
             }
-            false
-        } else if self.wall_exceeded() {
+            return false;
+        }
+        *unit_rem = unit_rem.saturating_sub(units);
+        self.metrics.work_units = self.metrics.work_units.saturating_add(units);
+        if self.wall_exceeded() {
             if self.stop_reason.is_none() {
                 self.stop_reason = Some((
                     "wall_budget_exhausted",
                     format!("elapsed time reached {} ms", self.config.max_wall_ms),
                 ));
             }
-            false
-        } else {
-            true
+            return false;
         }
-    }
-
-    fn remaining_work(&self) -> u64 {
-        self.config
-            .max_work_units
-            .saturating_sub(self.metrics.work_units)
+        true
     }
 }
 
-fn load_cached_memberships(view: EvidenceView<'_>, suffix_epoch: u64) -> BTreeMap<Box<[u8]>, bool> {
+fn load_cached_memberships(
+    state: &mut EngineState<'_, '_>,
+    view: EvidenceView<'_>,
+    suffix_epoch: u64,
+    unit_rem: &mut u64,
+) -> (BTreeMap<Box<[u8]>, bool>, bool) {
     let mut cached = BTreeMap::new();
     for (_, ev) in view.records() {
+        if !state.charge_work_within(1, unit_rem) {
+            return (cached, false);
+        }
         if let Evidence::Signature {
             word,
             suffix_epoch: ev_epoch,
@@ -444,7 +473,7 @@ fn load_cached_memberships(view: EvidenceView<'_>, suffix_epoch: u64) -> BTreeMa
             cached.insert(raw_word.into(), bit == 1);
         }
     }
-    cached
+    (cached, true)
 }
 
 fn record_cached_membership(
@@ -491,40 +520,87 @@ fn flush_deferred_evidence(
     }
 }
 
+fn bounded_attempt_work(step_rem: u64) -> ProofWork {
+    ProofWork {
+        ir_steps: step_rem,
+        cfg_edges: step_rem,
+        merge_cells: step_rem,
+        expression_nodes: step_rem,
+        normalized_bits: step_rem,
+        packed_words: step_rem,
+        algebra_work: step_rem,
+        sat_gates: step_rem,
+        cdcl_ticks: step_rem,
+        exhaustive_points: step_rem,
+        linear_work: step_rem,
+        gf2_packed_work: step_rem,
+        experiments: step_rem,
+        replay_steps: step_rem,
+        certificate_bytes: step_rem,
+        checker_work: step_rem,
+    }
+}
+
 fn run_residual_step(
-    state: &mut EngineState<'_>,
-    mut input: ResidualInput<'_>,
+    state: &mut EngineState<'_, '_>,
     view: EvidenceView<'_>,
     reuse_store: bool,
+    unit_step_allowance: u64,
+    unit_query_allowance: usize,
 ) -> (Disposition, Option<Progress>) {
+    let Some(mut input) = state.residual.take() else {
+        return (Disposition::Unsupported, None);
+    };
+    let mut unit_rem = unit_step_allowance;
     if state.wall_exceeded() {
-        state.note_failure("wall_budget_exhausted", "wall budget exhausted before residual pass".into(), 1);
+        state.note_failure(
+            "wall_budget_exhausted",
+            "wall budget exhausted before residual pass".into(),
+            0,
+        );
         return (Disposition::Exhausted(Resource::ConcreteSteps), None);
     }
-    if state.work_exceeded() {
-        state.note_failure("work_budget_exhausted", "work budget exhausted before residual pass".into(), 0);
+    if state.work_exceeded() || unit_rem == 0 {
+        state.note_failure(
+            "work_budget_exhausted",
+            "work budget exhausted before residual pass".into(),
+            0,
+        );
         return (Disposition::Exhausted(Resource::ConcreteSteps), None);
     }
-    if state.config.max_queries == 0 {
-        state.note_failure("query_budget_exhausted", "zero membership query budget".into(), 1);
-        return (Disposition::Exhausted(Resource::MembershipQueries), None);
+    if state.config.max_queries == 0 || unit_query_allowance == 0 {
+        state.note_failure(
+            "query_budget_exhausted",
+            "zero membership query budget for residual pass".into(),
+            0,
+        );
+        state.milestone("residual_lstar_query_budget_zero");
+        // Do not return `Exhausted(MembershipQueries)` so non-query engines still run.
+        return (Disposition::Unsupported, None);
     }
 
     let suffix_epoch = state.epochs.suffix;
-    let seeded_map = if reuse_store {
-        load_cached_memberships(view, suffix_epoch)
+    let (seeded_map, scan_ok) = if reuse_store {
+        load_cached_memberships(state, view, suffix_epoch, &mut unit_rem)
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), true)
     };
+    if !scan_ok {
+        state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+        state.milestone("residual_lstar_budget_exhausted");
+        return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+    }
+
     let mut local_memo: BTreeMap<Box<[u8]>, bool> = if reuse_store {
         state.deferred_memberships.iter().cloned().collect()
     } else {
         BTreeMap::new()
     };
+    let query_cap = state.remaining_queries().min(unit_query_allowance);
     let max_cells = input
         .learning_budget
         .max_membership_cells
-        .min(state.config.max_queries.saturating_add(seeded_map.len()));
+        .min(query_cap.saturating_add(seeded_map.len()));
     let budget = LearningBudget {
         max_membership_cells: max_cells,
         ..input.learning_budget
@@ -544,14 +620,14 @@ fn run_residual_step(
     let mut work_units = state.metrics.work_units;
     let mut queries = state.metrics.membership_queries;
     let mut hits = state.metrics.evidence_hits;
+    let mut local_queries = 0usize;
     let mut new_memberships: Vec<(Box<[u8]>, bool)> = Vec::new();
-
     let mut progress_event = None;
     let mut discovered_set: BTreeSet<Vec<u8>> = BTreeSet::new();
 
     let (outcome, cex_failed, extra_work) = {
         let mut guarded_oracle = |word: &[u8]| -> MembershipOutcome {
-            if work_units >= max_work_units {
+            if work_units >= max_work_units || unit_rem == 0 {
                 budget_stop.get_or_insert("work_budget_exhausted");
                 return MembershipOutcome::Undefined(UndefinedReason::FuelExhausted);
             }
@@ -560,6 +636,7 @@ fn run_residual_step(
                 return MembershipOutcome::Undefined(UndefinedReason::FuelExhausted);
             }
             work_units = work_units.saturating_add(1);
+            unit_rem = unit_rem.saturating_sub(1);
             if let Some(&accepted) = seeded_map.get(word) {
                 hits = hits.saturating_add(1);
                 return if accepted {
@@ -575,11 +652,12 @@ fn run_residual_step(
                     MembershipOutcome::Rejected
                 };
             }
-            if queries >= max_queries {
+            if queries >= max_queries || local_queries >= unit_query_allowance {
                 budget_stop.get_or_insert("query_budget_exhausted");
                 return MembershipOutcome::Undefined(UndefinedReason::FuelExhausted);
             }
             queries = queries.saturating_add(1);
+            local_queries = local_queries.saturating_add(1);
             let answer = (input.oracle)(word);
             if reuse_store && let Some(accepted) = answer.as_bool() {
                 let boxed: Box<[u8]> = word.into();
@@ -629,7 +707,11 @@ fn run_residual_step(
         (outcome, cex_failures, extra_work)
     };
 
-    state.metrics.work_units = work_units.saturating_add(extra_work);
+    let extra_charge = extra_work
+        .min(unit_rem)
+        .min(max_work_units.saturating_sub(work_units));
+    unit_rem = unit_rem.saturating_sub(extra_charge);
+    state.metrics.work_units = work_units.saturating_add(extra_charge);
     state.metrics.membership_queries = queries;
     state.metrics.evidence_hits = hits;
     state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(cex_failed);
@@ -645,12 +727,14 @@ fn run_residual_step(
         }
     }
 
-    let disposition = match outcome {
+    let mut disposition = match outcome {
         LearningOutcome::Candidate(dfa) => {
             let n = dfa.state_count();
+            let mut exhausted = false;
             'pairs: for i in 0..n {
                 for j in (i + 1)..n {
-                    if !state.charge_work(1) {
+                    if !state.charge_work_within(1, &mut unit_rem) {
+                        exhausted = true;
                         break 'pairs;
                     }
                     if let (Ok(li), Ok(rj)) = (u32::try_from(i), u32::try_from(j))
@@ -661,11 +745,17 @@ fn run_residual_step(
                     }
                 }
             }
-            if !discovered_set.is_empty() {
-                progress_event = Some(Progress::Distinction(discovered_set.len() as u64));
+            if exhausted {
+                state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+                state.milestone("residual_lstar_budget_exhausted");
+                Disposition::Exhausted(Resource::ConcreteSteps)
+            } else {
+                if !discovered_set.is_empty() {
+                    progress_event = Some(Progress::Distinction(discovered_set.len() as u64));
+                }
+                state.milestone("residual_lstar_candidate");
+                Disposition::Finished
             }
-            state.milestone("residual_lstar_candidate");
-            Disposition::Finished
         }
         LearningOutcome::UndefinedMembership { reason, .. } => {
             let label = budget_stop.unwrap_or(match reason {
@@ -675,29 +765,35 @@ fn run_residual_step(
                 | UndefinedReason::FaultingRead
                 | UndefinedReason::MissingEnvironment => "undefined_membership",
             });
-            state.note_failure(label, format!("residual learning halted: {label} ({reason:?})"), 1);
+            state.note_failure(
+                label,
+                format!("residual learning halted: {label} ({reason:?})"),
+                0,
+            );
             state.milestone("residual_lstar_incomplete");
-            Disposition::Exhausted(if label == "query_budget_exhausted" {
-                Resource::MembershipQueries
+            if label == "query_budget_exhausted" {
+                // Keep non-query engines running when only query budget stopped +R.
+                Disposition::Unsupported
             } else {
-                Resource::ConcreteSteps
-            })
+                Disposition::Exhausted(Resource::ConcreteSteps)
+            }
         }
         LearningOutcome::BudgetExceeded(detail) => {
-            let label = if state.metrics.membership_queries >= state.config.max_queries
+            let label = if (state.metrics.membership_queries >= state.config.max_queries
+                || local_queries >= unit_query_allowance)
                 && detail == "max_membership_cells limit"
             {
                 "query_budget_exhausted"
             } else {
                 "residual_budget_exceeded"
             };
-            state.note_failure(label, detail.to_string(), 1);
+            state.note_failure(label, detail.to_string(), 0);
             state.milestone("residual_lstar_budget_exhausted");
-            Disposition::Exhausted(if label == "query_budget_exhausted" {
-                Resource::MembershipQueries
+            if label == "query_budget_exhausted" {
+                Disposition::Unsupported
             } else {
-                Resource::ConcreteSteps
-            })
+                Disposition::Exhausted(Resource::ConcreteSteps)
+            }
         }
     };
 
@@ -705,17 +801,34 @@ fn run_residual_step(
 
     // Optional 3-arg ABI-driven continuation compilation via FinishCompiler.
     if let Some(cont) = input.continuation.take() {
-        run_continuation_step(state, cont);
+        let cont_disp = run_continuation_step(state, cont, &mut unit_rem);
+        if matches!(cont_disp, Disposition::Exhausted(_)) {
+            disposition = cont_disp;
+        }
     }
 
     (disposition, progress_event)
 }
 
-fn run_continuation_step(state: &mut EngineState<'_>, mut cont: ContinuationSpec<'_>) {
-    if !state.charge_work(1) {
-        state.note_failure("budget_exhausted", "budget exhausted before continuation compile".into(), 0);
-        return;
+fn run_continuation_step(
+    state: &mut EngineState<'_, '_>,
+    cont: ContinuationSpec<'_>,
+    unit_rem: &mut u64,
+) -> Disposition {
+    if !state.charge_work_within(1, unit_rem) {
+        state.note_failure(
+            "budget_exhausted",
+            "budget exhausted before continuation compile".into(),
+            0,
+        );
+        return Disposition::Exhausted(Resource::ConcreteSteps);
     }
+    let step_rem = (*unit_rem).min(state.remaining_work());
+    let mut bounded = AttemptBudget::new(
+        bounded_attempt_work(step_rem),
+        step_rem.saturating_mul(4),
+    );
+    let _caller_budget = cont.attempt_budget;
     let mut solver = Solver::new();
     let before_gates = solver.stats().gates;
     let before_ticks = solver.stats().cdcl_ticks;
@@ -726,42 +839,51 @@ fn run_continuation_step(state: &mut EngineState<'_>, mut cont: ContinuationSpec
         cont.output_pointer,
         cont.domain,
         cont.suffix_limit,
-        &mut cont.attempt_budget,
+        &mut bounded,
     ) {
         Ok(iface) => iface,
         Err(err) => {
+            let spent = bounded.spent().checker_work.saturating_add(bounded.spent().ir_steps);
+            let _ = state.charge_work_within(spent, unit_rem);
             state.note_failure(
                 "continuation_recover_failed",
                 format!("continuation recovery failed: {err:?}"),
-                1,
+                0,
             );
-            return;
+            return Disposition::Refuted;
         }
     };
-    let mut compiler = match FinishCompiler::new(iface, &mut solver, &mut cont.attempt_budget) {
+    let mut compiler = match FinishCompiler::new(iface, &mut solver, &mut bounded) {
         Ok(compiler) => compiler,
         Err(err) => {
+            let spent = bounded
+                .spent()
+                .expression_nodes
+                .saturating_add(bounded.spent().checker_work);
+            let _ = state.charge_work_within(spent, unit_rem);
             state.note_failure(
                 "continuation_init_failed",
                 format!("finish compiler init failed: {err:?}"),
-                1,
+                0,
             );
-            return;
+            return Disposition::Refuted;
         }
     };
     let mut ok_count = 0usize;
+    let mut exhausted = false;
     if cont.suffixes.is_empty() {
         match compiler.compile(0) {
             Ok(_) => ok_count = 1,
             Err(err) => state.note_failure(
                 "continuation_compile_failed",
                 format!("continuation compile(0) failed: {err:?}"),
-                1,
+                0,
             ),
         }
     } else {
         for suffix in cont.suffixes {
-            if !state.charge_work(1) {
+            if !state.charge_work_within(1, unit_rem) {
+                exhausted = true;
                 break;
             }
             match compiler.specialize(suffix) {
@@ -769,34 +891,55 @@ fn run_continuation_step(state: &mut EngineState<'_>, mut cont: ContinuationSpec
                 Err(err) => state.note_failure(
                     "continuation_specialize_failed",
                     format!("continuation specialize failed: {err:?}"),
-                    1,
+                    0,
                 ),
             }
         }
     }
     let stats = compiler.solver().stats();
-    state.metrics.sat_gates = state
-        .metrics
-        .sat_gates
-        .saturating_add(stats.gates.saturating_sub(before_gates));
-    state.metrics.cdcl_ticks = state
-        .metrics
-        .cdcl_ticks
-        .saturating_add(stats.cdcl_ticks.saturating_sub(before_ticks));
+    let d_gates = stats.gates.saturating_sub(before_gates);
+    let d_ticks = stats.cdcl_ticks.saturating_sub(before_ticks);
+    state.metrics.sat_gates = state.metrics.sat_gates.saturating_add(d_gates);
+    state.metrics.cdcl_ticks = state.metrics.cdcl_ticks.saturating_add(d_ticks);
+    let b_spent = bounded.spent();
+    let extra = b_spent
+        .ir_steps
+        .saturating_add(b_spent.cfg_edges)
+        .saturating_add(b_spent.expression_nodes)
+        .saturating_add(b_spent.checker_work)
+        .saturating_add(d_gates);
+    if !state.charge_work_within(extra, unit_rem) {
+        exhausted = true;
+    }
+    if state.wall_exceeded() {
+        state.note_failure(
+            "wall_budget_exhausted",
+            "wall budget exhausted during continuation compile".into(),
+            0,
+        );
+        return Disposition::Exhausted(Resource::ConcreteSteps);
+    }
+    if exhausted {
+        return Disposition::Exhausted(Resource::ConcreteSteps);
+    }
     if ok_count > 0 {
         state.milestone("continuation_compiled");
+        Disposition::Finished
+    } else {
+        Disposition::Refuted
     }
 }
 
 fn run_ice_horn_step(
-    state: &mut EngineState<'_>,
+    state: &mut EngineState<'_, '_>,
     reuse_store: bool,
+    unit_step_allowance: u64,
 ) -> (Disposition, Option<Progress>) {
     let Some(input) = state.ice_horn.take() else {
         return (Disposition::Unsupported, None);
     };
-    if !state.charge_work(1) {
-        state.note_failure("work_budget_exhausted", "budget exhausted before ICE/Horn pass".into(), 0);
+    let mut unit_rem = unit_step_allowance;
+    if !state.charge_work_within(1, &mut unit_rem) {
         return (Disposition::Exhausted(Resource::ConcreteSteps), None);
     }
 
@@ -806,7 +949,7 @@ fn run_ice_horn_step(
     // 1. Optional Stage 1 conjunctive supporting-invariant closure.
     if let Some(classifier) = input.stage1_classifier {
         let est_cost = (input.store.points().len() as u64).max(1);
-        if !state.charge_work(est_cost) {
+        if !state.charge_work_within(est_cost, &mut unit_rem) {
             return (Disposition::Exhausted(Resource::ConcreteSteps), None);
         }
         match refine_stage1(input.store, classifier, input.stage1_feature_evals) {
@@ -822,26 +965,39 @@ fn run_ice_horn_step(
             }
             Ok(Err(blocker)) => {
                 had_failure = true;
-                state.note_failure("ice_stage1_blocked", format!("{blocker:?}"), 1);
+                state.note_failure("ice_stage1_blocked", format!("{blocker:?}"), 0);
                 state.milestone("ice_stage1_blocked");
             }
             Err(err) => {
                 had_failure = true;
-                state.note_failure("ice_stage1_error", format!("{err:?}"), 1);
+                state.note_failure("ice_stage1_error", format!("{err:?}"), 0);
             }
+        }
+        if state.wall_exceeded() {
+            state.note_failure(
+                "wall_budget_exhausted",
+                "wall budget exhausted after stage 1 closure".into(),
+                0,
+            );
+            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
         }
     }
 
-    // 2. Direct observed-cell Horn partition check over initial features.
-    let evals: Vec<BitSet> = input
-        .initial_features
-        .iter()
-        .map(|expr| expr.eval_all(input.store.points()))
-        .collect();
+    // 2. Evaluate initial features under strict per-unit and global work budget.
+    let mut evals: Vec<BitSet> = Vec::with_capacity(input.initial_features.len());
+    let num_points = (input.store.points().len() as u64).max(1);
+    for expr in input.initial_features {
+        if !state.charge_work_within(num_points, &mut unit_rem) {
+            state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+            state.milestone("ice_horn_budget_exhausted");
+            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+        }
+        evals.push(expr.eval_all(input.store.points()));
+    }
     let active: Vec<FeatureId> = (0..input.initial_features.len())
         .filter_map(|i| u32::try_from(i).ok().map(FeatureId))
         .collect();
-    let rem_work = usize::try_from(state.remaining_work()).unwrap_or(usize::MAX);
+    let rem_work = usize::try_from(unit_rem.min(state.remaining_work())).unwrap_or(usize::MAX);
     let horn_cfg = super::horn::HornConfig {
         max_work: input.refinement_config.horn.max_work.min(rem_work),
         ..input.refinement_config.horn
@@ -850,16 +1006,19 @@ fn run_ice_horn_step(
     let mut unresolved_horn_reason: Option<(&'static str, String)> = None;
     match solve_horn_partition(input.store, &active, &evals, horn_cfg) {
         Ok(HornOutcome::Consistent { partition, work }) => {
-            state.charge_work(work as u64);
+            if !state.charge_work_within(work as u64, &mut unit_rem) {
+                state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+                state.milestone("ice_horn_budget_exhausted");
+                return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+            }
             state.learned_predicates = state.learned_predicates.max(partition.features.len());
             state.milestone("ice_horn_consistent");
         }
         Ok(HornOutcome::Conflict { work, .. }) => {
             had_failure = true;
             needs_widening = true;
-            // Charge the failed initial partition permanently even if widening later resolves it.
             state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
-            state.metrics.work_units = state.metrics.work_units.saturating_add((work as u64).max(1));
+            let _ = state.charge_work_within((work as u64).max(1), &mut unit_rem);
             unresolved_horn_reason = Some((
                 "ice_horn_conflict",
                 "initial feature partition produced Horn conflict".into(),
@@ -870,7 +1029,7 @@ fn run_ice_horn_step(
             had_failure = true;
             needs_widening = true;
             state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
-            state.metrics.work_units = state.metrics.work_units.saturating_add((work as u64).max(1));
+            let _ = state.charge_work_within((work as u64).max(1), &mut unit_rem);
             unresolved_horn_reason = Some((
                 "ice_horn_excluded_conflict",
                 "initial Horn partition reached excluded destination".into(),
@@ -878,56 +1037,81 @@ fn run_ice_horn_step(
             state.milestone("ice_horn_conflict");
         }
         Ok(HornOutcome::BudgetExhausted { reason, work }) => {
-            state.note_failure(
-                "ice_horn_budget_exhausted",
-                reason.to_string(),
-                (work as u64).max(1),
-            );
+            let _ = state.charge_work_within((work as u64).max(1), &mut unit_rem);
+            state.note_failure("ice_horn_budget_exhausted", reason.to_string(), 0);
             state.milestone("ice_horn_budget_exhausted");
             return (Disposition::Exhausted(Resource::ConcreteSteps), None);
         }
         Err(err) => {
-            state.note_failure("ice_horn_error", format!("{err:?}"), 1);
+            state.note_failure("ice_horn_error", format!("{err:?}"), 0);
             return (Disposition::Refuted, None);
         }
     }
 
-    // 3. Bounded grammar widening when initial features are insufficient.
+    // 3. Bounded grammar widening (or reachable-state coverage check).
     if needs_widening || !input.reachable_states.is_empty() {
-        let rem = usize::try_from(state.remaining_work()).unwrap_or(usize::MAX);
-        if rem > 0 {
-            let mut widen_cfg = input.refinement_config;
-            widen_cfg.horn.max_work = widen_cfg.horn.max_work.min(rem);
-            match refine_with_horn_and_widening(
-                input.store,
-                input.initial_features,
-                input.extra_byte_values,
-                input.reachable_states,
-                widen_cfg,
-            ) {
-                Ok(Ok(candidate)) => {
-                    if let RelationMode::HornPartition { partition, .. } = candidate.mode {
-                        let learned = partition.features.len();
-                        state.learned_predicates = state.learned_predicates.max(learned);
-                        if learned > active.len() {
-                            progress_event = Some(Progress::ResolvedConflict(learned as u64));
-                        }
+        let rem = usize::try_from(unit_rem.min(state.remaining_work())).unwrap_or(usize::MAX);
+        if rem == 0 {
+            state.note_failure(
+                "ice_horn_budget_exhausted",
+                "no remaining work budget for widening or reachable coverage check".into(),
+                0,
+            );
+            state.milestone("ice_horn_budget_exhausted");
+            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+        }
+        if state.wall_exceeded() {
+            state.note_failure(
+                "wall_budget_exhausted",
+                "wall budget exhausted before widening".into(),
+                0,
+            );
+            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+        }
+        let mut widen_cfg = input.refinement_config;
+        widen_cfg.horn.max_work = widen_cfg.horn.max_work.min(rem);
+        match refine_with_horn_and_widening(
+            input.store,
+            input.initial_features,
+            input.extra_byte_values,
+            input.reachable_states,
+            widen_cfg,
+        ) {
+            Ok(Ok(candidate)) => {
+                let mut learned = active.len();
+                if let RelationMode::HornPartition { partition, .. } = candidate.mode {
+                    learned = partition.features.len();
+                    state.learned_predicates = state.learned_predicates.max(learned);
+                    if learned > active.len() {
+                        progress_event = Some(Progress::ResolvedConflict(learned as u64));
                     }
-                    state.milestone("ice_horn_widened_candidate");
-                    had_failure = false;
-                    unresolved_horn_reason = None;
                 }
-                Ok(Err(blocker)) => {
-                    had_failure = true;
-                    unresolved_horn_reason = None;
-                    state.note_failure("ice_horn_widening_blocked", format!("{blocker:?}"), 1);
-                    state.milestone("ice_horn_widening_blocked");
+                let widen_cost = (input.store.points().len() as u64)
+                    .saturating_mul(learned.max(1) as u64)
+                    .saturating_add(input.reachable_states.len() as u64)
+                    .max(1);
+                if !state.charge_work_within(widen_cost, &mut unit_rem) {
+                    state.metrics.failed_attempts =
+                        state.metrics.failed_attempts.saturating_add(1);
+                    state.milestone("ice_horn_budget_exhausted");
+                    return (Disposition::Exhausted(Resource::ConcreteSteps), None);
                 }
-                Err(err) => {
-                    had_failure = true;
-                    unresolved_horn_reason = None;
-                    state.note_failure("ice_horn_widening_error", format!("{err:?}"), 1);
-                }
+                state.milestone("ice_horn_widened_candidate");
+                had_failure = false;
+                unresolved_horn_reason = None;
+            }
+            Ok(Err(blocker)) => {
+                had_failure = true;
+                unresolved_horn_reason = None;
+                let _ = state.charge_work_within(1, &mut unit_rem);
+                state.note_failure("ice_horn_widening_blocked", format!("{blocker:?}"), 0);
+                state.milestone("ice_horn_widening_blocked");
+            }
+            Err(err) => {
+                had_failure = true;
+                unresolved_horn_reason = None;
+                let _ = state.charge_work_within(1, &mut unit_rem);
+                state.note_failure("ice_horn_widening_error", format!("{err:?}"), 0);
             }
         }
     }
@@ -940,34 +1124,44 @@ fn run_ice_horn_step(
     // 4. Optional structural diagnostic correlation (`FailureSignature` / `rank_features`).
     if let Some(corr) = input.correlation {
         let sig_cost = corr.failures.len() as u64;
-        if state.charge_work(sig_cost) {
-            let mut extreme_count = 0usize;
-            for failure in corr.failures {
-                let sig = FailureSignature::of(failure);
-                if sig.touches_extreme {
-                    extreme_count = extreme_count.saturating_add(1);
+        if !state.charge_work_within(sig_cost, &mut unit_rem) {
+            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+        }
+        let mut extreme_count = 0usize;
+        for failure in corr.failures {
+            let sig = FailureSignature::of(failure);
+            if sig.touches_extreme {
+                extreme_count = extreme_count.saturating_add(1);
+            }
+            if reuse_store && failure.scope() == state.scope {
+                state.deferred_failures.push(failure.clone());
+            }
+        }
+        let corr_rem = usize::try_from(unit_rem.min(state.remaining_work())).unwrap_or(usize::MAX);
+        let corr_work = corr.work_limit.min(corr_rem);
+        // Worst-case work charged inside `rank_features`: 2*N + C + N*C.
+        let worst_case_corr = corr
+            .categories
+            .len()
+            .saturating_mul(2usize.saturating_add(corr.columns.len()))
+            .saturating_add(corr.columns.len());
+        match rank_features(corr.categories, corr.columns, corr_work) {
+            Ok(scores) => {
+                let charge = worst_case_corr.min(corr_work) as u64;
+                if !state.charge_work_within(charge, &mut unit_rem) {
+                    return (Disposition::Exhausted(Resource::ConcreteSteps), None);
                 }
-                if reuse_store && failure.scope() == state.scope {
-                    state.deferred_failures.push(failure.clone());
+                if let Some(top) = scores.first() {
+                    let _remedy = top.feature.remedy(corr.algebra);
+                    state.milestone("diagnostic_correlation_ranked");
+                } else if extreme_count > 0 {
+                    state.milestone("diagnostic_signatures_recorded");
                 }
             }
-            let corr_work = corr
-                .work_limit
-                .min(usize::try_from(state.remaining_work()).unwrap_or(usize::MAX));
-            match rank_features(corr.categories, corr.columns, corr_work) {
-                Ok(scores) => {
-                    if let Some(top) = scores.first() {
-                        let _remedy = top.feature.remedy(corr.algebra);
-                        state.milestone("diagnostic_correlation_ranked");
-                    } else if extreme_count > 0 {
-                        state.milestone("diagnostic_signatures_recorded");
-                    }
-                    state.charge_work(corr.categories.len().saturating_add(corr.columns.len()) as u64);
-                }
-                Err(err) => {
-                    had_failure = true;
-                    state.note_failure("correlation_failed", format!("{err:?}"), 1);
-                }
+            Err(err) => {
+                let _ = state.charge_work_within(corr_work as u64, &mut unit_rem);
+                had_failure = true;
+                state.note_failure("correlation_failed", format!("{err:?}"), 0);
             }
         }
     }
@@ -980,31 +1174,45 @@ fn run_ice_horn_step(
     (disposition, progress_event)
 }
 
-fn run_stream_obligation_step(state: &mut EngineState<'_>) -> (Disposition, Option<Progress>) {
-    let Some(obl) = state.stream_obligation.take() else {
-        return (Disposition::Unsupported, None);
-    };
-    if !state.charge_work(1) {
-        state.note_failure("work_budget_exhausted", "budget exhausted before stream check".into(), 0);
-        return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+fn collect_proof_premises(proof: &Proof, out: &mut Vec<String>) {
+    match proof {
+        Proof::Conditional { premise, proof } => {
+            out.push(format!("{:?}", premise.key()));
+            collect_proof_premises(proof, out);
+        }
+        Proof::Complete
+        | Proof::Specialized { .. }
+        | Proof::Lockstep { .. }
+        | Proof::PhasedLockstep { .. } => {}
     }
-    let (verdict, stats) =
-        compare_stream(obl.scalar, obl.wide, obl.contract, obl.schedule, obl.limits);
-    state.metrics.sat_gates = state.metrics.sat_gates.saturating_add(stats.gates);
-    let check_work = stats
-        .whole_reads
-        .saturating_add(stats.affine_checks)
-        .saturating_add(stats.affine_reads)
-        .max(1);
-    state.metrics.work_units = state.metrics.work_units.saturating_add(check_work);
+}
 
+fn record_stream_verdict(
+    state: &mut EngineState<'_, '_>,
+    verdict: Verdict,
+    stats: crate::compare::CompareStats,
+    budget_ok: bool,
+) -> (Disposition, Option<Progress>) {
     match verdict {
-        Verdict::Equivalent(_) => {
-            state.proved_summary = Some(format!(
+        Verdict::Equivalent(proof) => {
+            if !budget_ok {
+                state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+                state.milestone("stream_budget_exhausted");
+                return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+            }
+            let mut premises = Vec::new();
+            collect_proof_premises(&proof, &mut premises);
+            let summary = format!(
                 "compare_stream proved live equivalence (gates={}, whole_reads={}, affine_checks={})",
                 stats.gates, stats.whole_reads, stats.affine_checks
-            ));
-            state.milestone("stream_proved_live");
+            );
+            if premises.is_empty() {
+                state.proved_summary = Some(summary);
+                state.milestone("stream_proved_live");
+            } else {
+                state.proved_conditional = Some((summary, premises.join(", ")));
+                state.milestone("stream_proved_live_conditional");
+            }
             (Disposition::Finished, Some(Progress::ClosedObligation(1)))
         }
         Verdict::Divergent(div) => {
@@ -1015,9 +1223,50 @@ fn run_stream_obligation_step(state: &mut EngineState<'_>) -> (Disposition, Opti
         Verdict::Unknown { kind, reason } => {
             state.note_failure(kind, reason, 0);
             state.milestone("stream_unknown");
-            (Disposition::Unsupported, None)
+            if kind == "budget" || !budget_ok {
+                (Disposition::Exhausted(Resource::ConcreteSteps), None)
+            } else {
+                (Disposition::Unsupported, None)
+            }
         }
     }
+}
+
+fn run_stream_obligation_step(
+    state: &mut EngineState<'_, '_>,
+    unit_step_allowance: u64,
+) -> (Disposition, Option<Progress>) {
+    let Some(obl) = state.stream_obligation.take() else {
+        return (Disposition::Unsupported, None);
+    };
+    let mut unit_rem = unit_step_allowance;
+    if !state.charge_work_within(1, &mut unit_rem) {
+        return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+    }
+    let step_rem = unit_rem.min(state.remaining_work());
+    let limit_usize = usize::try_from(step_rem).unwrap_or(usize::MAX);
+    let bounded_limits = RamLimits {
+        max_blocks: obl.limits.max_blocks.min(limit_usize),
+        max_states: obl.limits.max_states.min(limit_usize),
+        max_ticks: obl.limits.max_ticks.min(step_rem),
+        max_gates: obl.limits.max_gates.min(step_rem),
+    };
+    let (verdict, stats) = compare_stream(
+        obl.scalar,
+        obl.wide,
+        obl.contract,
+        obl.schedule,
+        bounded_limits,
+    );
+    state.metrics.sat_gates = state.metrics.sat_gates.saturating_add(stats.gates);
+    let check_work = stats
+        .gates
+        .saturating_add(stats.whole_reads)
+        .saturating_add(stats.affine_checks)
+        .saturating_add(stats.affine_reads)
+        .max(1);
+    let budget_ok = state.charge_work_within(check_work, &mut unit_rem);
+    record_stream_verdict(state, verdict, stats, budget_ok)
 }
 
 fn build_scheduler_profile(
@@ -1083,8 +1332,7 @@ fn stage_pool(stage: Stage) -> Pool {
     }
 }
 
-fn unit_allowance(config: &BlindEngineConfig, limit: Work, pool: Pool) -> Work {
-    // Keep allowance strictly within the pool's available budget under reserves.
+fn pool_budget_cap(config: &BlindEngineConfig, limit: Work, _pool: Pool) -> Work {
     let step_cap = if config.adaptive_scheduler {
         config
             .max_work_units
@@ -1097,22 +1345,24 @@ fn unit_allowance(config: &BlindEngineConfig, limit: Work, pool: Pool) -> Work {
     } else {
         config.max_queries as u64
     };
-    let allowance = Work::ZERO
-        .with(Resource::ConcreteSteps, step_cap.max(1).min(limit.get(Resource::ConcreteSteps)))
-        .with(Resource::CheckerWork, step_cap.max(1).min(limit.get(Resource::CheckerWork)))
-        .with(Resource::MembershipQueries, query_cap.min(limit.get(Resource::MembershipQueries)));
-    let _ = pool;
-    allowance
+    Work::ZERO
+        .with(
+            Resource::ConcreteSteps,
+            step_cap.max(1).min(limit.get(Resource::ConcreteSteps)),
+        )
+        .with(
+            Resource::CheckerWork,
+            step_cap.max(1).min(limit.get(Resource::CheckerWork)),
+        )
+        .with(
+            Resource::MembershipQueries,
+            query_cap.min(limit.get(Resource::MembershipQueries)),
+        )
 }
 
 #[derive(Clone, Copy)]
 enum TaskKind {
-    ResidualSettled {
-        steps: u64,
-        queries: u64,
-        disposition: Disposition,
-        progress: Option<Progress>,
-    },
+    Residual,
     IceHorn,
     StreamObligation,
     Probe {
@@ -1122,109 +1372,21 @@ enum TaskKind {
     },
 }
 
-fn run_single_isolated_unit(
-    config: &BlindEngineConfig,
-    scope: ExperimentScope,
-    epochs: Epochs,
-    unit: WorkUnit,
-    kind: TaskKind,
-    state: &mut EngineState<'_>,
-) {
-    let Ok(mut scratch) =
-        EvidenceStore::new(scope, epochs, DEFAULT_BUS_MAX_RECORDS, DEFAULT_BUS_MAX_BYTES)
-    else {
-        state.note_failure("evidence_store_error", "failed to allocate scratch store".into(), 1);
-        return;
-    };
-    let (limit, profile) = build_scheduler_profile(config, DEFAULT_BUS_MAX_BYTES as u64, 0);
-    let Ok(mut scheduler) = Scheduler::new(limit, profile) else {
-        state.note_failure("scheduler_init_error", "failed to initialize scheduler".into(), 1);
-        return;
-    };
-    if let Err(err) = scheduler.enqueue(unit) {
-        state.note_failure("scheduler_enqueue_error", format!("{err:?}"), 1);
-        return;
-    }
-    let state_cell = std::sync::Mutex::new(state);
-    let report = scheduler.run(&mut scratch, 1, |u, _view| {
-        let Ok(mut guard) = state_cell.lock() else {
-            return WorkResult {
-                spent: Work::ZERO,
-                disposition: Disposition::Unsupported,
-                progress: None,
-                evidence: None,
-                continuation: None,
-            };
-        };
-        let before_work = guard.metrics.work_units;
-        let before_queries = guard.metrics.membership_queries;
-        let (disposition, progress, spent_override) = match kind {
-            TaskKind::ResidualSettled {
-                steps,
-                queries,
-                disposition,
-                progress,
-            } => (disposition, progress, Some((steps, queries))),
-            TaskKind::IceHorn => {
-                let (d, p) = run_ice_horn_step(*guard, false);
-                (d, p, None)
-            }
-            TaskKind::StreamObligation => {
-                let (d, p) = run_stream_obligation_step(*guard);
-                (d, p, None)
-            }
-            TaskKind::Probe { cost, failed, progress } => {
-                let disp = if !guard.charge_work(cost) {
-                    Disposition::Exhausted(Resource::ConcreteSteps)
-                } else if failed {
-                    guard.note_failure("probe_failed", "scheduled probe failed".into(), 0);
-                    Disposition::Refuted
-                } else {
-                    Disposition::Finished
-                };
-                (disp, progress, None)
-            }
-        };
-        let (dw, dq) = spent_override.unwrap_or_else(|| {
-            (
-                guard.metrics.work_units.saturating_sub(before_work),
-                guard.metrics.membership_queries.saturating_sub(before_queries) as u64,
-            )
-        });
-        let spent = Work::ZERO
-            .with(Resource::ConcreteSteps, dw.min(u.allowance.get(Resource::ConcreteSteps)))
-            .with(Resource::MembershipQueries, dq.min(u.allowance.get(Resource::MembershipQueries)));
-        WorkResult {
-            spent,
-            disposition,
-            progress,
-            evidence: None,
-            continuation: None,
-        }
-    });
-    if let Ok(mut guard) = state_cell.lock() {
-        guard.scheduler_batches = guard.scheduler_batches.saturating_add(report.epochs.len());
-        if let Stop::Exhausted { limit, .. } = report.stop
-            && guard.stop_reason.is_none()
-        {
-            guard.note_failure("scheduler_exhausted", format!("{limit:?}"), 0);
-        }
-    }
-    // `scratch` is dropped here: zero cross-engine evidence reuse in `S0Private`.
-}
-
 /// Runs the requested composable discovery engines under strict budgets.
 ///
 /// Guarantees:
 /// - Zero panics on empty or zero-budget inputs.
-/// - `S0Private` never reads or writes `ctx.shared_bus` and isolates each engine
-///   in a fresh disposable `EvidenceStore`.
-/// - `S2Scoped` checks `(image_hash, domain, epoch)` and `ExperimentScope`,
-///   invalidating stale entries before reuse.
-/// - Failed attempts, rejected candidates, and exhausted retries are charged to
-///   `metrics.work_units` and `metrics.failed_attempts`.
-/// - `BlindEngineStatus::ProvedLive` is returned strictly when a real checked
-///   live obligation (`stream_obligation`) succeeds with `Verdict::Equivalent`.
+/// - `S0Private`, `S1Default`, and `S2Scoped` all execute inside the shared
+///   `Scheduler::run` loop (preserving adaptive utility ranking, the 1/4
+///   exploration reserve, pool floors, and early stop on exhaustion).
+/// - `S0Private` never reads or writes `ctx.shared_bus` and isolates every
+///   engine step to a fresh empty private `EvidenceView`.
+/// - `S2Scoped` validates `(image_hash, domain, epoch)` and `ExperimentScope`
+///   via `ScopedEvidenceBus::sync`, failing closed on errors.
+/// - Failed attempts, rejected candidates, and exhausted retries are charged
+///   honestly without pushing `work_units` above `max_work_units`.
+/// - `ProvedLive` requires an unconditional `Verdict::Equivalent`; conditional
+///   equivalences surface explicitly as `ProvedLiveConditional`.
 pub fn run_advanced_engines(
     config: &BlindEngineConfig,
     ctx: BlindEngineContext<'_>,
@@ -1271,18 +1433,37 @@ pub fn run_advanced_engines(
     }
 
     let epochs = ctx.key.epochs(None);
+    let is_private = matches!(config.sharing, SharingMode::S0Private);
     let mut local_store: Option<EvidenceStore> = None;
     let mut shared_bus = match config.sharing {
         SharingMode::S0Private | SharingMode::S1Default => None,
         SharingMode::S2Scoped => ctx.shared_bus,
     };
     if let Some(bus) = shared_bus.as_deref_mut() {
-        let dropped = bus.sync(ctx.key, ctx.scope);
-        metrics.evidence_invalidations = metrics.evidence_invalidations.saturating_add(dropped);
-        if dropped > 0 {
-            milestones.push(("evidence_invalidated", 0));
+        match bus.sync(ctx.key, ctx.scope) {
+            Ok(dropped) => {
+                metrics.evidence_invalidations =
+                    metrics.evidence_invalidations.saturating_add(dropped);
+                if dropped > 0 {
+                    milestones.push(("evidence_invalidated", 0));
+                }
+            }
+            Err(err) => {
+                metrics.failed_attempts = 1;
+                return BlindEngineReport {
+                    status: BlindEngineStatus::Incomplete {
+                        reason: "evidence_store_error",
+                        detail: format!("{err:?}"),
+                    },
+                    metrics,
+                    milestones,
+                    discovered_suffixes: 0,
+                    learned_predicates: 0,
+                    scheduler_batches: 0,
+                };
+            }
         }
-    } else if matches!(config.sharing, SharingMode::S1Default | SharingMode::S2Scoped) {
+    } else {
         match EvidenceStore::new(
             ctx.scope,
             epochs,
@@ -1307,7 +1488,6 @@ pub fn run_advanced_engines(
         }
     }
 
-    let residual_input = ctx.residual;
     let mut state = EngineState {
         start,
         config,
@@ -1320,61 +1500,61 @@ pub fn run_advanced_engines(
         scheduler_batches: 0,
         stop_reason: None,
         proved_summary: None,
+        proved_conditional: None,
         deferred_memberships: Vec::new(),
         deferred_failures: Vec::new(),
+        residual: ctx.residual,
         ice_horn: ctx.ice_horn,
         stream_obligation: ctx.stream_obligation,
     };
 
-    let mut tasks: Vec<(WorkUnit, TaskKind)> = Vec::new();
-    let mut next_id = 0u64;
     let existing_bytes = shared_bus
         .as_deref()
         .map_or(0, |b| b.store().retained_bytes() as u64);
     let (limit, profile) =
         build_scheduler_profile(config, DEFAULT_BUS_MAX_BYTES as u64, existing_bytes);
-    let probe_count = ctx.scheduled_probes.len();
-    let total_tasks = usize::from(config.residual_lstar && residual_input.is_some())
-        + usize::from(config.ice_horn && state.ice_horn.is_some())
-        + usize::from(state.stream_obligation.is_some())
-        + probe_count;
 
+    let has_residual = config.residual_lstar && state.residual.is_some();
+    let has_ice = config.ice_horn && state.ice_horn.is_some();
+    let has_stream = state.stream_obligation.is_some();
+    let probe_total: u64 = ctx.scheduled_probes.iter().map(|p| p.cost).sum();
+    let residual_runs_queries = has_residual && config.max_queries > 0;
+    let heavy_count = (usize::from(residual_runs_queries)
+        + usize::from(has_ice)
+        + usize::from(has_stream))
+    .max(1) as u64;
+
+    let mut tasks: Vec<(WorkUnit, TaskKind)> = Vec::new();
+    let mut next_id = 0u64;
     let mut push_task = |family: FamilyId,
                          candidate: u64,
                          stage: Stage,
                          complexity: u32,
                          kind: TaskKind| {
         let pool = stage_pool(stage);
-        let base_allowance = unit_allowance(config, limit, pool);
+        let base = pool_budget_cap(config, limit, pool);
+        let non_probe_steps = base.get(Resource::ConcreteSteps).saturating_sub(probe_total);
         let allowance = match kind {
-            TaskKind::ResidualSettled { steps, queries, .. } => Work::ZERO
+            TaskKind::Probe { cost, .. } => {
+                Work::ZERO.with(Resource::ConcreteSteps, cost)
+            }
+            TaskKind::Residual if !residual_runs_queries => Work::ZERO
+                .with(Resource::ConcreteSteps, 1.min(base.get(Resource::ConcreteSteps)))
+                .with(Resource::MembershipQueries, 0),
+            TaskKind::Residual => Work::ZERO
                 .with(
                     Resource::ConcreteSteps,
-                    steps.min(base_allowance.get(Resource::ConcreteSteps)),
+                    (non_probe_steps / heavy_count).max(1),
                 )
                 .with(
                     Resource::MembershipQueries,
-                    queries.min(base_allowance.get(Resource::MembershipQueries)),
+                    base.get(Resource::MembershipQueries),
                 ),
-            TaskKind::Probe { cost, .. } => Work::ZERO.with(
-                Resource::ConcreteSteps,
-                cost.min(base_allowance.get(Resource::ConcreteSteps)),
-            ),
             TaskKind::IceHorn | TaskKind::StreamObligation => {
-                let div = total_tasks.max(1) as u64;
+                let steps = (non_probe_steps / heavy_count).max(1);
                 Work::ZERO
-                    .with(
-                        Resource::ConcreteSteps,
-                        (base_allowance.get(Resource::ConcreteSteps) / div).max(1),
-                    )
-                    .with(
-                        Resource::CheckerWork,
-                        (base_allowance.get(Resource::CheckerWork) / div).max(1),
-                    )
-                    .with(
-                        Resource::MembershipQueries,
-                        base_allowance.get(Resource::MembershipQueries) / div,
-                    )
+                    .with(Resource::ConcreteSteps, steps)
+                    .with(Resource::CheckerWork, steps)
             }
         };
         let unit = WorkUnit {
@@ -1397,56 +1577,16 @@ pub fn run_advanced_engines(
         tasks.push((unit, kind));
     };
 
-    if config.residual_lstar
-        && let Some(input) = residual_input
-    {
-        let before_work = state.metrics.work_units;
-        let before_queries = state.metrics.membership_queries;
-        let (disposition, progress) = if matches!(config.sharing, SharingMode::S0Private) {
-            if let Ok(scratch) =
-                EvidenceStore::new(ctx.scope, epochs, DEFAULT_BUS_MAX_RECORDS, DEFAULT_BUS_MAX_BYTES)
-            {
-                run_residual_step(&mut state, input, scratch.view(), false)
-            } else {
-                state.note_failure(
-                    "evidence_store_error",
-                    "failed to allocate scratch store".into(),
-                    1,
-                );
-                (Disposition::Unsupported, None)
-            }
-        } else {
-            let view_opt = shared_bus
-                .as_deref()
-                .map(|b| b.store().view())
-                .or_else(|| local_store.as_ref().map(EvidenceStore::view));
-            if let Some(view) = view_opt {
-                run_residual_step(&mut state, input, view, true)
-            } else {
-                state.note_failure(
-                    "evidence_store_error",
-                    "missing task-scoped evidence store".into(),
-                    1,
-                );
-                (Disposition::Unsupported, None)
-            }
-        };
-        let steps = state.metrics.work_units.saturating_sub(before_work);
-        let queries = state.metrics.membership_queries.saturating_sub(before_queries) as u64;
+    if has_residual {
         push_task(
             FAMILY_RESIDUAL,
             1,
             Stage::GenerateProbes,
             1,
-            TaskKind::ResidualSettled {
-                steps,
-                queries,
-                disposition,
-                progress,
-            },
+            TaskKind::Residual,
         );
     }
-    if config.ice_horn && state.ice_horn.is_some() {
+    if has_ice {
         push_task(
             FAMILY_ICE_HORN,
             2,
@@ -1473,7 +1613,7 @@ pub fn run_advanced_engines(
             },
         );
     }
-    if state.stream_obligation.is_some() {
+    if has_stream {
         push_task(
             FAMILY_VERIFICATION,
             3,
@@ -1483,137 +1623,165 @@ pub fn run_advanced_engines(
         );
     }
 
-    if matches!(config.sharing, SharingMode::S0Private) {
-        for (unit, kind) in tasks {
-            run_single_isolated_unit(config, ctx.scope, epochs, unit, kind, &mut state);
-        }
+    let store_opt = if let Some(bus) = shared_bus {
+        Some(bus.store_mut())
     } else {
-        let store_opt = if let Some(bus) = shared_bus {
-            Some(bus.store_mut())
-        } else {
-            local_store.as_mut()
-        };
-        if let Some(store) = store_opt {
-            match Scheduler::new(limit, profile) {
-                Ok(mut scheduler) => {
-                    let mut kinds: BTreeMap<WorkId, TaskKind> = BTreeMap::new();
-                    for (unit, kind) in tasks {
-                        let id = unit.id;
-                        match scheduler.enqueue(unit) {
-                            Ok(true) => {
-                                kinds.insert(id, kind);
-                            }
-                            Ok(false) => {
-                                state.note_failure(
-                                    "duplicate_work_unit",
-                                    "scheduler rejected duplicate attempt".into(),
-                                    1,
-                                );
-                            }
-                            Err(err) => {
-                                state.note_failure(
-                                    "scheduler_enqueue_error",
-                                    format!("{err:?}"),
-                                    1,
-                                );
-                            }
+        local_store.as_mut()
+    };
+    if let Some(store) = store_opt {
+        match Scheduler::new(limit, profile) {
+            Ok(mut scheduler) => {
+                let mut kinds: BTreeMap<WorkId, TaskKind> = BTreeMap::new();
+                for (unit, kind) in tasks {
+                    let id = unit.id;
+                    match scheduler.enqueue(unit) {
+                        Ok(true) => {
+                            kinds.insert(id, kind);
+                        }
+                        Ok(false) => {
+                            state.note_failure(
+                                "duplicate_work_unit",
+                                "scheduler rejected duplicate attempt".into(),
+                                0,
+                            );
+                        }
+                        Err(err) => {
+                            state.note_failure(
+                                "scheduler_enqueue_error",
+                                format!("{err:?}"),
+                                0,
+                            );
                         }
                     }
-                    let state_cell = std::sync::Mutex::new(&mut state);
-                    let report = scheduler.run(store, 1, |unit, _view| {
-                        let Ok(mut guard) = state_cell.lock() else {
-                            return WorkResult {
-                                spent: Work::ZERO,
-                                disposition: Disposition::Unsupported,
-                                progress: None,
-                                evidence: None,
-                                continuation: None,
-                            };
-                        };
-                        let Some(&kind) = kinds.get(&unit.id) else {
-                            return WorkResult::finished(Work::ZERO);
-                        };
-                        let before_work = guard.metrics.work_units;
-                        let before_queries = guard.metrics.membership_queries;
-                        let (disposition, progress, spent_override) = match kind {
-                            TaskKind::ResidualSettled {
-                                steps,
-                                queries,
-                                disposition,
-                                progress,
-                            } => (disposition, progress, Some((steps, queries))),
-                            TaskKind::IceHorn => {
-                                let (d, p) = run_ice_horn_step(*guard, true);
-                                (d, p, None)
-                            }
-                            TaskKind::StreamObligation => {
-                                let (d, p) = run_stream_obligation_step(*guard);
-                                (d, p, None)
-                            }
-                            TaskKind::Probe { cost, failed, progress } => {
-                                let disp = if !guard.charge_work(cost) {
-                                    Disposition::Exhausted(Resource::ConcreteSteps)
-                                } else if failed {
-                                    guard.note_failure(
-                                        "probe_failed",
-                                        "scheduled probe failed".into(),
-                                        0,
-                                    );
-                                    Disposition::Refuted
-                                } else {
-                                    Disposition::Finished
-                                };
-                                (disp, progress, None)
-                            }
-                        };
-                        let (dw, dq) = spent_override.unwrap_or_else(|| {
-                            (
-                                guard.metrics.work_units.saturating_sub(before_work),
-                                guard
-                                    .metrics
-                                    .membership_queries
-                                    .saturating_sub(before_queries) as u64,
-                            )
-                        });
-                        let spent = Work::ZERO
-                            .with(
-                                Resource::ConcreteSteps,
-                                dw.min(unit.allowance.get(Resource::ConcreteSteps)),
-                            )
-                            .with(
-                                Resource::MembershipQueries,
-                                dq.min(unit.allowance.get(Resource::MembershipQueries)),
-                            );
-                        WorkResult {
-                            spent,
-                            disposition,
-                            progress,
+                }
+                let state_cell = std::sync::Mutex::new(&mut state);
+                let report = scheduler.run(store, 1, |unit, view| {
+                    let Ok(mut guard) = state_cell.lock() else {
+                        return WorkResult {
+                            spent: Work::ZERO,
+                            disposition: Disposition::Unsupported,
+                            progress: None,
                             evidence: None,
                             continuation: None,
+                        };
+                    };
+                    let Some(&kind) = kinds.get(&unit.id) else {
+                        return WorkResult::finished(Work::ZERO);
+                    };
+                    let before_work = guard.metrics.work_units;
+                    let before_queries = guard.metrics.membership_queries;
+                    let unit_steps = unit.allowance.get(Resource::ConcreteSteps);
+                    let unit_queries =
+                        usize::try_from(unit.allowance.get(Resource::MembershipQueries))
+                            .unwrap_or(usize::MAX);
+                    let (disposition, progress) = match kind {
+                        TaskKind::Residual => {
+                            if is_private {
+                                match EvidenceStore::new(
+                                    ctx.scope,
+                                    epochs,
+                                    DEFAULT_BUS_MAX_RECORDS,
+                                    DEFAULT_BUS_MAX_BYTES,
+                                ) {
+                                    Ok(empty) => run_residual_step(
+                                        *guard,
+                                        empty.view(),
+                                        false,
+                                        unit_steps,
+                                        unit_queries,
+                                    ),
+                                    Err(err) => {
+                                        guard.note_failure(
+                                            "evidence_store_error",
+                                            format!("{err:?}"),
+                                            0,
+                                        );
+                                        (Disposition::Unsupported, None)
+                                    }
+                                }
+                            } else {
+                                run_residual_step(*guard, view, true, unit_steps, unit_queries)
+                            }
                         }
-                    });
-                    if let Ok(mut guard) = state_cell.lock() {
-                        guard.scheduler_batches =
-                            guard.scheduler_batches.saturating_add(report.epochs.len());
-                        if let Stop::Exhausted { limit, .. } = report.stop
-                            && guard.stop_reason.is_none()
-                        {
-                            guard.note_failure("scheduler_exhausted", format!("{limit:?}"), 0);
+                        TaskKind::IceHorn => run_ice_horn_step(*guard, !is_private, unit_steps),
+                        TaskKind::StreamObligation => {
+                            run_stream_obligation_step(*guard, unit_steps)
                         }
+                        TaskKind::Probe {
+                            cost,
+                            failed,
+                            progress,
+                        } => {
+                            let mut rem = unit_steps;
+                            let disp = if cost > unit_steps {
+                                guard.note_failure(
+                                    "work_budget_exhausted",
+                                    format!("probe cost {cost} exceeds unit allowance {unit_steps}"),
+                                    0,
+                                );
+                                Disposition::Exhausted(Resource::ConcreteSteps)
+                            } else if !guard.charge_work_within(cost, &mut rem) {
+                                Disposition::Exhausted(Resource::ConcreteSteps)
+                            } else if failed {
+                                guard.note_failure(
+                                    "probe_failed",
+                                    "scheduled probe failed".into(),
+                                    0,
+                                );
+                                Disposition::Refuted
+                            } else {
+                                Disposition::Finished
+                            };
+                            (disp, progress)
+                        }
+                    };
+                    // Report actual `spent` without clamping to allowance.
+                    let dw = guard.metrics.work_units.saturating_sub(before_work);
+                    let dq = guard
+                        .metrics
+                        .membership_queries
+                        .saturating_sub(before_queries) as u64;
+                    let spent = Work::ZERO
+                        .with(Resource::ConcreteSteps, dw)
+                        .with(Resource::MembershipQueries, dq);
+                    WorkResult {
+                        spent,
+                        disposition,
+                        progress,
+                        evidence: None,
+                        continuation: None,
                     }
+                });
+                if let Ok(mut guard) = state_cell.lock() {
+                    guard.scheduler_batches =
+                        guard.scheduler_batches.saturating_add(report.epochs.len());
+                    if let Stop::Exhausted { limit, .. } = report.stop
+                        && guard.stop_reason.is_none()
+                    {
+                        guard.note_failure("scheduler_exhausted", format!("{limit:?}"), 0);
+                    }
+                    if let Stop::Error(err) = report.stop
+                        && guard.stop_reason.is_none()
+                    {
+                        guard.note_failure("scheduler_error", format!("{err:?}"), 0);
+                    }
+                }
+                if !is_private {
                     let memberships = std::mem::take(&mut state.deferred_memberships);
                     let failures = std::mem::take(&mut state.deferred_failures);
                     flush_deferred_evidence(store, state.epochs.suffix, memberships, failures);
                 }
-                Err(err) => {
-                    state.note_failure("scheduler_init_error", format!("{err:?}"), 1);
-                }
+            }
+            Err(err) => {
+                state.note_failure("scheduler_init_error", format!("{err:?}"), 0);
             }
         }
     }
 
     let status = if let Some(summary) = state.proved_summary {
         BlindEngineStatus::ProvedLive { summary }
+    } else if let Some((summary, premise)) = state.proved_conditional {
+        BlindEngineStatus::ProvedLiveConditional { summary, premise }
     } else if let Some((reason, detail)) = state.stop_reason {
         BlindEngineStatus::Incomplete { reason, detail }
     } else if config.residual_lstar || config.ice_horn {
@@ -1649,12 +1817,43 @@ pub fn run_scheduler_probes(
     scope: ExperimentScope,
     probes: &[ScheduledProbe],
 ) -> (Vec<FamilyId>, usize, BlindEngineMetrics, Stop) {
+    let start = Instant::now();
     let mut metrics = BlindEngineMetrics::default();
-    if probes.is_empty() || config.max_work_units == 0 {
-        if config.max_work_units == 0 {
-            metrics.failed_attempts = 1;
-        }
+    if scope.domain != key.domain {
+        metrics.failed_attempts = 1;
+        return (
+            Vec::new(),
+            0,
+            metrics,
+            Stop::Error(ScheduleError::InvalidEvidence(EvidenceError::WrongScope)),
+        );
+    }
+    if probes.is_empty() {
         return (Vec::new(), 0, metrics, Stop::Drained);
+    }
+    if config.max_work_units == 0 {
+        metrics.failed_attempts = 1;
+        return (
+            Vec::new(),
+            0,
+            metrics,
+            Stop::Exhausted {
+                unit: Some(WorkId(0)),
+                limit: Limit::Resource(Resource::ConcreteSteps),
+            },
+        );
+    }
+    if config.max_wall_ms == 0 {
+        metrics.failed_attempts = 1;
+        return (
+            Vec::new(),
+            0,
+            metrics,
+            Stop::Exhausted {
+                unit: Some(WorkId(0)),
+                limit: Limit::Epochs,
+            },
+        );
     }
     let Ok(mut store) = EvidenceStore::new(
         scope,
@@ -1667,7 +1866,7 @@ pub fn run_scheduler_probes(
             Vec::new(),
             0,
             metrics,
-            Stop::Error(super::scheduler::ScheduleError::InvalidProfile),
+            Stop::Error(ScheduleError::InvalidProfile),
         );
     };
     let (limit, profile) = build_scheduler_profile(config, DEFAULT_BUS_MAX_BYTES as u64, 0);
@@ -1677,18 +1876,13 @@ pub fn run_scheduler_probes(
             Vec::new(),
             0,
             metrics,
-            Stop::Error(super::scheduler::ScheduleError::InvalidProfile),
+            Stop::Error(ScheduleError::InvalidProfile),
         );
     };
     let mut meta: BTreeMap<WorkId, ScheduledProbe> = BTreeMap::new();
     for (idx, &probe) in probes.iter().enumerate() {
         let id = WorkId(idx as u64);
-        let pool = stage_pool(probe.stage);
-        let max_pool = unit_allowance(config, limit, pool);
-        let allowance = Work::ZERO.with(
-            Resource::ConcreteSteps,
-            probe.cost.min(max_pool.get(Resource::ConcreteSteps)),
-        );
+        let allowance = Work::ZERO.with(Resource::ConcreteSteps, probe.cost);
         let unit = WorkUnit {
             id,
             attempt: AttemptKey {
@@ -1704,10 +1898,27 @@ pub fn run_scheduler_probes(
             allowance,
             complexity: probe.complexity,
         };
-        if let Ok(true) = scheduler.enqueue(unit) {
-            meta.insert(id, probe);
+        match scheduler.enqueue(unit) {
+            Ok(true) => {
+                meta.insert(id, probe);
+            }
+            Ok(false) => {
+                metrics.failed_attempts = metrics.failed_attempts.saturating_add(1);
+                return (
+                    Vec::new(),
+                    0,
+                    metrics,
+                    Stop::Error(ScheduleError::DuplicateId(id)),
+                );
+            }
+            Err(err) => {
+                metrics.failed_attempts = metrics.failed_attempts.saturating_add(1);
+                return (Vec::new(), 0, metrics, Stop::Error(err));
+            }
         }
     }
+    let max_wall_ms = config.max_wall_ms;
+    let max_work_units = config.max_work_units;
     let dispatch = std::sync::Mutex::new((Vec::new(), metrics));
     let report = scheduler.run(&mut store, 1, |unit, _| {
         let Some(&probe) = meta.get(&unit.id) else {
@@ -1715,19 +1926,21 @@ pub fn run_scheduler_probes(
         };
         let (disp, spent_steps) = if let Ok(mut guard) = dispatch.lock() {
             guard.0.push(probe.family);
-            guard.1.work_units = guard.1.work_units.saturating_add(probe.cost);
-            if probe.failed {
+            if start.elapsed().as_millis() >= u128::from(max_wall_ms)
+                || probe.cost > unit.allowance.get(Resource::ConcreteSteps)
+                || guard.1.work_units.saturating_add(probe.cost) > max_work_units
+            {
                 guard.1.failed_attempts = guard.1.failed_attempts.saturating_add(1);
-            }
-            let capped = probe.cost.min(unit.allowance.get(Resource::ConcreteSteps));
-            let d = if probe.cost > unit.allowance.get(Resource::ConcreteSteps) {
-                Disposition::Exhausted(Resource::ConcreteSteps)
-            } else if probe.failed {
-                Disposition::Refuted
+                (Disposition::Exhausted(Resource::ConcreteSteps), 0)
             } else {
-                Disposition::Finished
-            };
-            (d, capped)
+                guard.1.work_units = guard.1.work_units.saturating_add(probe.cost);
+                if probe.failed {
+                    guard.1.failed_attempts = guard.1.failed_attempts.saturating_add(1);
+                    (Disposition::Refuted, probe.cost)
+                } else {
+                    (Disposition::Finished, probe.cost)
+                }
+            }
         } else {
             (Disposition::Unsupported, 0)
         };
@@ -1741,4 +1954,69 @@ pub fn run_scheduler_probes(
     });
     let (order, final_metrics) = dispatch.into_inner().unwrap_or_default();
     (order, report.epochs.len(), final_metrics, report.stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compare::CompareStats;
+    use crate::discovery::{ObservationKey, ProblemId};
+    use crate::receipt::PremiseId;
+
+    fn dummy_state(config: &BlindEngineConfig) -> EngineState<'_, '_> {
+        let scope = ExperimentScope {
+            problem: ProblemId(1),
+            entry: 0,
+            memory: 0,
+            environment: 0,
+            domain: 1,
+            phase: PhaseKey(0),
+            observation: ObservationKey(0),
+        };
+        EngineState {
+            start: Instant::now(),
+            config,
+            scope,
+            epochs: Epochs::default(),
+            metrics: BlindEngineMetrics::default(),
+            milestones: Vec::new(),
+            discovered_suffixes: 0,
+            learned_predicates: 0,
+            scheduler_batches: 0,
+            stop_reason: None,
+            proved_summary: None,
+            proved_conditional: None,
+            deferred_memberships: Vec::new(),
+            deferred_failures: Vec::new(),
+            residual: None,
+            ice_horn: None,
+            stream_obligation: None,
+        }
+    }
+
+    #[test]
+    fn conditional_equivalence_never_reports_unconditional_proved_live() {
+        let cfg = BlindEngineConfig::default();
+        let mut st = dummy_state(&cfg);
+        let cond = Verdict::Equivalent(Proof::Conditional {
+            premise: PremiseId::default_mxcsr(),
+            proof: Box::new(Proof::Complete),
+        });
+        let (disp, _) = record_stream_verdict(&mut st, cond, CompareStats::default(), true);
+        assert_eq!(disp, Disposition::Finished);
+        assert!(st.proved_summary.is_none());
+        assert!(st.proved_conditional.is_some());
+        assert!(st
+            .milestones
+            .iter()
+            .any(|(m, _)| *m == "stream_proved_live_conditional"));
+
+        let mut st_ok = dummy_state(&cfg);
+        let uncond = Verdict::Equivalent(Proof::Complete);
+        let (disp_ok, _) =
+            record_stream_verdict(&mut st_ok, uncond, CompareStats::default(), true);
+        assert_eq!(disp_ok, Disposition::Finished);
+        assert!(st_ok.proved_summary.is_some());
+        assert!(st_ok.proved_conditional.is_none());
+    }
 }

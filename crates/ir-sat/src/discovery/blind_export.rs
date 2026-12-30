@@ -1,7 +1,7 @@
 //! Symbolic certificate export and standalone `ir-cert-check` verification bridge.
 //!
 //! Never claims [`ExportClassification::PortableMachine`] or
-//! [`ExportClassification::PortableOriginalIr`] unless the isolated standalone
+//! [`ExportClassification::PortableMath`] unless the isolated standalone
 //! `ir-cert-check` process exits `0` on the exported packet. All unsupported
 //! exports, budget overruns, missing checkers, or rejected packets downgrade
 //! cleanly to [`ExportClassification::LiveTheoremOnly`].
@@ -14,16 +14,19 @@ use crate::proof::{
 /// Selects which standalone `ir-cert-check` grade must accept a packet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketGrade {
-    /// Original-IR or mathematical theorem verified under `ir-cert-check math`.
-    OriginalIr,
+    /// Mathematical theorem verified under `ir-cert-check math` (`Grade::Mathematical`).
+    Math,
     /// Lifted machine equivalence theorem verified under `ir-cert-check lifted`.
     Machine,
 }
 
 /// Honest portability classification of a proved live theorem.
+///
+/// `sha256` hashes the exact standalone framed input:
+/// `LE64(packet.expected.len()) || packet.expected || packet.certificate`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExportClassification {
-    PortableOriginalIr {
+    PortableMath {
         bytes: Vec<u8>,
         sha256: [u8; 32],
         checker_work: u64,
@@ -38,11 +41,21 @@ pub enum ExportClassification {
     },
 }
 
+fn framed_digest(packet: &Packet) -> [u8; 32] {
+    let header = (packet.expected.len() as u64).to_le_bytes();
+    arch_common::sha256::digest_parts([
+        header.as_slice(),
+        packet.expected.as_slice(),
+        packet.certificate.as_slice(),
+    ])
+}
+
 /// Verifies an already-exported symbolic `Packet` via the standalone
 /// `ir-cert-check` process.
 ///
 /// `checker_work` records the exact wire byte count (expected + certificate)
 /// accepted by the standalone verifier process.
+/// `sha256` hashes the exact framed stream (`LE64(expected.len()) || expected || certificate`).
 /// Pass a cached `Some(&Standalone)` across multiple tasks to avoid rebuilding
 /// the standalone checker binary per task.
 pub fn verify_packet_standalone(
@@ -64,9 +77,7 @@ pub fn verify_packet_standalone(
     let total_bytes = packet.expected.len().saturating_add(packet.certificate.len());
     if total_bytes > max_packet_bytes {
         return ExportClassification::LiveTheoremOnly {
-            reason: format!(
-                "packet size {total_bytes} exceeds budget {max_packet_bytes}"
-            ),
+            reason: format!("packet size {total_bytes} exceeds budget {max_packet_bytes}"),
         };
     }
 
@@ -88,7 +99,7 @@ pub fn verify_packet_standalone(
     };
 
     let verdict = match grade {
-        PacketGrade::OriginalIr => verifier.mathematical(packet),
+        PacketGrade::Math => verifier.mathematical(packet),
         PacketGrade::Machine => verifier.lifted(packet),
     };
     if let Err(err) = verdict {
@@ -98,10 +109,10 @@ pub fn verify_packet_standalone(
     }
 
     let bytes = packet.certificate.clone();
-    let sha256 = arch_common::sha256::digest(&bytes);
+    let sha256 = framed_digest(packet);
     let checker_work = total_bytes as u64;
     match grade {
-        PacketGrade::OriginalIr => ExportClassification::PortableOriginalIr {
+        PacketGrade::Math => ExportClassification::PortableMath {
             bytes,
             sha256,
             checker_work,

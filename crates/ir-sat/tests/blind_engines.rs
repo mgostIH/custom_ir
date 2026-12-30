@@ -14,8 +14,9 @@ use ir_sat::{
         blind_export::{try_export_and_verify_standalone, verify_packet_standalone},
         correlation::DiagnosticFeature,
         dfa::StateId,
+        evidence_bus::EvidenceError,
         portfolio::CandidateKey,
-        scheduler::{FamilyId, Progress, Stage, Stop},
+        scheduler::{FamilyId, Limit, Progress, Resource, Stage, Stop},
     },
     equiv::RamLimits,
     proof::{
@@ -261,9 +262,19 @@ fn s0_private_isolates_and_s2_scoped_hits_then_invalidates() {
     assert!(calls_5 > 0);
 
     // Epoch regression must invalidate all records rather than reusing newer entries.
-    let dropped_on_regression = bus.sync(EvidenceKey::new(img_b, 9, 0), test_scope(10, 9));
+    let dropped_on_regression = bus
+        .sync(EvidenceKey::new(img_b, 9, 0), test_scope(10, 9))
+        .expect("epoch regression sync");
     assert!(dropped_on_regression > 0);
     assert!(bus.is_empty());
+
+    // Domain mismatch on sync must return Err(WrongScope) without mutating bus key.
+    let prev_key = bus.key();
+    assert_eq!(
+        bus.sync(EvidenceKey::new(img_b, 9, 0), test_scope(10, 42)),
+        Err(EvidenceError::WrongScope)
+    );
+    assert_eq!(bus.key(), prev_key);
 
     // Scope/key domain mismatch returns cleanly without mutating the bus.
     let mismatch = run_advanced_engines(
@@ -376,15 +387,22 @@ fn scheduler_adaptive_respects_quarter_exploration_and_charges_failures() {
     assert!(adapt_order.contains(&FamilyId(1)));
     assert!(adapt_order.contains(&FamilyId(2)));
 
-    // Zero budget fails cleanly without panicking and charges a failed attempt.
+    // Zero budget returns Stop::Exhausted cleanly without panicking and charges a failure.
     let zero_cfg = BlindEngineConfig {
         max_work_units: 0,
         ..adaptive_cfg
     };
-    let (empty, batches, z_metrics, _) = run_scheduler_probes(&zero_cfg, key, scope, &probes);
+    let (empty, batches, z_metrics, z_stop) = run_scheduler_probes(&zero_cfg, key, scope, &probes);
     assert!(empty.is_empty());
     assert_eq!(batches, 0);
     assert_eq!(z_metrics.failed_attempts, 1);
+    assert!(matches!(
+        z_stop,
+        Stop::Exhausted {
+            limit: Limit::Resource(Resource::ConcreteSteps),
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -754,10 +772,165 @@ fn tiny_valid_math_packet(mode: LratProfile) -> Packet {
 }
 
 #[test]
+fn residual_query_exhaustion_does_not_starve_non_query_engines_and_s0_stops_on_exhausted() {
+    let dfa = DfaIdentity {
+        spec_id: 11,
+        content_hash: 0x1234,
+    };
+    let domain = 8u64;
+    let key = EvidenceKey::new([0x77u8; 32], domain, 0);
+    let scope = test_scope(8, domain);
+    let mut store = IceConstraintStore::new(dfa, domain, 2, IceLimits::default()).expect("store");
+    let p0 = store
+        .add_point(
+            PhaseKey(0),
+            None,
+            &[0x00, 0x01],
+            &[],
+            Some(true),
+            PointOrigin::EntryReplay(1),
+        )
+        .expect("p0");
+    let stamp = store.current_stamp();
+    store
+        .add_constraint(
+            stamp,
+            IceConstraint::MustContain {
+                point: p0,
+                class: StateId(0),
+                evidence_id: 1,
+            },
+        )
+        .expect("c0");
+    let features = [PredicateExpr::ByteZero { slot: 0 }];
+
+    // With max_queries == 0, +R stops cleanly without starving +I or scheduled probes.
+    let cfg = BlindEngineConfig {
+        residual_lstar: true,
+        ice_horn: true,
+        adaptive_scheduler: true,
+        sharing: SharingMode::S1Default,
+        max_work_units: 4096,
+        max_queries: 0,
+        max_wall_ms: 5_000,
+    };
+    let mut oracle_calls = 0usize;
+    let mut oracle = |w: &[u8]| {
+        oracle_calls += 1;
+        synthetic_pair_oracle(w)
+    };
+    let report = run_advanced_engines(
+        &cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: Some(ResidualInput {
+                oracle: &mut oracle,
+                counterexamples: &[],
+                learning_budget: tiny_learning_budget(),
+                continuation: None,
+            }),
+            ice_horn: Some(IceHornInput {
+                store: &store,
+                stage1_classifier: None,
+                stage1_feature_evals: &[],
+                initial_features: &features,
+                extra_byte_values: &[],
+                reachable_states: &[],
+                refinement_config: RefinementConfig::default(),
+                correlation: None,
+            }),
+            stream_obligation: None,
+            scheduled_probes: vec![ScheduledProbe {
+                family: FamilyId(0),
+                candidate: CandidateKey(9),
+                stage: Stage::RefineInvariant,
+                complexity: 1,
+                cost: 2,
+                failed: false,
+                progress: None,
+            }],
+        },
+    );
+    assert_eq!(oracle_calls, 0);
+    assert!(report.metrics.work_units <= cfg.max_work_units);
+    assert!(report.scheduler_batches >= 3);
+    assert!(
+        report
+            .milestones
+            .iter()
+            .any(|(m, _)| *m == "residual_lstar_query_budget_zero")
+    );
+    assert!(
+        report
+            .milestones
+            .iter()
+            .any(|(m, _)| *m == "ice_horn_consistent"),
+        "zero query budget for +R must not starve +I: {:?}",
+        report.milestones
+    );
+    assert!(matches!(
+        report.status,
+        BlindEngineStatus::Incomplete {
+            reason: "query_budget_exhausted",
+            ..
+        }
+    ));
+
+    // S0Private runs through shared Scheduler, honors Exhausted early stop, and leaves bus empty.
+    let mut bus = ScopedEvidenceBus::new(key, scope, 128, 64 * 1024).expect("bus");
+    let s0_cfg = BlindEngineConfig {
+        adaptive_scheduler: true,
+        sharing: SharingMode::S0Private,
+        max_work_units: 16,
+        max_queries: 0,
+        max_wall_ms: 5_000,
+        ..BlindEngineConfig::default()
+    };
+    let s0_report = run_advanced_engines(
+        &s0_cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: Some(&mut bus),
+            residual: None,
+            ice_horn: None,
+            stream_obligation: None,
+            scheduled_probes: vec![
+                ScheduledProbe {
+                    family: FamilyId(0),
+                    candidate: CandidateKey(1),
+                    stage: Stage::GenerateProbes,
+                    complexity: 1,
+                    cost: 100, // exceeds max_work_units -> triggers Exhausted early stop
+                    failed: false,
+                    progress: None,
+                },
+                ScheduledProbe {
+                    family: FamilyId(1),
+                    candidate: CandidateKey(2),
+                    stage: Stage::GenerateProbes,
+                    complexity: 1,
+                    cost: 2,
+                    failed: false,
+                    progress: None,
+                },
+            ],
+        },
+    );
+    assert!(bus.is_empty());
+    assert_eq!(s0_report.scheduler_batches, 1);
+    assert!(s0_report.metrics.work_units <= s0_cfg.max_work_units);
+    assert!(s0_report.metrics.failed_attempts >= 1);
+    assert!(matches!(s0_report.status, BlindEngineStatus::Incomplete { .. }));
+}
+
+#[test]
 fn blind_export_classifies_only_after_standalone_acceptance() {
     // Unsupported export downgrades cleanly without invoking the checker.
     let unsupported = try_export_and_verify_standalone(
-        PacketGrade::OriginalIr,
+        PacketGrade::Math,
         None,
         1 << 20,
         |_mode| Err(ir_sat::proof::Error::Unsupported("not exportable".into())),
@@ -766,7 +939,7 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
 
     // Zero byte budget downgrades cleanly before running export.
     let zero_budget = try_export_and_verify_standalone(
-        PacketGrade::OriginalIr,
+        PacketGrade::Math,
         None,
         0,
         |_mode| panic!("export must not run under zero budget"),
@@ -775,7 +948,7 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
 
     // Empty packet downgrades cleanly.
     let empty = verify_packet_standalone(
-        PacketGrade::OriginalIr,
+        PacketGrade::Math,
         &Packet {
             expected: Vec::new(),
             certificate: Vec::new(),
@@ -788,9 +961,16 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
     // Build standalone checker once and reuse across checks.
     let checker = Standalone::build().expect("standalone ir-cert-check");
 
-    // Valid mathematical packet accepted under PacketGrade::OriginalIr.
+    // Valid mathematical packet accepted under PacketGrade::Math.
+    let raw_pkt = tiny_valid_math_packet(LratProfile::RupOnly);
+    let expected_header = (raw_pkt.expected.len() as u64).to_le_bytes();
+    let expected_digest = arch_common::sha256::digest_parts([
+        expected_header.as_slice(),
+        raw_pkt.expected.as_slice(),
+        raw_pkt.certificate.as_slice(),
+    ]);
     let ok = try_export_and_verify_standalone(
-        PacketGrade::OriginalIr,
+        PacketGrade::Math,
         Some(&checker),
         1 << 20,
         |mode| {
@@ -799,18 +979,21 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
         },
     );
     match ok {
-        ExportClassification::PortableOriginalIr {
+        ExportClassification::PortableMath {
             bytes,
             sha256,
             checker_work,
         } => {
             assert!(!bytes.is_empty());
-            assert_eq!(sha256, arch_common::sha256::digest(&bytes));
-            assert!(checker_work >= bytes.len() as u64);
+            assert_eq!(sha256, expected_digest);
+            assert_eq!(
+                checker_work,
+                (raw_pkt.expected.len() + raw_pkt.certificate.len()) as u64
+            );
         }
         other @ (ExportClassification::PortableMachine { .. }
         | ExportClassification::LiveTheoremOnly { .. }) => {
-            panic!("expected PortableOriginalIr, got {other:?}")
+            panic!("expected PortableMath, got {other:?}")
         }
     }
 
@@ -825,7 +1008,7 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
 
     // Oversized packet relative to budget downgrades honestly.
     let pkt = tiny_valid_math_packet(LratProfile::RupOnly);
-    let too_big = verify_packet_standalone(PacketGrade::OriginalIr, &pkt, Some(&checker), 4);
+    let too_big = verify_packet_standalone(PacketGrade::Math, &pkt, Some(&checker), 4);
     assert!(matches!(too_big, ExportClassification::LiveTheoremOnly { .. }));
 
     // Corrupted certificate bytes are rejected by standalone ir-cert-check.
@@ -833,11 +1016,6 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
     if let Some(last) = bad_pkt.certificate.last_mut() {
         *last ^= 0xFF;
     }
-    let corrupted = verify_packet_standalone(
-        PacketGrade::OriginalIr,
-        &bad_pkt,
-        Some(&checker),
-        1 << 20,
-    );
+    let corrupted = verify_packet_standalone(PacketGrade::Math, &bad_pkt, Some(&checker), 1 << 20);
     assert!(matches!(corrupted, ExportClassification::LiveTheoremOnly { .. }));
 }
