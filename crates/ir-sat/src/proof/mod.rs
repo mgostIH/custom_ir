@@ -39,6 +39,7 @@ mod summary;
 mod tests;
 mod transition;
 pub mod vector;
+pub mod w6_sequence;
 mod witness;
 
 pub use binding::{CallBinding, CheckedInvocation, ImportActual};
