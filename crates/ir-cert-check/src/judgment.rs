@@ -672,16 +672,13 @@ impl<'a> JudgmentChecker<'a> {
                 let Some(profile) = self.profile else {
                     return Ok(false);
                 };
-                let roots = if *split_top_and {
-                    let outer = self.expr(formula)?;
-                    if outer.op != Op::And {
-                        return Ok(false);
-                    }
-                    outer.args.as_slice()
-                } else {
-                    std::slice::from_ref(&formula)
-                };
-                let cnf = crate::circuit::encode_symbolic_roots(&self.dag, roots, budget, self.at)?;
+                let frame = crate::circuit::RootFrame::formula(
+                    &self.dag,
+                    &formula,
+                    *split_top_and,
+                    self.at,
+                )?;
+                let cnf = frame.encode(&self.dag, budget, self.at)?;
                 crate::slr1::replay(&cnf, bytes, profile, budget, self.at)?;
                 true
             }

@@ -2,6 +2,7 @@
 //! original DAG, executable namespaces, observations and permitted LRAT rules.
 //! Proof declarations occupy only the suffix, never the statement's ID space.
 use crate::error::{ErrorLocation, Result};
+use crate::machine::{FaultProof, MachineContract};
 use crate::slr1::LratProfile;
 use crate::{
     CheckerBudget, CheckerLimits, ContextNode, Declaration, Ownership, Section, theorem_v2,
@@ -15,10 +16,21 @@ pub struct Artifact {
     pub theorem: theorem_v2::Artifact,
     /// One caller-selected namespace per original subject, in subject order.
     pub image_namespaces: Vec<u32>,
+    /// Independently supplied layout and host stream, one per subject.
+    pub machines: Vec<MachineContract>,
+    /// Proof-only, in subject/phase/instruction order.
+    pub faults: Vec<FaultProof>,
     pub lrat_profile: LratProfile,
     /// Auxiliary definitions are root-scoped. Locals and Skolem witnesses
     /// require exactly one Introduce or OpenWitness in the lexical tree.
     pub proof_declarations: Vec<Declaration>,
+}
+
+pub(crate) struct Profile<'a> {
+    pub namespaces: &'a [u32],
+    pub machines: &'a [MachineContract],
+    pub faults: &'a [FaultProof],
+    pub lrat: LratProfile,
 }
 
 pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Verified> {
@@ -26,6 +38,8 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
     let Artifact {
         mut theorem,
         image_namespaces,
+        machines,
+        faults,
         lrat_profile,
         proof_declarations,
     } = crate::wire::theorem_v3::packet(Some(expected), bytes, &mut budget)?;
@@ -79,7 +93,12 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
     }
     theorem_v2::check(
         theorem,
-        Some((&image_namespaces, lrat_profile)),
+        Some(Profile {
+            namespaces: &image_namespaces,
+            machines: &machines,
+            faults: &faults,
+            lrat: lrat_profile,
+        }),
         expected.len(),
         budget,
     )

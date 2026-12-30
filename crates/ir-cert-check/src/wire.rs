@@ -22,6 +22,7 @@ const MAGIC: &[u8; 8] = b"CIRTCERT";
 
 #[derive(Clone, Copy, Default)]
 struct Bounds {
+    symbolic: bool,
     declarations: usize,
     expressions: usize,
     contexts: usize,

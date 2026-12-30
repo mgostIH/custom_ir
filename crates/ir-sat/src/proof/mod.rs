@@ -10,6 +10,7 @@
 //! invocation, mint a receipt, or turn a cut countermodel into a replay.
 
 mod algebra;
+pub mod array_bridge;
 mod binding;
 mod budget;
 mod check;

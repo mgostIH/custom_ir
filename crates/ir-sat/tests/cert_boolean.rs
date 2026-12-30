@@ -8,11 +8,19 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use ir_sat::proof::{
+    Error, RawExprArena, RawOp, RawSort,
+    array_bridge::{ArrayRule, Statement},
+    vector::VectorEquation,
+    w6_sequence::Reduction,
+};
 use sat_smt::proof::{
     BooleanProofMode, BooleanProofOutcome, Declaration, ElaborationLimits, LratArtifact, LratStep,
     OriginOp, ProofProfile, ProofQuery,
 };
+use sat_smt::proof::{LratProfile, ProofOrigin};
 use sat_smt::{BvVal, Kind, Solver, Sort, Term};
+use std::num::NonZeroU16;
 
 struct Checker(PathBuf);
 
@@ -140,11 +148,21 @@ fn checker() -> Arc<Checker> {
         ),
         (
             source.join("tests/bridge/check.rs"),
-            &["--extern", "ir_cert_check=libir_cert_check.rlib", "-o", "verify"][..],
+            &[
+                "--extern",
+                "ir_cert_check=libir_cert_check.rlib",
+                "-o",
+                "verify",
+            ][..],
         ),
         (
             checker.0.join("cnf_dump.rs"),
-            &["--extern", "ir_cert_check=libir_cert_check.rlib", "-o", "cnf_dump"][..],
+            &[
+                "--extern",
+                "ir_cert_check=libir_cert_check.rlib",
+                "-o",
+                "cnf_dump",
+            ][..],
         ),
     ] {
         let output = Command::new(&rustc)
@@ -184,7 +202,11 @@ impl Checker {
         let result = child.wait_with_output().expect("wait");
         let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
-        assert_eq!(result.status.code(), Some(expect_status), "stdout={stdout}\nstderr={stderr}");
+        assert_eq!(
+            result.status.code(),
+            Some(expect_status),
+            "stdout={stdout}\nstderr={stderr}"
+        );
         stdout
     }
 
@@ -206,7 +228,11 @@ impl Checker {
         }
         drop(input);
         let result = child.wait_with_output().expect("wait");
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
         let line = String::from_utf8_lossy(&result.stdout);
         let mut parts = line.split_whitespace();
         let vars: u32 = parts.next().expect("vars").parse().expect("u32");
@@ -267,9 +293,10 @@ impl Wire {
         match s {
             Sort::Bool => self.tag(0),
             Sort::BitVec(w) => self.sort_bv(u16::try_from(w).expect("u16")),
-            Sort::Array { index, value } => {
-                self.sort_arr(u16::try_from(index).expect("u16"), u16::try_from(value).expect("u16"))
-            }
+            Sort::Array { index, value } => self.sort_arr(
+                u16::try_from(index).expect("u16"),
+                u16::try_from(value).expect("u16"),
+            ),
             Sort::Fp(_) | Sort::RoundingMode => panic!("unsupported FP sort"),
         }
     }
@@ -280,7 +307,13 @@ impl Wire {
         self.count(name.len());
         self.0.extend_from_slice(name.as_bytes());
     }
-    fn expr(&mut self, id: u32, sort: impl FnOnce(&mut Wire), op: impl FnOnce(&mut Wire), args: &[u32]) {
+    fn expr(
+        &mut self,
+        id: u32,
+        sort: impl FnOnce(&mut Wire),
+        op: impl FnOnce(&mut Wire),
+        args: &[u32],
+    ) {
         self.uint(id);
         sort(self);
         op(self);
@@ -405,7 +438,12 @@ fn encode_query_cert(q: &ProofQuery, proof: Option<(u32, &LratArtifact)>) -> (Ve
     w.header();
     w.section(q.declarations().len(), |s| {
         for (i, d) in q.declarations().iter().enumerate() {
-            let Declaration::Variable { name, sort, occurrence } = d else {
+            let Declaration::Variable {
+                name,
+                sort,
+                occurrence,
+            } = d
+            else {
                 panic!("expected variable declaration");
             };
             let label = format!("{occurrence}:{name:?}");
@@ -503,7 +541,8 @@ fn pigeonhole_query(pigeons: usize, holes: usize) -> ProofQuery {
     }
     let root = fold_and(&mut s, &clauses);
     s.assert(root);
-    s.proof_query(&[], &[], ProofProfile::default()).expect("proof query")
+    s.proof_query(&[], &[], ProofProfile::default())
+        .expect("proof query")
 }
 
 #[test]
@@ -539,7 +578,9 @@ fn c8_canonical_cnf_sha256_parity_and_pure_bv_refutation() {
     let conj = s.and(&[cond, c]);
     s.assert(conj);
 
-    let q = s.proof_query(&[], &[], ProofProfile::default()).expect("query");
+    let q = s
+        .proof_query(&[], &[], ProofProfile::default())
+        .expect("query");
     let prod = q.canonical_cnf().expect("canonical cnf");
     let (stmt_bytes, roots) = encode_query_cert(&q, None);
     let (vars, clauses, sha) = checker.dump_cnf(&stmt_bytes, &roots);
@@ -566,7 +607,9 @@ fn c8_canonical_cnf_sha256_parity_and_pure_bv_refutation() {
     let e12 = s2.and(&[e1, e2]);
     let root2 = s2.and(&[e12, e3]);
     s2.assert(root2);
-    let q2 = s2.proof_query(&[], &[], ProofProfile::default()).expect("q2");
+    let q2 = s2
+        .proof_query(&[], &[], ProofProfile::default())
+        .expect("q2");
     assert!(
         q2.expressions()
             .iter()
@@ -583,7 +626,10 @@ fn c8_canonical_cnf_sha256_parity_and_pure_bv_refutation() {
         "C8 must exercise nontrivial arithmetic CNF clauses"
     );
     assert!(
-        bp.lrat.steps.iter().all(|st| !matches!(st, LratStep::Rat { .. })),
+        bp.lrat
+            .steps
+            .iter()
+            .all(|st| !matches!(st, LratStep::Rat { .. })),
         "RupOriented must emit zero RAT steps"
     );
     let (stmt, _) = encode_query_cert(&q2, None);
@@ -602,10 +648,18 @@ fn c9_rup_oriented_and_c10_general_rat_refutations_and_lrat_mutations() {
     else {
         panic!("expected 4/3 UNSAT");
     };
-    assert!(bp_rup.lrat.steps.iter().all(|st| !matches!(st, LratStep::Rat { .. })));
+    assert!(
+        bp_rup
+            .lrat
+            .steps
+            .iter()
+            .all(|st| !matches!(st, LratStep::Rat { .. }))
+    );
     let (stmt_rup, _) = encode_query_cert(&q_rup, None);
-    let (cert_rup, _) =
-        encode_query_cert(&q_rup, Some((bp_rup.canonical.cnf().num_vars(), &bp_rup.lrat)));
+    let (cert_rup, _) = encode_query_cert(
+        &q_rup,
+        Some((bp_rup.canonical.cnf().num_vars(), &bp_rup.lrat)),
+    );
     checker.verify_frames(&stmt_rup, &cert_rup, 0);
 
     // LRAT mutation: drop essential conflict-completing hint in first RUP step -> exit 2.
@@ -638,9 +692,11 @@ fn c9_rup_oriented_and_c10_general_rat_refutations_and_lrat_mutations() {
 
     // LRAT mutation: reference a deleted clause ID -> exit 2.
     let mut del_ref = bp_rup.lrat.clone();
-    if let Some(pos) = del_ref.steps.iter().position(|st| {
-        matches!(st, LratStep::Rup { hints, .. } if !hints.is_empty())
-    }) && let LratStep::Rup { hints, .. } = &del_ref.steps[pos]
+    if let Some(pos) = del_ref
+        .steps
+        .iter()
+        .position(|st| matches!(st, LratStep::Rup { hints, .. } if !hints.is_empty()))
+        && let LratStep::Rup { hints, .. } = &del_ref.steps[pos]
     {
         let victim = hints[0];
         del_ref.steps.insert(pos, LratStep::Delete { id: victim });
@@ -678,7 +734,10 @@ fn c9_rup_oriented_and_c10_general_rat_refutations_and_lrat_mutations() {
     };
     let (cert_rat, _) = encode_query_cert(
         &q_rat,
-        Some((max_lrat_var(bp_rat.canonical.cnf().num_vars(), &bp_rat.lrat), &bp_rat.lrat)),
+        Some((
+            max_lrat_var(bp_rat.canonical.cnf().num_vars(), &bp_rat.lrat),
+            &bp_rat.lrat,
+        )),
     );
     checker.verify_frames(&stmt_rat, &cert_rat, 0);
 
@@ -689,13 +748,16 @@ fn c9_rup_oriented_and_c10_general_rat_refutations_and_lrat_mutations() {
     }
     let (bad_rat_cert, _) = encode_query_cert(
         &q_rat,
-        Some((max_lrat_var(bp_rat.canonical.cnf().num_vars(), &bad_rat), &bad_rat)),
+        Some((
+            max_lrat_var(bp_rat.canonical.cnf().num_vars(), &bad_rat),
+            &bad_rat,
+        )),
     );
     checker.verify_frames(&stmt_rat, &bad_rat_cert, 2);
 }
 
 #[test]
-fn c7_c11_array_and_mixed_arith_memory_end_to_end() {
+fn c7_c11_array_and_mixed_arith_memory_end_to_end() -> Result<(), Error> {
     let checker = checker();
 
     // First verify sat-smt's own one-sided array reduction produces non-empty theory
@@ -716,7 +778,9 @@ fn c7_c11_array_and_mixed_arith_memory_end_to_end() {
     let neq_v = s.not(eq_rd);
     let vc = s.and(&[eq_ij, neq_v]);
     s.assert(vc);
-    let q_arr = s.proof_query(&[], &[], ProofProfile::default()).expect("q_arr");
+    let q_arr = s
+        .proof_query(&[], &[], ProofProfile::default())
+        .expect("q_arr");
     let BooleanProofOutcome::Unsat(bp_arr) =
         q_arr.prove_boolean(BooleanProofMode::RupOriented, ElaborationLimits::default())
     else {
@@ -724,214 +788,257 @@ fn c7_c11_array_and_mixed_arith_memory_end_to_end() {
     };
     assert!(!bp_arr.canonical.theory().lemmas.is_empty());
 
-    // Now build the abstracted pure-BV obligation corresponding to
-    //   from: !( !(i == j) || (select(store(A, i, x + y), j) == (y + x)) )
-    //   retained: ReadOverWriteUncond (select(store(A,i,x+y),j) == ite(i==j, x+y, select(A,j)))
-    //   to: !( !(i == j) || (r_rd == (y + x)) ) && (r_rd == ite(i == j, x + y, r_base))
-    // Using `Not(Or(...))` for `from` prevents `sat-smt` from flattening `to` into a 3-arg `And`.
-    // Prove `to` UNSAT via fresh sat-smt `prove_boolean`, then compose inside
-    // standalone `ir-cert-check`: OneSidedAbstraction + BooleanRefutation + Refute!
-    let mut sb = Solver::new();
-    let si = sb.declare_bv("i", 8);
-    let sj = sb.declare_bv("j", 8);
-    let sx = sb.declare_bv("x", 8);
-    let sy = sb.declare_bv("y", 8);
-    let r_rd = sb.declare_bv("r_rd", 8);
-    let r_base = sb.declare_bv("r_base", 8);
-    let sxy = sb.bvadd(sx, sy);
-    let syx = sb.bvadd(sy, sx);
-    let seq_ij = sb.eq(si, sj);
-    let snot_eq_ij = sb.not(seq_ij);
-    let eq_rrd = sb.eq(r_rd, syx);
-    let sor = sb.or(&[snot_eq_ij, eq_rrd]);
-    let sleft = sb.not(sor);
-    let site = sb.ite(seq_ij, sxy, r_base);
-    let slemma = sb.eq(r_rd, site);
-    let sto = sb.and(&[sleft, slemma]);
-    sb.assert(sto);
-    let q_bv = sb.proof_query(&[], &[], ProofProfile::default()).expect("q_bv");
-    let BooleanProofOutcome::Unsat(bp_bv) =
-        q_bv.prove_boolean(BooleanProofMode::RupOriented, ElaborationLimits::default())
-    else {
-        panic!("expected abstracted pure-BV UNSAT");
+    // The portable proof starts with the unoptimized VC, not q_arr's
+    // captured Terms. Freeze the statement before any solving or extension.
+    let mut raw = RawExprArena::new();
+    let a = raw.declare("A", array(8)?).expr();
+    let [i, j, x, y] =
+        ["i", "j", "x", "y"].map(|name| raw.declare(name, RawSort::bv(8).expect("byte")).expr());
+    let xy = raw.apply(RawOp::Add, &[x, y])?;
+    let yx = raw.apply(RawOp::Add, &[y, x])?;
+    let store = raw.apply(RawOp::Store, &[a, i, xy])?;
+    let rd = raw.apply(RawOp::Select, &[store, j])?;
+    let alias = raw.apply(RawOp::Eq, &[i, j])?;
+    let same = raw.apply(RawOp::Eq, &[rd, yx])?;
+    let different = raw.apply(RawOp::Not, &[same])?;
+    let vc = raw.apply(RawOp::And, &[alias, different])?;
+    let source = Statement::refutation(raw, vc, LratProfile::RupOnly)?;
+    let expected = source.expected();
+    let query = source.query()?;
+    assert_eq!(query.origin(), ProofOrigin::RawTerms);
+    let canonical = query.canonical_cnf().expect("raw theory evidence");
+    assert!(!canonical.theory().lemmas.is_empty());
+    let mut proof = source.prove(Some(&canonical))?;
+    assert_eq!(&proof.slr1[..4], b"SLR1");
+    assert!(proof.split_top_and);
+    assert_eq!(proof.lemmas[0].rule, ArrayRule::ReadOverWrite);
+    checker.verify_frames(&expected, &proof.encode(), 0);
+
+    // Reversing the one-sided reduction, dropping the alias guard, or
+    // recycling a source declaration must each fail on the SAME statement.
+    let abs = proof.abstraction.as_mut().expect("array reduction");
+    std::mem::swap(&mut abs.from, &mut abs.to);
+    checker.verify_frames(&expected, &proof.encode(), 2);
+    let abs = proof.abstraction.as_mut().expect("array reduction");
+    std::mem::swap(&mut abs.from, &mut abs.to);
+    let rhs = std::mem::replace(&mut proof.lemmas[0].right, xy);
+    checker.verify_frames(&expected, &proof.encode(), 2);
+    proof.lemmas[0].right = rhs;
+    let abs = proof.abstraction.as_mut().expect("array reduction");
+    let original = std::mem::replace(&mut abs.replacements[0].1, x);
+    checker.verify_frames(&expected, &proof.encode(), 2);
+    let abs = proof.abstraction.as_mut().expect("array reduction");
+    abs.replacements[0].1 = abs.replacements[1].1;
+    checker.verify_frames(&expected, &proof.encode(), 2);
+    proof
+        .abstraction
+        .as_mut()
+        .expect("array reduction")
+        .replacements[0]
+        .1 = original;
+    proof.split_top_and = false;
+    checker.verify_frames(&expected, &proof.encode(), 2);
+    proof.split_top_and = true;
+    proof.slr1[4] ^= 1;
+    checker.verify_frames(&expected, &proof.encode(), 2);
+    Ok(())
+}
+
+fn array(bits: u16) -> Result<RawSort, Error> {
+    Ok(RawSort::Array {
+        index: NonZeroU16::new(bits).expect("index").try_into()?,
+        value: NonZeroU16::new(8).expect("byte"),
+    })
+}
+
+#[test]
+fn path1_extensional_equality_conditional_and_const_array() -> Result<(), Error> {
+    let checker = checker();
+    let mut raw = RawExprArena::new();
+    let ram = array(64)?;
+    let RawSort::Array { index, .. } = ram else {
+        unreachable!()
     };
+    let a = raw.declare("$path1.0", ram).expr();
+    let b = raw.declare("other", ram).expr();
+    let i = raw.declare("i", RawSort::bv(64)?).expr();
+    let g = raw.declare("g", RawSort::Bool).expr();
+    let byte = raw.declare("byte", RawSort::bv(8)?).expr();
+    let constant = raw.apply(RawOp::ConstArray(index), &[byte])?;
+    let read = raw.apply(RawOp::Select, &[constant, i])?;
+    let store = raw.apply(RawOp::Store, &[a, i, read])?;
+    let same = raw.apply(RawOp::Store, &[b, i, byte])?;
+    let branch = raw.apply(RawOp::Ite, &[g, store, same])?;
+    let premise = raw.apply(RawOp::Eq, &[a, b])?;
+    let goal = raw.apply(RawOp::Eq, &[branch, same])?;
+    let bad = raw.apply(RawOp::Not, &[goal])?;
+    let vc = raw.apply(RawOp::And, &[premise, bad])?;
+    let source = Statement::refutation(raw, vc, LratProfile::RupOnly)?;
+    let expected = source.expected();
+    let canonical = source.query()?.canonical_cnf().expect("typed hints");
+    let mut proof = source.prove(Some(&canonical))?;
+    assert_eq!(
+        proof.witnesses.len(),
+        1,
+        "only the negative equality needs a private index"
+    );
+    for rule in [
+        ArrayRule::Constant,
+        ArrayRule::Conditional,
+        ArrayRule::ReadOverWrite,
+        ArrayRule::EqInstantiation,
+    ] {
+        assert!(proof.lemmas.iter().any(|l| l.rule == rule));
+    }
+    checker.verify_frames(&expected, &proof.encode(), 0);
+    let k = std::mem::replace(&mut proof.witnesses[0].fresh, i);
+    checker.verify_frames(&expected, &proof.encode(), 2);
+    proof.witnesses[0].fresh = k;
+    let abs = proof.abstraction.as_mut().expect("abstraction");
+    let slot = abs
+        .replacements
+        .iter_mut()
+        .find(|(orig, _)| *orig == goal)
+        .expect("array equality");
+    slot.1 = g;
+    checker.verify_frames(&expected, &proof.encode(), 2);
+    Ok(())
+}
 
-    // Build exact C11 certificate whose `to` sub-DAG matches `q_bv`'s postorder variable order:
-    // Use `q_bv` directly inside the expression table, prepend A/store/select nodes for `from`!
-    let bv_nodes = q_bv.expressions();
-    let bv_base = 10u32; // offset where `bv_nodes` starts
-    let bv_root = bv_base + (q_bv.assertions()[0].index() as u32);
-    let make_c11 = |mutate_reverse_sat: bool, mutate_alias_no_guard: bool, mutate_nonfresh_aux: bool| -> (Vec<u8>, Vec<u8>) {
-        // Map `q_bv`'s 6 declarations onto DeclIds 1..=6 (A is 0).
-        let mut map_decl = [0u32; 6];
-        for (i, d) in q_bv.declarations().iter().enumerate() {
-            let Declaration::Variable { name, .. } = d else { panic!() };
-            let target = match name.as_deref().unwrap_or("") {
-                "i" => 1,
-                "j" => 2,
-                "x" => 3,
-                "y" => 4,
-                "r_rd" => 5,
-                "r_base" => 6,
-                other => panic!("unexpected decl {other}"),
-            };
-            map_decl[i] = target;
-        }
-        let mut expr_for_decl = [0u32; 7];
-        for (i, e) in bv_nodes.iter().enumerate() {
-            if let OriginOp::Variable(d) = e.op {
-                expr_for_decl[map_decl[d.index()] as usize] = bv_base + i as u32;
-            }
-        }
-        // Prefix exprs 0..10 (only referencing decls, never forward-referencing bv_nodes!).
-        // To avoid any forward ref, put `bv_nodes` FIRST (0..bv_len), then `from` nodes after!
-        let bv_len = bv_nodes.len() as u32;
-        let find_bv = |pred: &dyn Fn(&sat_smt::proof::OriginExpr) -> bool| -> u32 {
-            bv_nodes.iter().position(pred).expect("node") as u32
-        };
-        let e_i = find_bv(&|e| matches!(e.op, OriginOp::Variable(d) if map_decl[d.index()] == 1));
-        let e_j = find_bv(&|e| matches!(e.op, OriginOp::Variable(d) if map_decl[d.index()] == 2));
-        let e_x = find_bv(&|e| matches!(e.op, OriginOp::Variable(d) if map_decl[d.index()] == 3));
-        let e_y = find_bv(&|e| matches!(e.op, OriginOp::Variable(d) if map_decl[d.index()] == 4));
-        let e_xy = find_bv(&|e| {
-            matches!(e.op, OriginOp::Builtin(Kind::BvAdd))
-                && ((e.args[0].index() as u32 == e_x && e.args[1].index() as u32 == e_y)
-                    || (e.args[0].index() as u32 == e_y && e.args[1].index() as u32 == e_x))
-        });
-        let e_yx = e_xy;
-        let e_eq_ij = find_bv(&|e| {
-            matches!(e.op, OriginOp::Builtin(Kind::Eq))
-                && ((e.args[0].index() as u32 == e_i && e.args[1].index() as u32 == e_j)
-                    || (e.args[0].index() as u32 == e_j && e.args[1].index() as u32 == e_i))
-        });
-        let e_not_eq_ij = find_bv(&|e| {
-            matches!(e.op, OriginOp::Builtin(Kind::Not)) && e.args[0].index() as u32 == e_eq_ij
-        });
-        let e_to = q_bv.assertions()[0].index() as u32;
-        let _ = (expr_for_decl, bv_root);
+#[test]
+fn path1_refines_only_colliding_reads_and_never_promotes_a_sat_residual() -> Result<(), Error> {
+    let checker = checker();
+    let mut raw = RawExprArena::new();
+    let a = raw.declare("ram", array(64)?).expr();
+    let mut terms = Vec::new();
+    let mut indices = Vec::new();
+    for n in 0..12 {
+        let i = raw.declare(format!("i{n}"), RawSort::bv(64)?).expr();
+        indices.push(i);
+        terms.push(raw.apply(RawOp::Select, &[a, i])?);
+    }
+    let alias = raw.apply(RawOp::Eq, &[indices[0], indices[11]])?;
+    let same = raw.apply(RawOp::Eq, &[terms[0], terms[11]])?;
+    let bad = raw.apply(RawOp::Not, &[same])?;
+    let mut vc = raw.apply(RawOp::And, &[alias, bad])?;
+    for &read in &terms[1..11] {
+        let observed = raw.apply(RawOp::Eq, &[read, read])?;
+        vc = raw.apply(RawOp::And, &[vc, observed])?;
+    }
+    let source = Statement::refutation(raw, vc, LratProfile::RupRat)?;
+    let expected = source.expected();
+    let proof = source.prove(None)?;
+    assert!(
+        proof
+            .lemmas
+            .iter()
+            .all(|l| l.rule == ArrayRule::ReadConsistency)
+    );
+    assert!(proof.lemmas.len() < 66, "not all index pairs");
+    checker.verify_frames(&expected, &proof.encode(), 0);
 
-        let e_a = bv_len;
-        let e_st = bv_len + 1;
-        let e_rd = bv_len + 2;
-        let e_aj = bv_len + 3;
-        let e_ite = bv_len + 4;
-        let e_eq_rd = bv_len + 5;
-        let e_or_rd = bv_len + 6;
-        let e_from = bv_len + 7;
-        let total_exprs = bv_len + 8;
+    let mut raw = RawExprArena::new();
+    let a = raw.declare("A", array(64)?).expr();
+    let b = raw.declare("B", array(64)?).expr();
+    let source = Statement::equation(raw, a, b, LratProfile::RupOnly)?;
+    assert!(
+        source.prove(None).is_err(),
+        "an arbitrary pair need not agree"
+    );
+    Ok(())
+}
 
-        let build = |with_proof: bool| -> Vec<u8> {
-            let mut w = Wire::default();
-            w.header();
-            w.section(7, |d| {
-                d.decl(0, 0, |x| x.sort_arr(8, 8), "A");
-                d.decl(1, 0, |x| x.sort_bv(8), "i");
-                d.decl(2, 0, |x| x.sort_bv(8), "j");
-                d.decl(3, 0, |x| x.sort_bv(8), "x");
-                d.decl(4, 0, |x| x.sort_bv(8), "y");
-                d.decl(5, 4, |x| x.sort_bv(8), "r_rd");
-                d.decl(6, 4, |x| x.sort_bv(8), "r_base");
-            });
-            w.section(total_exprs as usize, |s| {
-                for (i, e) in bv_nodes.iter().enumerate() {
-                    let args: Vec<u32> = e.args.iter().map(|id| id.index() as u32).collect();
-                    s.expr(
-                        i as u32,
-                        |x| x.sat_sort(e.sort),
-                        |x| match &e.op {
-                            OriginOp::Variable(d) => x.fields(3, &[map_decl[d.index()]]),
-                            OriginOp::Constant(v) => {
-                                x.tag(2);
-                                sat_value_bytes(x, v);
-                            }
-                            OriginOp::Builtin(k) => sat_kind(x, k),
-                            other @ (OriginOp::Apply(_)
-                            | OriginOp::RomArray { .. }
-                            | OriginOp::RomRead { .. }) => panic!("unexpected {other:?}"),
-                        },
-                        &args,
-                    );
-                }
-                s.expr(e_a, |x| x.sort_arr(8, 8), |o| o.fields(3, &[0]), &[]);
-                s.expr(e_st, |x| x.sort_arr(8, 8), |o| o.tag(35), &[e_a, e_i, e_xy]);
-                s.expr(e_rd, |x| x.sort_bv(8), |o| o.tag(34), &[e_st, e_j]);
-                s.expr(e_aj, |x| x.sort_bv(8), |o| o.tag(34), &[e_a, e_j]);
-                s.expr(e_ite, |x| x.sort_bv(8), |o| o.tag(10), &[e_eq_ij, e_xy, e_aj]);
-                s.expr(e_eq_rd, |x| x.tag(0), |o| o.tag(9), &[e_rd, e_yx]);
-                let abs_or_node = bv_nodes.iter().position(|e| {
-                    matches!(e.op, OriginOp::Builtin(Kind::Or))
-                }).expect("or node");
-                let abs_or_lhs_is_not_eq = bv_nodes[abs_or_node].args[0].index() as u32 == e_not_eq_ij;
-                let or_args = if abs_or_lhs_is_not_eq {
-                    [e_not_eq_ij, e_eq_rd]
-                } else {
-                    [e_eq_rd, e_not_eq_ij]
-                };
-                s.expr(e_or_rd, |x| x.tag(0), |o| o.tag(6), &or_args);
-                s.expr(e_from, |x| x.tag(0), |o| o.tag(4), &[e_or_rd]);
-            });
-            w.ctx_root();
-            let root_steps = if with_proof { 4 } else { 1 };
-            w.section(root_steps, |s| {
-                if !with_proof {
-                    s.proof_refutation(0, e_from, |r| r.tag(20));
-                    return;
-                }
-                // 0: TermEq(ROOT, e_rd, e_ite) via ReadOverWriteUncond (or missing guard mutant!)
-                let row_rhs = if mutate_alias_no_guard { e_aj } else { e_ite };
-                s.uint(0);
-                s.fields(0, &[0, e_rd, row_rhs]);
-                s.fields(25, &[0]); // ArrayRule::ReadOverWriteUncond
-                // 1: SatPreserving(from, to) via OneSidedAbstraction (or reversed mutant!)
-                let (abs_from, abs_to) = if mutate_reverse_sat {
-                    (e_to, e_from)
-                } else {
-                    (e_from, e_to)
-                };
-                s.uint(1);
-                s.fields(5, &[abs_from, abs_to]);
-                s.tag(25);
-                s.tag(6); // OneSidedAbstraction
-                s.count(2);
-                let rd_decl = if mutate_nonfresh_aux { 3 } else { 5 };
-                s.uint(e_rd);
-                s.uint(rd_decl);
-                s.uint(e_aj);
-                s.uint(6);
-                s.count(1);
-                s.uint(0); // retained = [ProofId(0)]
-                // 2: Refutation(to) via BooleanRefutation (from real sat-smt + sat-proof-elab SLR1!)
-                s.proof_refutation(2, e_to, |r| {
-                    r.proof_bool_refute(bp_bv.canonical.cnf().num_vars(), &bp_bv.lrat);
-                });
-                // 3: Refutation(from) via Refute(1, 2)
-                s.proof_refutation(3, e_from, |r| r.fields(22, &[1, 2]));
-            });
-            w.0
-        };
-        (build(false), build(true))
+#[test]
+fn path1_positive_equality_observes_inner_store_at_the_final_array() -> Result<(), Error> {
+    let checker = checker();
+    let mut raw = RawExprArena::new();
+    let a = raw.declare("ram", array(64)?).expr();
+    let i = raw.declare("i", RawSort::bv(64)?).expr();
+    let j = raw.declare("j", RawSort::bv(64)?).expr();
+    let x = raw.bv(BvVal::from_u64(1, 8));
+    let y = raw.bv(BvVal::from_u64(2, 8));
+    let first = raw.apply(RawOp::Store, &[a, i, x])?;
+    let second = raw.apply(RawOp::Store, &[a, i, y])?;
+    let left = raw.apply(RawOp::Store, &[first, j, x])?;
+    let right = raw.apply(RawOp::Store, &[second, j, x])?;
+    let equal = raw.apply(RawOp::Eq, &[left, right])?;
+    let alias = raw.apply(RawOp::Eq, &[i, j])?;
+    let different = raw.apply(RawOp::Not, &[alias])?;
+    let vc = raw.apply(RawOp::And, &[equal, different])?;
+    let source = Statement::refutation(raw, vc, LratProfile::RupOnly)?;
+    let expected = source.expected();
+    let proof = source.prove(None)?;
+    assert!(proof.witnesses.is_empty());
+    assert!(
+        proof
+            .lemmas
+            .iter()
+            .any(|l| l.rule == ArrayRule::EqInstantiation)
+    );
+    checker.verify_frames(&expected, &proof.encode(), 0);
+    Ok(())
+}
+
+#[test]
+fn utf8_vector_and_w6_open_equations_replay_as_rup_only_slr1() -> Result<(), Error> {
+    let checker = checker();
+    let verify = |raw: RawExprArena, lemma: ir_sat::proof::LemmaStatement| -> Result<(), Error> {
+        assert!(lemma.premises.is_empty());
+        let source = Statement::equation(raw, lemma.lhs, lemma.rhs, LratProfile::RupOnly)?;
+        let expected = source.expected();
+        let mut proof = source.prove(None)?;
+        assert!(proof.abstraction.is_none());
+        assert_eq!(&proof.slr1[..4], b"SLR1");
+        checker.verify_frames(&expected, &proof.encode(), 0);
+        // An extension variable absent from all original clauses has zero
+        // opposite occurrences. Tag 2 must still be rejected by RupOnly.
+        let vars = u32::from_le_bytes(proof.slr1[36..40].try_into().expect("variables"));
+        let last = u64::from_le_bytes(proof.slr1[40..48].try_into().expect("clauses"));
+        let mut rat = vec![2];
+        rat.extend((last + 1).to_le_bytes());
+        rat.extend(1u64.to_le_bytes());
+        rat.extend((vars + 1).to_le_bytes());
+        rat.extend(0u64.to_le_bytes());
+        proof.slr1.splice(48..48, rat);
+        checker.verify_frames(&expected, &proof.encode(), 2);
+        Ok(())
     };
-
-    let (stmt, cert) = make_c11(false, false, false);
-    checker.verify_frames(&stmt, &cert, 0);
-
-    // Mutations: reverse SatPreserving direction, drop alias guard, nonfresh replacement aux.
-    let (s1, c1) = make_c11(true, false, false);
-    checker.verify_frames(&s1, &c1, 2);
-    let (s2, c2) = make_c11(false, true, false);
-    checker.verify_frames(&s2, &c2, 2);
-    let (s3, c3) = make_c11(false, false, true);
-    checker.verify_frames(&s3, &c3, 2);
+    for law in [
+        VectorEquation::HighNibbles,
+        VectorEquation::Pshufb {
+            table: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 12],
+            lane: 15,
+        },
+        VectorEquation::NonzeroMask,
+        VectorEquation::History { distance: 3 },
+    ] {
+        let mut arena = RawExprArena::new();
+        let lemma = law.statement(&mut arena)?;
+        verify(arena, lemma)?;
+    }
+    for op in [Reduction::Sum32, Reduction::Xor32, Reduction::Saturating8] {
+        let mut arena = RawExprArena::new();
+        let lemma = op.associativity(&mut arena)?;
+        verify(arena, lemma)?;
+    }
+    Ok(())
 }
 
 #[test]
 fn statement_context_term_and_reduction_negation_mutations() {
     let checker = checker();
-    let frame = |decl_own: u8, root_is_false: bool, under_neg: bool, sibling_reuse: bool, bad_extract: bool| -> (Vec<u8>, Vec<u8>) {
+    let frame = |decl_own: u8,
+                 root_is_false: bool,
+                 under_neg: bool,
+                 sibling_reuse: bool,
+                 bad_extract: bool|
+     -> (Vec<u8>, Vec<u8>) {
         let build = |is_stmt: bool| -> Vec<u8> {
             let mut w = Wire::default();
             w.header();
-            w.section(1, |d| d.decl(0, if is_stmt { 0 } else { decl_own }, |x| x.sort_bv(4), "x"));
+            w.section(1, |d| {
+                d.decl(0, if is_stmt { 0 } else { decl_own }, |x| x.sort_bv(4), "x")
+            });
             w.section(5, |s| {
                 s.expr(0, |x| x.sort_bv(4), |o| o.fields(3, &[0]), &[]); // x
                 let hi = if bad_extract && !is_stmt { 2 } else { 1 };

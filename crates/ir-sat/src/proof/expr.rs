@@ -66,7 +66,7 @@ impl RawSort {
         }
     }
 
-    fn solver_sort(self) -> Sort {
+    pub(super) fn solver_sort(self) -> Sort {
         match self {
             Self::Bool => Sort::Bool,
             Self::Bv(w) => Sort::BitVec(w.get().into()),

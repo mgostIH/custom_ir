@@ -52,7 +52,25 @@ impl<'a> Kernel<'a> {
         self.budget.charge(assignment.len(), self.at)?;
         for &(d, x) in assignment {
             let index = d.0 as usize;
-            if !matches!(self.expr(x)?.op, Op::Bool(_)) {
+            if self.symbolic && matches!(self.expr(x)?.sort, Sort::Array { .. }) {
+                // A seed is data, never another open expression. This also
+                // makes following Var -> seed links acyclic.
+                let mut head = x;
+                loop {
+                    self.budget.charge(1, self.at)?;
+                    let e = self.expr(head)?;
+                    if e.op == Op::ConstArray {
+                        self.literal(e.args[0])?;
+                        break;
+                    }
+                    if e.op != Op::Store {
+                        return Err(self.at.invalid("expected finite array seed"));
+                    }
+                    self.literal(e.args[1])?;
+                    self.literal(e.args[2])?;
+                    head = e.args[0];
+                }
+            } else if !matches!(self.expr(x)?.op, Op::Bool(_)) {
                 self.literal(x)?;
             }
             if index >= slots.len()
@@ -81,6 +99,17 @@ impl<'a> Kernel<'a> {
             let w = match e.sort {
                 Sort::Bool => 1,
                 Sort::Bv(w) if self.symbolic || w.get() <= 128 => w.get(),
+                Sort::Array { .. } if self.symbolic && i + 1 < n => {
+                    // Store nodes form persistent override lists. Do not copy
+                    // the array on each store or materialize its index space.
+                    if let Op::Var(d) = e.op
+                        && slots[d.0 as usize].is_none()
+                    {
+                        return Err(at.invalid("unbound array seed"));
+                    }
+                    values.push(None);
+                    continue;
+                }
                 Sort::Bv(_) | Sort::Array { .. } => {
                     return Err(at.invalid("unsupported evaluation sort"));
                 }
@@ -92,6 +121,12 @@ impl<'a> Kernel<'a> {
                     NonZeroU16::MIN,
                     b.filled(1, u8::from(v), at)?,
                 )?))
+            };
+            let arrays = crate::scalar::Arrays {
+                nodes: &self.core.expressions,
+                values: &values,
+                slots: &slots,
+                at,
             };
             let value = match e.op {
                 Op::Var(d) => {
@@ -130,6 +165,23 @@ impl<'a> Kernel<'a> {
                     let mut copy = self.budget.reserve(bytes.len(), at)?;
                     copy.extend_from_slice(bytes);
                     Cow::Owned(Bits::new(chosen.width(), copy)?)
+                }
+                Op::Select if self.symbolic => {
+                    let word = arrays.select(e.args[0], child(1), self.budget)?;
+                    let bytes = word.little_endian();
+                    self.budget.charge(bytes.len(), at)?;
+                    let mut copy = self.budget.reserve(bytes.len(), at)?;
+                    copy.extend_from_slice(bytes);
+                    Cow::Owned(Bits::new(word.width(), copy)?)
+                }
+                Op::Eq
+                    if self.symbolic
+                        && matches!(self.expr(e.args[0])?.sort, Sort::Array { .. }) =>
+                {
+                    boolean(
+                        arrays.equal(e.args[0], e.args[1], self.budget)?,
+                        self.budget,
+                    )?
                 }
                 Op::Select | Op::Store | Op::ConstArray => {
                     return Err(at.invalid("array-valued seed or monitor"));
@@ -308,9 +360,7 @@ pub(crate) fn terminal(
     if k.expr(r.observe)?.op == Op::Var(r.state) {
         return k.equal(actual, point.state, proof, facts);
     }
-    if proof != Evidence::Direct
-        || !k.evaluates_to(r.observe, &[(r.state, point.state)], actual)?
-    {
+    if proof != Evidence::Direct || !k.evaluates_to(r.observe, &[(r.state, point.state)], actual)? {
         return Err(k.at.invalid("monitor observation"));
     }
     Ok(())
