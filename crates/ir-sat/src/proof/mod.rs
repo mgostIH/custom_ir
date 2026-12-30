@@ -35,6 +35,7 @@ mod segment;
 mod simulation;
 mod state;
 mod summary;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 mod transition;
@@ -56,12 +57,12 @@ pub use evidence::{
     UndefinedChoices,
 };
 pub use expr::{
-    ArrayIndexWidth, BinderId, CheckedSubstitution, DeclId, ExprId, Lowering, RawExprArena,
-    RawKind, RawNode, RawOp, RawSort,
+    ArrayIndexWidth, BinderId, CheckedSubstitution, DeclId, ExprId, Lowering, RawArena,
+    RawDeclaration, RawExprArena, RawKind, RawNode, RawOp, RawOwner, RawSort,
 };
 pub use lemma::{
-    CheckedTermLemma, Direction, GuardedEquality, LemmaApplication, LemmaStatement, MachineBindings,
-    MachineSlot, TheoremId, TypedParameter,
+    CheckedTermLemma, Direction, GuardedEquality, LemmaApplication, LemmaStatement,
+    MachineBindings, MachineSlot, TheoremId, TypedParameter,
 };
 pub use linear::LinearMap;
 pub use logic::{Clauses, ProvedUniversal, Universal};
@@ -72,9 +73,13 @@ pub use monitor::{
 };
 pub use phase::{Boundary, Edge, Phase, PhaseGraph};
 pub use plan::{
-    LiveExpr, Obligation, ObligationId, ObligationPlan, QueryPlan, QueryPurpose, WitnessKind,
+    LiveExpr, Obligation, ObligationId, ObligationPlan, PremiseOccurrenceId, QueryId, QueryPlan,
+    QueryPurpose, RawGoal, RawInstance, RawObligation, RawObligationPlan, RawPremise, RawQuery,
+    RawRole, SourceId, WitnessKind,
 };
-pub use procedure::{BoundarySlot, CheckedStatement, Point, Procedure, RawStatement};
+pub use procedure::{
+    BoundarySlot, CheckedStatement, Point, Procedure, RawAnnotation, RawProcedurePlan, RawStatement,
+};
 pub use replay::{CoupledReplay, OriginalReplay, QuantifiedReplayValidation, ReplayService};
 pub use sat_smt::linear_bridge::BridgeLimit;
 pub use sat_smt::{
@@ -87,6 +92,10 @@ pub use simulation::{
 };
 pub use state::{GhostState, Map, State};
 pub use summary::{CheckedSummary, Dependencies, Scope, TerminationStatus};
+pub use telemetry::{
+    QueryAttempt, QueryKind, QueryOutcome, QueryRun, QuerySite, QueryTelemetry,
+    with_query_telemetry,
+};
 pub use transition::{OriginalEdge, TransitionDescription, TransitionEvidence};
 pub use witness::{ExportSignature, GhostRole, ImportSignature, WitnessEnvironment};
 

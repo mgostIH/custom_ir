@@ -59,20 +59,79 @@ fn lit_sign(lit: i32) -> i8 {
     if lit > 0 { 1 } else { -1 }
 }
 
-fn lit_slot(lit: i32) -> usize {
-    let var = lit.unsigned_abs() as usize;
-    2 * (var - 1) + usize::from(lit < 0)
+/// Active occurrence membership only. Distinct clause IDs survive equal
+/// contents; repeated literals in one clause have just one membership.
+#[derive(Default)]
+pub(crate) struct Occurrences {
+    entries: BTreeSet<(i32, u64)>,
+    removed: usize,
+}
+
+impl Occurrences {
+    pub(crate) fn insert(
+        &mut self,
+        lit: i32,
+        id: u64,
+        budget: &mut CheckerBudget,
+        at: ErrorLocation,
+    ) -> Result<()> {
+        let n = self.entries.len();
+        budget.charge(btree_height(n), at)?;
+        let node = 11 * size_of::<(i32, u64)>() + 12 * size_of::<usize>() + 64;
+        let bytes = if self.removed != 0 {
+            self.removed -= 1;
+            node * (btree_height(n) + 1)
+        } else if n.is_multiple_of(5) {
+            node
+        } else {
+            0
+        };
+        budget.account_bytes(bytes, at)?;
+        self.entries.insert((lit, id));
+        Ok(())
+    }
+
+    pub(crate) fn remove(
+        &mut self,
+        clause: &[i32],
+        id: u64,
+        budget: &mut CheckerBudget,
+        at: ErrorLocation,
+    ) -> Result<()> {
+        budget.charge(
+            clause
+                .len()
+                .saturating_mul(btree_height(self.entries.len())),
+            at,
+        )?;
+        for &lit in clause {
+            if self.entries.remove(&(lit, id)) {
+                self.removed = self.removed.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ids(&self, lit: i32) -> impl Iterator<Item = u64> + '_ {
+        self.entries
+            .range((lit, 0)..=(lit, u64::MAX))
+            .map(|&(_, id)| id)
+    }
 }
 
 /// Monotone partial assignment with O(|trail|) rollback.
-struct Assignment {
+pub(crate) struct Assignment {
     /// `0` = unassigned, `1` = positive lit true, `-1` = negative lit true.
     marks: Vec<i8>,
     trail: Vec<usize>,
 }
 
 impl Assignment {
-    fn new(num_vars: u32, budget: &mut CheckerBudget, at: ErrorLocation) -> Result<Self> {
+    pub(crate) fn new(
+        num_vars: u32,
+        budget: &mut CheckerBudget,
+        at: ErrorLocation,
+    ) -> Result<Self> {
         let len = (num_vars as usize)
             .checked_add(1)
             .ok_or_else(|| at.exceeded("variable count overflow"))?;
@@ -81,18 +140,39 @@ impl Assignment {
         Ok(Self { marks, trail })
     }
 
-    fn clear(&mut self) {
+    /// Extension variables are bounded first. Grow geometrically, not once
+    /// per new ID; assignments have no lifetime across RUP chains.
+    pub(crate) fn ensure(
+        &mut self,
+        bound: u32,
+        budget: &mut CheckerBudget,
+        at: ErrorLocation,
+    ) -> Result<()> {
+        if bound as usize >= self.marks.len() {
+            let doubled = u32::try_from(self.marks.len())
+                .unwrap_or(u32::MAX)
+                .saturating_mul(2);
+            *self = Self::new(
+                bound.max(doubled.min(budget.limits.max_lrat_vars)),
+                budget,
+                at,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear(&mut self) {
         for var in self.trail.drain(..) {
             self.marks[var] = 0;
         }
     }
 
-    fn truth(&self, lit: i32) -> i8 {
+    pub(crate) fn truth(&self, lit: i32) -> i8 {
         self.marks[lit.unsigned_abs() as usize] * lit_sign(lit)
     }
 
     /// Assigns `lit = true`. Returns `true` if a contradiction occurred.
-    fn assign_true(&mut self, lit: i32) -> bool {
+    pub(crate) fn assign_true(&mut self, lit: i32) -> bool {
         let var = lit.unsigned_abs() as usize;
         let want = lit_sign(lit);
         match self.marks[var] {
@@ -176,32 +256,23 @@ pub fn verify_unsat(
     if proof.num_vars > limits.max_lrat_vars {
         return Err(at.exceeded("LRAT variable limit"));
     }
-    if original_clauses.len() > limits.max_cnf_clauses {
-        return Err(at.exceeded("CNF clause limit"));
-    }
-    if proof.steps.len() > limits.max_lrat_steps {
-        return Err(at.exceeded("LRAT step limit"));
-    }
-    let occ_len = (proof.num_vars as usize)
-        .checked_mul(2)
-        .ok_or_else(|| at.exceeded("occurrence table overflow"))?;
-    let mut occ: Vec<Vec<u32>> = budget.reserve(occ_len, at)?;
-    for _ in 0..occ_len {
-        occ.push(Vec::new());
-    }
+    budget.originals(original_clauses.len(), at)?;
+    budget.steps(proof.steps.len(), at)?;
+    let mut occ = Occurrences::default();
     let mut db: BTreeMap<u32, ClauseEntry> = BTreeMap::new();
     let mut pending_split_credits: usize = 0;
     let mut assign = Assignment::new(proof.num_vars, budget, at)?;
     let mut has_empty = false;
-    let mut next_max_id = u32::try_from(original_clauses.len())
-        .map_err(|_| at.exceeded("clause ID overflow"))?;
-    let mut total_hints: usize = 0;
-    let mut total_rat_occ: usize = 0;
+    let mut next_max_id =
+        u32::try_from(original_clauses.len()).map_err(|_| at.exceeded("clause ID overflow"))?;
     let mut seen_rat: BTreeSet<u32> = BTreeSet::new();
 
     for (idx, clause) in original_clauses.iter().enumerate() {
-        let id = u32::try_from(idx.checked_add(1).ok_or_else(|| at.exceeded("clause ID overflow"))?)
-            .map_err(|_| at.exceeded("clause ID overflow"))?;
+        let id = u32::try_from(
+            idx.checked_add(1)
+                .ok_or_else(|| at.exceeded("clause ID overflow"))?,
+        )
+        .map_err(|_| at.exceeded("clause ID overflow"))?;
         charge_sort(clause.len(), budget, at)?;
         // Pre-charge conservative BTreeMap node allocation before inserting.
         charge_db_insert(db.len(), &mut pending_split_credits, budget, at)?;
@@ -228,7 +299,7 @@ pub fn verify_unsat(
         // `occ` so solvers skipping tautological originals remain accepted.
         if !tautology {
             for &lit in &owned {
-                budget.push(&mut occ[lit_slot(lit)], id, at)?;
+                occ.insert(lit, u64::from(id), budget, at)?;
             }
         }
         db.insert(
@@ -274,16 +345,10 @@ pub fn verify_unsat(
                      hints: &[u32],
                      db: &BTreeMap<u32, ClauseEntry>,
                      assign: &mut Assignment,
-                     total_hints: &mut usize,
                      budget: &mut CheckerBudget|
      -> Result<bool> {
-        *total_hints = total_hints
-            .checked_add(hints.len())
-            .ok_or_else(|| at.exceeded("LRAT hint count overflow"))?;
-        if *total_hints > limits.max_lrat_hints {
-            return Err(at.exceeded("LRAT hint limit"));
-        }
-        budget.charge(negate_lits.len().saturating_add(hints.len()), at)?;
+        budget.hints(hints.len(), at)?;
+        budget.charge(negate_lits.len(), at)?;
         assign.clear();
         let mut conflict = false;
         for &lit in negate_lits {
@@ -368,7 +433,7 @@ pub fn verify_unsat(
                     if !hints.is_empty() {
                         return Err(at.invalid("trailing LRAT hint after tautological conflict"));
                     }
-                } else if !check_rup(&dedup, hints, &db, &mut assign, &mut total_hints, budget)? {
+                } else if !check_rup(&dedup, hints, &db, &mut assign, budget)? {
                     return Err(at.invalid("RUP hint sequence does not reach contradiction"));
                 }
                 if dedup.is_empty() {
@@ -410,7 +475,7 @@ pub fn verify_unsat(
                     if tautology {
                         return Err(at.invalid("trailing LRAT hint after tautological conflict"));
                     }
-                    if !check_rup(&dedup, rup_hints, &db, &mut assign, &mut total_hints, budget)? {
+                    if !check_rup(&dedup, rup_hints, &db, &mut assign, budget)? {
                         return Err(at.invalid("RAT RUP fallback hints failed"));
                     }
                 } else {
@@ -426,10 +491,7 @@ pub fn verify_unsat(
                         }
                         charge_set_insert(seen_rat.len(), budget, at)?;
                         seen_rat.insert(rh.clause_id);
-                        budget.charge(
-                            clause.len().saturating_add(entry.lits.len()).max(1),
-                            at,
-                        )?;
+                        budget.charge(clause.len().saturating_add(entry.lits.len()).max(1), at)?;
                         if !entry.lits.contains(&neg_pivot) {
                             return Err(at.invalid("RAT clause does not contain opposite pivot"));
                         }
@@ -471,37 +533,20 @@ pub fn verify_unsat(
                         if res_tautology {
                             if !rh.hints.is_empty() {
                                 return Err(
-                                    at.invalid("tautological RAT resolvent must have empty hints"),
+                                    at.invalid("tautological RAT resolvent must have empty hints")
                                 );
                             }
-                        } else if !check_rup(
-                            &resolvent,
-                            &rh.hints,
-                            &db,
-                            &mut assign,
-                            &mut total_hints,
-                            budget,
-                        )? {
+                        } else if !check_rup(&resolvent, &rh.hints, &db, &mut assign, budget)? {
                             return Err(
-                                at.invalid("RAT resolvent hints do not reach contradiction"),
+                                at.invalid("RAT resolvent hints do not reach contradiction")
                             );
                         }
                     }
 
-                    let occ_list = &occ[lit_slot(neg_pivot)];
-                    total_rat_occ = total_rat_occ
-                        .checked_add(occ_list.len())
-                        .ok_or_else(|| at.exceeded("RAT occurrence count overflow"))?;
-                    if total_rat_occ > limits.max_rat_occurrences {
-                        return Err(at.exceeded("RAT occurrence limit"));
-                    }
-                    budget.charge(occ_list.len().max(1), at)?;
                     let mut required_active = 0usize;
-                    for &cid in occ_list {
-                        if !db.contains_key(&cid) {
-                            continue;
-                        }
-                        if !seen_rat.contains(&cid) {
+                    for cid in occ.ids(neg_pivot) {
+                        budget.occurrences(1, at)?;
+                        if !seen_rat.contains(&(cid as u32)) {
                             return Err(at.invalid("RAT omits required opposite-pivot clause"));
                         }
                         required_active += 1;
@@ -525,10 +570,11 @@ pub fn verify_unsat(
             LratStep::Delete { ids } => {
                 budget.charge(ids.len().max(1), at)?;
                 for &did in ids {
-                    if db.remove(&did).is_none() {
-                        return Err(
-                            at.invalid("LRAT deletion references unknown or deleted clause ID"),
-                        );
+                    let removed = db.remove(&did).ok_or_else(|| {
+                        at.invalid("LRAT deletion references unknown or deleted clause ID")
+                    })?;
+                    if !removed.tautology {
+                        occ.remove(&removed.lits, u64::from(did), budget, at)?;
                     }
                     pending_split_credits = pending_split_credits.saturating_add(1);
                 }
@@ -549,7 +595,7 @@ fn insert_clause(
     tautology: bool,
     db: &mut BTreeMap<u32, ClauseEntry>,
     pending_split_credits: &mut usize,
-    occ: &mut [Vec<u32>],
+    occ: &mut Occurrences,
     budget: &mut CheckerBudget,
     at: ErrorLocation,
 ) -> Result<()> {
@@ -558,9 +604,15 @@ fn insert_clause(
     owned.extend_from_slice(clause);
     if !tautology {
         for &lit in &owned {
-            budget.push(&mut occ[lit_slot(lit)], id, at)?;
+            occ.insert(lit, u64::from(id), budget, at)?;
         }
     }
-    db.insert(id, ClauseEntry { lits: owned, tautology });
+    db.insert(
+        id,
+        ClauseEntry {
+            lits: owned,
+            tautology,
+        },
+    );
     Ok(())
 }

@@ -89,6 +89,7 @@ pub(crate) struct Kernel<'a> {
     pub budget: &'a mut CheckerBudget,
     pub at: ErrorLocation,
     pub prefix: usize,
+    pub symbolic: bool,
     // Immutable inputs and the expressions depending only on them.
     immutable: Vec<bool>,
 }
@@ -125,26 +126,34 @@ impl<'a> Kernel<'a> {
             .map(|p| &p.conclusion)
             .ok_or_else(|| self.at.invalid("missing local evidence"))
     }
-    pub fn literal(&self, x: ExprId) -> Result<u128> {
-        let Op::Bits(b) = &self.expr(x)?.op else {
+    pub fn literal(&self, x: ExprId) -> Result<&'a crate::CheckedBitVector> {
+        let Op::Bits(bits) = &self.expr(x)?.op else {
             return Err(self.at.invalid("expected closed machine word"));
         };
-        let mut bytes = [0; 16];
-        let out = bytes
-            .get_mut(..b.little_endian().len())
-            .ok_or_else(|| self.at.invalid("word exceeds concrete profile"))?;
-        out.copy_from_slice(b.little_endian());
-        Ok(u128::from_le_bytes(bytes))
+        if !self.symbolic && bits.width().get() > 128 {
+            return Err(self.at.invalid("word exceeds finite profile"));
+        }
+        Ok(bits)
     }
     pub fn number(&self, x: ExprId, width: u16) -> Result<u64> {
         if width > 64 || self.width(x)? != width {
             return Err(self.at.invalid("address or control width"));
         }
-        Ok(self.literal(x)? as u64)
+        let mut bytes = [0; 8];
+        let value = self.literal(x)?.little_endian();
+        bytes[..value.len()].copy_from_slice(value);
+        Ok(u64::from_le_bytes(bytes))
     }
-    pub fn same(&self, a: ExprId, b: ExprId) -> Result<bool> {
+    pub fn same(&mut self, a: ExprId, b: ExprId) -> Result<bool> {
         let (x, y) = (self.expr(a)?, self.expr(b)?);
-        Ok(a == b || (matches!(x.op, Op::Bits(_)) && self.width(a)? <= 128 && x == y))
+        if a == b {
+            return Ok(true);
+        }
+        let Op::Bits(bits) = &x.op else {
+            return Ok(false);
+        };
+        self.budget.charge(bits.little_endian().len(), self.at)?;
+        Ok((self.symbolic || bits.width().get() <= 128) && x == y)
     }
     // The core proof is valid in its own lexical context. Only assumptions
     // justified by THIS source invariant, requested domain and arm may escape.
@@ -243,6 +252,16 @@ impl<'a> Kernel<'a> {
 /// derives that authority from the certificate's self-description.
 pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Verified> {
     let mut budget = CheckerBudget::new(limits);
+    let artifact = crate::wire::theorem_v2::decode_expected(expected, bytes, &mut budget)?;
+    check(artifact, None, expected.len(), budget)
+}
+
+pub(crate) fn check(
+    artifact: Artifact,
+    symbolic: Option<(&[u32], crate::slr1::LratProfile)>,
+    statement_bytes: usize,
+    mut budget: CheckerBudget,
+) -> Result<Verified> {
     let Artifact {
         problem,
         extension,
@@ -250,7 +269,7 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
         proofs,
         inductions,
         equation,
-    } = crate::wire::theorem_v2::decode_expected(expected, bytes, &mut budget)?;
+    } = artifact;
     let Problem {
         declarations,
         mut expressions,
@@ -282,7 +301,7 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
             return Err(at.invalid("unproved contexts"));
         }
     } else {
-        JudgmentChecker::check(&core, &mut budget)?;
+        JudgmentChecker::check_profile(&core, symbolic.map(|(_, profile)| profile), &mut budget)?;
     }
     let mut immutable = budget.reserve(core.expressions.len(), at)?;
     for node in &core.expressions {
@@ -298,6 +317,7 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
         budget: &mut budget,
         at,
         prefix,
+        symbolic: symbolic.is_some(),
         immutable,
     };
     if subjects.len() != inductions.len() {
@@ -373,10 +393,15 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
             ),
             _ => return Err(at.invalid("wrong final theorem composition")),
         };
-    // Composition establishes a common image. Reuse the proof-reachability
-    // scratch to check each root's declared (not just invoked) dependencies.
     k.at = at;
-    crate::call::check_targets(&mut k, &subjects, roots, &mut used, expected.len())?;
+    crate::call::check_targets(
+        &mut k,
+        &subjects,
+        roots,
+        &mut used,
+        statement_bytes,
+        symbolic.map(|(ids, _)| ids),
+    )?;
     Ok(Verified {
         grade,
         termination,

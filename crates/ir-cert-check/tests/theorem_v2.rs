@@ -15,6 +15,7 @@ use ir_cert_check::{
     ErrorKind, ErrorLocation, Expr, ExprId, Judgment, Op, Ownership, ProofId, ProofNode, Rule,
     Section, Sort, TypedDag,
 };
+use ir_cert_check::{slr1::LratProfile, theorem_v3, wire::theorem_v3 as symbolic};
 use std::num::NonZeroU16;
 
 fn nz(w: u16) -> NonZeroU16 {
@@ -253,6 +254,395 @@ fn add(a: &mut Artifact, p: Procedure, phases: Vec<BlockDerivation>) {
         phases,
         summary: None,
     });
+}
+
+fn v3(theorem: Artifact, image_namespaces: &[u32]) -> theorem_v3::Artifact {
+    theorem_v3::Artifact {
+        theorem,
+        image_namespaces: image_namespaces.into(),
+        lrat_profile: LratProfile::RupOnly,
+        proof_declarations: vec![],
+    }
+}
+
+fn statement_v3(a: &theorem_v3::Artifact) -> Vec<u8> {
+    symbolic::encode_problem(&a.theorem.problem, &a.image_namespaces, a.lrat_profile)
+        .expect("v3 statement")
+}
+
+fn verify_v3(a: &theorem_v3::Artifact) -> Result<Verified, ir_cert_check::CheckError> {
+    let bytes = symbolic::encode(a)?;
+    assert_eq!(
+        symbolic::decode(&bytes, &mut CheckerBudget::new(CheckerLimits::default()))?,
+        *a
+    );
+    theorem_v3::verify(&statement_v3(a), &bytes, CheckerLimits::default())
+}
+
+#[test]
+fn symbolic_scope_is_disjoint_and_profiles_do_not_cross_decode() {
+    let mut t = raw();
+    let (_, x) = var(&mut t, 8, Ownership::ImmutableFormal);
+    let yes = expr(&mut t, Sort::Bool, Op::Bool(true), &[]);
+    t.problem.goal = Goal::Equation { left: x, right: x };
+    t.equation = Some(proof(&mut t, x, x, Rule::Refl));
+    accept(&t);
+    let finite = encode(&t).expect("v2");
+    let mut a = v3(t, &[]);
+    verify_v3(&a).expect("v3");
+    assert!(theorem_v3::verify(&statement_v3(&a), &finite, CheckerLimits::default()).is_err());
+    assert!(
+        theorem_v2::verify(
+            &expected(&a.theorem),
+            &symbolic::encode(&a).expect("v3"),
+            CheckerLimits::default()
+        )
+        .is_err()
+    );
+    for (name, ownership) in [
+        ("aux", Ownership::Auxiliary),
+        ("local", Ownership::Local),
+        ("skolem", Ownership::Witness),
+    ] {
+        a.proof_declarations.push(Declaration {
+            name: name.into(),
+            sort: bv(8),
+            ownership,
+        });
+    }
+    a.theorem.extension = vec![
+        Expr {
+            sort: bv(8),
+            op: Op::Var(DeclId(3)),
+            args: vec![],
+        },
+        Expr {
+            sort: Sort::Bool,
+            op: Op::Eq,
+            args: vec![ExprId(2), x],
+        },
+        Expr {
+            sort: Sort::Bool,
+            op: Op::And,
+            args: vec![yes, ExprId(3)],
+        },
+        Expr {
+            sort: bv(8),
+            op: Op::Var(DeclId(2)),
+            args: vec![],
+        },
+    ];
+    a.theorem.contexts.extend([
+        ContextNode::Introduce {
+            parent: ContextId(0),
+            declaration: DeclId(2),
+        },
+        ContextNode::OpenWitness {
+            parent: ContextId(0),
+            declaration: DeclId(3),
+            theorem: ProofId(0),
+        },
+    ]);
+    a.theorem.proofs.insert(
+        0,
+        ProofNode {
+            conclusion: Judgment::DefExt {
+                from: yes,
+                to: ExprId(4),
+                fresh: DeclId(3),
+            },
+            rule: Rule::Define,
+        },
+    );
+    a.theorem.equation = Some(ProofId(1));
+    verify_v3(&a).expect("scoped suffix");
+    let mut shadow = a.clone();
+    shadow.proof_declarations[0].name = "v0".into();
+    assert_eq!(
+        verify_v3(&shadow).expect_err("name shadow").kind,
+        ErrorKind::InvalidRule
+    );
+    let mut changed = a.clone();
+    changed.theorem.problem.declarations[0].ownership = Ownership::Mutable;
+    assert_eq!(
+        theorem_v3::verify(
+            &statement_v3(&a),
+            &symbolic::encode(&changed).expect("changed"),
+            CheckerLimits::default()
+        )
+        .expect_err("declaration mutation")
+        .kind,
+        ErrorKind::ExpectedMismatch
+    );
+    let mut leak = a.clone();
+    leak.theorem.proofs.insert(
+        1,
+        ProofNode {
+            conclusion: Judgment::TermEq {
+                ctx: ContextId(2),
+                lhs: ExprId(5),
+                rhs: ExprId(5),
+            },
+            rule: Rule::Refl,
+        },
+    );
+    leak.theorem.equation = Some(ProofId(2));
+    assert_eq!(
+        verify_v3(&leak).expect_err("sibling leak").kind,
+        ErrorKind::InvalidRule
+    );
+    a.theorem.contexts[1] = ContextNode::Introduce {
+        parent: ContextId(0),
+        declaration: DeclId(0),
+    };
+    assert_eq!(
+        verify_v3(&a).expect_err("input rebound").kind,
+        ErrorKind::InvalidRule
+    );
+}
+
+#[test]
+fn symbolic_code_identity_binds_namespaces_bodies_and_observations() {
+    let mut a = v3(scalar_and_packed_simulation(), &[10, 11]);
+    for (i, p) in a.theorem.problem.subjects.iter_mut().enumerate() {
+        p.original.pc = 0x20000000;
+        p.original.image = Some(Image {
+            base: 0x20000000,
+            bytes: vec![0x90 + i as u8],
+        });
+    }
+    assert_eq!(
+        verify_v3(&a).expect("separate ELFs").grade(),
+        Grade::LiftedIr
+    );
+    let statement = statement_v3(&a);
+    for change in 0..3 {
+        let mut bad = a.clone();
+        let p = &mut bad.theorem.problem.subjects[0];
+        match change {
+            0 => p.original.blocks[0].instructions.clear(),
+            1 => p.reference.as_mut().expect("monitor").result = 1,
+            _ => bad.image_namespaces.swap(0, 1),
+        }
+        assert_eq!(
+            theorem_v3::verify(
+                &statement,
+                &symbolic::encode(&bad).expect("packet"),
+                CheckerLimits::default()
+            )
+            .expect_err("changed original")
+            .kind,
+            ErrorKind::ExpectedMismatch
+        );
+    }
+    a.image_namespaces[1] = 10;
+    assert_eq!(
+        verify_v3(&a).expect_err("conflicting image").kind,
+        ErrorKind::InvalidRule
+    );
+    a.theorem.problem.subjects[1].original.image =
+        a.theorem.problem.subjects[0].original.image.clone();
+    assert_eq!(
+        verify_v3(&a).expect_err("conflicting body").reason,
+        "conflicting original bodies for one call target"
+    );
+    let mut call = v3(calls(1, false), &[3, 3]);
+    verify_v3(&call).expect("same namespace call");
+    call.image_namespaces[0] = 4;
+    assert_eq!(
+        verify_v3(&call).expect_err("cross-namespace call").kind,
+        ErrorKind::InvalidRule
+    );
+}
+
+#[test]
+fn symbolic_wide_seed_machine_carry_and_observation_are_exact() {
+    for w in [129, 256, 512] {
+        let mut a = raw();
+        let n = usize::from(w).div_ceil(8);
+        let mut max = vec![255; n];
+        max[n - 1] = 255 >> (7 - (w - 1) % 8);
+        assert!(CheckedBitVector::new(nz(w), vec![0; n - 1]).is_err());
+        if w == 129 {
+            assert!(CheckedBitVector::new(nz(w), vec![255; n]).is_err());
+        }
+        let make = |a: &mut Artifact, bytes| {
+            expr(
+                a,
+                bv(w),
+                Op::Bits(CheckedBitVector::new(nz(w), bytes).expect("LE bits")),
+                &[],
+            )
+        };
+        let all = make(&mut a, max);
+        let zero = make(&mut a, vec![0; n]);
+        let observed = make(&mut a, vec![0; n]);
+        let mut lo = vec![0; n];
+        lo[0] = 1;
+        let one = make(&mut a, lo);
+        let carry = bits(&mut a, 1, 1);
+        let no = bits(&mut a, 1, 0);
+        let (d, x) = var(&mut a, w, Ownership::ImmutableFormal);
+        let sum = expr(&mut a, bv(w), Op::Add, &[x, one]);
+        let domain = expr(&mut a, Sort::Bool, Op::Eq, &[sum, zero]);
+        let code = Instruction {
+            op: Operation::AddCarry,
+            args: vec![Imm(all), Imm(zero), Imm(carry)],
+            results: vec![bind(0, w), bind(1, 1), bind(2, 1)],
+        };
+        let mut p = procedure(
+            vec![block(vec![code], Terminator::Return(vec![V(0)]))],
+            Environment::default(),
+        );
+        p.domain = Some(domain);
+        p.original.returns = vec![w];
+        p.post_return = vec![observed];
+        let mut node = phase(0, Environment::default(), all, &[Some(zero)], vec![exit(1)]);
+        node.instructions[0].results.extend([carry, no]);
+        add(&mut a, p, vec![node]);
+        a.inductions[0].seed.push((d, all));
+        assert!(
+            theorem_v2::verify(
+                &expected(&a),
+                &encode(&a).expect("finite"),
+                CheckerLimits::default()
+            )
+            .is_err()
+        );
+        let mut a = v3(a, &[0]);
+        verify_v3(&a).expect("wide wrapping sum and carry");
+        a.theorem.inductions[0].seed[0].1 = one;
+        assert_eq!(
+            verify_v3(&a).expect_err("wrong wide seed").kind,
+            ErrorKind::InvalidRule
+        );
+        a.theorem.inductions[0].seed[0].1 = all;
+        a.theorem.inductions[0].phases[0].instructions[0].results[1] = no;
+        assert_eq!(
+            verify_v3(&a).expect_err("missing carry").kind,
+            ErrorKind::InvalidRule
+        );
+    }
+}
+
+#[test]
+fn borrowed_monitor_roots_pay_for_each_wide_comparison() {
+    fn cost(width: u16, steps: usize, literal_observation: bool) -> usize {
+        let mut a = raw();
+        let zero = |a: &mut Artifact| {
+            let bytes = vec![0; usize::from(width).div_ceil(8)];
+            let value = CheckedBitVector::new(nz(width), bytes).expect("word");
+            expr(a, bv(width), Op::Bits(value), &[])
+        };
+        let initial = zero(&mut a);
+        let other = zero(&mut a);
+        let (state, x) = var(&mut a, width, Ownership::Mutable);
+        let (byte, _) = var(&mut a, 8, Ownership::Mutable);
+        let octet = bits(&mut a, 8, 0);
+        let entry = Environment {
+            regs: vec![initial],
+            memory: vec![octet; steps],
+            monitor: Some(Point {
+                cursor: 0,
+                state: initial,
+            }),
+            ..Environment::default()
+        };
+        let mut p = procedure(
+            vec![block(vec![], Terminator::Return(vec![]))],
+            entry.clone(),
+        );
+        p.cells = cells(100, steps, false);
+        p.reference = Some(Reference {
+            base: 100,
+            length: steps as u32,
+            initial,
+            state,
+            byte,
+            step: x,
+            observe: if literal_observation { other } else { x },
+            result: 0,
+        });
+        let mut end = exit(1);
+        end.consume = (0..steps)
+            .map(|i| Consumption {
+                address: 100 + i as u64,
+                next: if i % 2 == 0 { other } else { initial },
+            })
+            .collect();
+        add(&mut a, p, vec![phase(0, entry, octet, &[], vec![end])]);
+        let checked = verify_v3(&v3(a, &[0])).expect("unchanged state");
+        let budget = checked.budget();
+        // Wire work includes the variable-length statement size prefix.
+        budget.work() - budget.certificate_bytes()
+    }
+
+    // Subtract the same-width baseline to isolate repeated comparisons.
+    let extra_steps = |w| cost(w, 4, false) - cost(w, 0, false);
+    let extra_observation = |w| cost(w, 0, true) as isize - cost(w, 0, false) as isize;
+    assert_eq!(extra_steps(u16::MAX) - extra_steps(8), 4 * (8192 - 1));
+    assert_eq!(extra_observation(u16::MAX) - extra_observation(8), 8192 - 1);
+}
+
+#[test]
+fn symbolic_refutation_regenerates_cnf_and_aggregates_embedded_slr1() {
+    let mut t = raw();
+    let x = expr(&mut t, Sort::Bool, Op::Bool(true), &[]);
+    let eq = expr(&mut t, Sort::Bool, Op::Eq, &[x, x]);
+    let formula = expr(&mut t, Sort::Bool, Op::Not, &[eq]);
+    t.problem.goal = Goal::Equation { left: x, right: x };
+    let mut bytes = b"SLR1".to_vec();
+    let digest = "ac42a371b5a124286c410ed5dfa2e3be7ee7d5b1feac6f08e7e1715f0c3669a8";
+    for i in (0..64).step_by(2) {
+        bytes.push(u8::from_str_radix(&digest[i..i + 2], 16).expect("digest"));
+    }
+    bytes.extend(1u32.to_le_bytes());
+    bytes.extend(2u64.to_le_bytes());
+    bytes.push(1);
+    for n in [3u64, 0, 2, 1, 2] {
+        bytes.extend(n.to_le_bytes());
+    }
+    t.proofs = vec![
+        ProofNode {
+            conclusion: Judgment::Refutation { formula },
+            rule: Rule::Slr1 {
+                split_top_and: false,
+                bytes
+            },
+        };
+        2
+    ];
+    t.equation = Some(ProofId(1));
+    let mut a = v3(t, &[]);
+    let packet = symbolic::encode(&a).expect("SLR1 theorem");
+    let limits = CheckerLimits {
+        max_certificate_bytes: packet.len(),
+        ..CheckerLimits::default()
+    };
+    let result = theorem_v3::verify(&statement_v3(&a), &packet, limits)
+        .expect("do not double-charge nested wire");
+    assert_eq!(result.budget().certificate_bytes(), packet.len());
+    assert_eq!(
+        theorem_v3::verify(
+            &statement_v3(&a),
+            &packet,
+            CheckerLimits {
+                max_lrat_steps: 1,
+                ..limits
+            }
+        )
+        .expect_err("two subproofs")
+        .kind,
+        ErrorKind::BudgetExceeded
+    );
+    let Rule::Slr1 { bytes, .. } = &mut a.theorem.proofs[1].rule else {
+        unreachable!()
+    };
+    bytes[4] ^= 1;
+    assert_eq!(
+        verify_v3(&a).expect_err("wrong regenerated digest").kind,
+        ErrorKind::InvalidRule
+    );
 }
 
 #[test]

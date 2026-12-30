@@ -22,14 +22,14 @@ pub struct CheckerLimits {
 impl Default for CheckerLimits {
     fn default() -> Self {
         Self {
-            max_certificate_bytes: 16 << 20,
+            max_certificate_bytes: 64 << 20,
             max_declarations: 65_536,
             max_expressions: 1_000_000,
             max_contexts: 100_000,
             max_proofs: 500_000,
             max_width: u16::MAX,
-            max_work: 64 << 20,
-            max_allocated_bytes: 128 << 20,
+            max_work: 256 << 20,
+            max_allocated_bytes: 256 << 20,
             max_cnf_clauses: 2_000_000,
             max_circuit_vars: 1_000_000,
             max_lrat_vars: 1_000_000,
@@ -47,6 +47,11 @@ pub struct CheckerBudget {
     pub(crate) limits: CheckerLimits,
     work: usize,
     allocated: usize,
+    wire: usize,
+    original_clauses: usize,
+    steps: usize,
+    hints: usize,
+    occurrences: usize,
 }
 
 impl CheckerBudget {
@@ -55,6 +60,11 @@ impl CheckerBudget {
             limits,
             work: 0,
             allocated: 0,
+            wire: 0,
+            original_clauses: 0,
+            steps: 0,
+            hints: 0,
+            occurrences: 0,
         }
     }
 
@@ -64,6 +74,52 @@ impl CheckerBudget {
 
     pub fn allocated_bytes(&self) -> usize {
         self.allocated
+    }
+
+    pub fn certificate_bytes(&self) -> usize {
+        self.wire
+    }
+
+    /// One budget per theorem. Count each outer packet or standalone chunk
+    /// once; embedded SLR1 payloads are already in the enclosing packet.
+    pub(crate) fn input(&mut self, bytes: usize, at: ErrorLocation) -> Result<()> {
+        if bytes > self.limits.max_certificate_bytes - self.wire {
+            return Err(at.exceeded("certificate byte limit"));
+        }
+        self.wire += bytes;
+        self.charge(bytes, at)
+    }
+
+    pub(crate) fn originals(&mut self, count: usize, at: ErrorLocation) -> Result<()> {
+        if count > self.limits.max_cnf_clauses - self.original_clauses {
+            return Err(at.exceeded("aggregate original clause limit"));
+        }
+        self.original_clauses += count;
+        self.charge(count, at)
+    }
+
+    pub(crate) fn steps(&mut self, count: usize, at: ErrorLocation) -> Result<()> {
+        if count > self.limits.max_lrat_steps - self.steps {
+            return Err(at.exceeded("aggregate LRAT step limit"));
+        }
+        self.steps += count;
+        self.charge(count, at)
+    }
+
+    pub(crate) fn hints(&mut self, count: usize, at: ErrorLocation) -> Result<()> {
+        if count > self.limits.max_lrat_hints - self.hints {
+            return Err(at.exceeded("aggregate LRAT hint limit"));
+        }
+        self.hints += count;
+        self.charge(count, at)
+    }
+
+    pub(crate) fn occurrences(&mut self, count: usize, at: ErrorLocation) -> Result<()> {
+        if count > self.limits.max_rat_occurrences - self.occurrences {
+            return Err(at.exceeded("aggregate RAT occurrence limit"));
+        }
+        self.occurrences += count;
+        self.charge(count, at)
     }
 
     pub(crate) fn charge(&mut self, units: usize, at: ErrorLocation) -> Result<()> {
@@ -78,19 +134,13 @@ impl CheckerBudget {
         let bytes = count
             .checked_mul(size_of::<T>())
             .ok_or_else(|| at.exceeded("allocation size"))?;
-        if bytes > self.limits.max_allocated_bytes - self.allocated {
-            return Err(at.exceeded("allocation limit"));
-        }
-        self.charge(count, at)?;
-        self.allocated += bytes;
-        Ok(())
+        self.account_bytes(bytes, at)
     }
 
     pub(crate) fn account_bytes(&mut self, bytes: usize, at: ErrorLocation) -> Result<()> {
         if bytes > self.limits.max_allocated_bytes - self.allocated {
             return Err(at.exceeded("allocation limit"));
         }
-        self.charge(bytes, at)?;
         self.allocated += bytes;
         Ok(())
     }
@@ -121,8 +171,25 @@ impl CheckerBudget {
         value: T,
         at: ErrorLocation,
     ) -> Result<Vec<T>> {
+        self.charge(count, at)?;
         let mut vec = self.reserve(count, at)?;
         vec.resize(count, value);
         Ok(vec)
     }
+}
+
+#[test]
+fn reservations_do_not_spend_semantic_work() {
+    let mut budget = CheckerBudget::new(CheckerLimits {
+        max_work: 2,
+        max_allocated_bytes: 4096,
+        ..CheckerLimits::default()
+    });
+    let at = ErrorLocation::new(crate::Section::Proofs);
+    budget.account_bytes(2048, at).expect("scratch");
+    let _scratch = budget.reserve::<u64>(256, at).expect("table");
+    assert_eq!((budget.allocated_bytes(), budget.work()), (4096, 0));
+    budget.charge(2, at).expect("two actual visits");
+    assert!(budget.charge(1, at).is_err());
+    assert!(budget.account_bytes(1, at).is_err());
 }

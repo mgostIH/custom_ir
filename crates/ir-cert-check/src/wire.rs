@@ -6,6 +6,7 @@
 //! little-endian bytes. The last proof, not an arbitrary earlier step, is root.
 mod algebra;
 pub mod theorem_v2;
+pub mod theorem_v3;
 
 use std::num::NonZeroU16;
 
@@ -390,6 +391,23 @@ impl<'a> Reader<'a> {
     }
 
     fn step(&mut self, budget: &mut CheckerBudget) -> Result<ProofNode> {
+        self.read_step(budget, false, false)
+    }
+
+    fn finite_step(&mut self, budget: &mut CheckerBudget) -> Result<ProofNode> {
+        self.read_step(budget, true, false)
+    }
+
+    fn symbolic_step(&mut self, budget: &mut CheckerBudget) -> Result<ProofNode> {
+        self.read_step(budget, false, true)
+    }
+
+    fn read_step(
+        &mut self,
+        budget: &mut CheckerBudget,
+        finite: bool,
+        symbolic: bool,
+    ) -> Result<ProofNode> {
         use Rule::*;
         let conclusion = self.judgment(budget)?;
         let at = self.at();
@@ -439,7 +457,34 @@ impl<'a> Reader<'a> {
             23 => Affine(self.affine(budget)?),
             24 => Algebraic(self.algebraic(budget)?),
             25 => Array(self.array_rule(budget)?),
-            26 => BooleanRefutation(self.boolean_refutation(budget)?),
+            26 if !symbolic => BooleanRefutation(self.boolean_refutation(budget)?),
+            27 if !finite => {
+                WeakenConjuncts(self.list(1, budget.limits.max_work, budget, Self::uint)?)
+            }
+            28 if !finite => {
+                let n = self.count(3)?;
+                let mut parts = budget.reserve(n, at)?;
+                for _ in 0..n {
+                    parts.push(crate::judgment::Partition {
+                        premises: self.list(1, budget.limits.max_work, budget, Self::uint)?,
+                        violations: self.list(1, budget.limits.max_work, budget, Self::uint)?,
+                        proof: self.proof()?,
+                    });
+                }
+                CompleteCover(parts)
+            }
+            29 if symbolic => {
+                let split_top_and = match self.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(at.malformed("SLR1 root policy")),
+                };
+                let n = self.count(1)?;
+                Slr1 {
+                    split_top_and,
+                    bytes: self.blob(n, budget)?,
+                }
+            }
             _ => return Err(at.malformed("unknown proof rule")),
         };
         Ok(ProofNode { conclusion, rule })
@@ -456,10 +501,7 @@ pub fn decode(bytes: &[u8], budget: &mut CheckerBudget) -> Result<Certificate> {
     };
     let at = r.at();
     let limits = budget.limits;
-    if bytes.len() > limits.max_certificate_bytes {
-        return Err(at.exceeded("certificate byte limit"));
-    }
-    budget.charge(bytes.len(), at)?;
+    budget.input(bytes.len(), at)?;
     if r.take(8)? != MAGIC
         || r.take(2)? != VERSION.to_le_bytes()
         || r.take(2)? != CORE_PROFILE.to_le_bytes()
@@ -741,6 +783,34 @@ impl Writer {
             BooleanRefutation(proof) => {
                 self.0.push(26);
                 self.boolean_refutation(proof)?;
+            }
+            WeakenConjuncts(indices) => {
+                self.0.push(27);
+                self.count(indices.len())?;
+                for &i in indices {
+                    self.uint(i);
+                }
+            }
+            CompleteCover(parts) => {
+                self.0.push(28);
+                self.count(parts.len())?;
+                for part in parts {
+                    for ids in [&part.premises, &part.violations] {
+                        self.count(ids.len())?;
+                        for &id in ids {
+                            self.uint(id);
+                        }
+                    }
+                    self.uint(part.proof.0);
+                }
+            }
+            Slr1 {
+                split_top_and,
+                bytes,
+            } => {
+                self.0.extend_from_slice(&[29, u8::from(*split_top_and)]);
+                self.count(bytes.len())?;
+                self.0.extend_from_slice(bytes);
             }
         }
         Ok(())

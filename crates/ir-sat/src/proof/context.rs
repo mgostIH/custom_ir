@@ -91,6 +91,12 @@ impl ContextArena {
         Ok(&self.scopes[id.index])
     }
 
+    /// Parent slots in declaration order. Export the indices, not the
+    /// process-local scope guard or traversal timestamps.
+    pub fn parents(&self) -> impl ExactSizeIterator<Item = Option<usize>> + '_ {
+        self.scopes.iter().map(|scope| scope.parent)
+    }
+
     pub fn contains(&self, outer: ContextId, inner: ContextId) -> bool {
         let (Ok(a), Ok(b)) = (self.scope(outer), self.scope(inner)) else {
             return false;

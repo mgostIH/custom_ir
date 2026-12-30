@@ -592,6 +592,27 @@ fn earlier_contradiction_and_closed_counterexample_are_distinct() {
 }
 
 #[test]
+fn typed_dag_charges_nodes_and_each_repeated_operand() {
+    let nodes = [
+        bool_expr(Op::Bool(true), &[]),
+        bool_expr(Op::And, &[0; 16]),
+    ];
+    let check = |count, max_work| {
+        let mut budget = CheckerBudget::new(CheckerLimits {
+            max_work,
+            ..CheckerLimits::default()
+        });
+        ir_cert_check::TypedDag::check(&[], &nodes[..count], &mut budget)
+            .map(|_| budget.work())
+            .map_err(|e| e.kind)
+    };
+    assert_eq!(check(0, 0), Ok(0));
+    assert_eq!(check(1, 0), Err(ErrorKind::BudgetExceeded));
+    assert_eq!(check(2, 17), Err(ErrorKind::BudgetExceeded));
+    assert_eq!(check(2, 18), Ok(18));
+}
+
+#[test]
 fn nary_and_or_arity_soundness_budget_and_wire_roundtrip() {
     // P0: Congruence must reject mismatched arity: And(true, true) != And(true, true, false).
     let cong_bad = Certificate {

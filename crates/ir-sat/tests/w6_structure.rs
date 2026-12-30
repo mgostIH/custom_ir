@@ -34,10 +34,44 @@ fn quantizer() -> Requantize {
     }
 }
 
+fn assert_refusal<T: std::fmt::Debug>(
+    completed: usize,
+    run: impl FnOnce() -> Result<T, Error>,
+) -> Error {
+    use ir_sat::proof::{QueryKind, QueryOutcome, QueryRun, with_query_telemetry};
+    use std::{cell::RefCell, rc::Rc};
+
+    let records = Rc::new(RefCell::new(Vec::new()));
+    let output = records.clone();
+    let error = with_query_telemetry(
+        QueryRun::Proof,
+        move |event| {
+            assert_eq!(event.site.kind, QueryKind::W6Structure);
+            output
+                .borrow_mut()
+                .push((event.outcome.clone(), event.solver.is_some()));
+        },
+        run,
+    )
+    .expect_err("query refused");
+    let records = records.borrow();
+    assert_eq!(records.len(), completed + 1);
+    assert!(records[..completed].iter().all(|(_, checked)| *checked));
+    let outcome = if let Error::Resource(reason) = &error {
+        QueryOutcome::Exhausted(*reason)
+    } else if let Error::Solver(reason) = &error {
+        QueryOutcome::Unknown(reason.clone())
+    } else {
+        panic!("not a resource or solver refusal: {error:?}");
+    };
+    assert_eq!(records[completed], (outcome, false));
+    error
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ir_sat::proof::{AttemptBudget, Work};
+    use ir_sat::proof::{AttemptBudget, Exhaustion, Work};
     use std::{
         env, fs,
         path::{Path, PathBuf},
@@ -137,12 +171,87 @@ mod tests {
             ..Work::UNLIMITED
         };
         let mut tight = AttemptBudget::new(limits, 1_000_000);
+        assert_eq!(
+            assert_refusal(0, || check_network(
+                &mut s,
+                &mut tight,
+                2,
+                Order::Unsigned,
+                &[]
+            )),
+            Error::Resource(Exhaustion::BudgetExceeded("expression_nodes"))
+        );
+        s.update_config(|cfg| cfg.term_limit = 0);
         assert!(matches!(
-            check_network(&mut s, &mut tight, 2, Order::Unsigned, &[]),
-            Err(Error::Resource(ir_sat::proof::Exhaustion::BudgetExceeded(
-                "expression_nodes"
-            )))
+            assert_refusal(0, || check_network(
+                &mut s,
+                &mut budget,
+                2,
+                Order::Unsigned,
+                &[]
+            )),
+            Error::Solver(sat_smt::Reason::TermLimit)
         ));
+    }
+
+    #[test]
+    fn empty_network_reports_refused_ordering_query() {
+        let mut s = Solver::new();
+        s.set_exhaustive_limit(0);
+        let limits = Work {
+            expression_nodes: 2, // Only the two lane declarations fit.
+            ..Work::UNLIMITED
+        };
+        let mut budget = AttemptBudget::new(limits, 1_000_000);
+        assert_eq!(
+            assert_refusal(0, || check_network(
+                &mut s,
+                &mut budget,
+                2,
+                Order::Unsigned,
+                &[]
+            )),
+            Error::Resource(Exhaustion::BudgetExceeded("expression_nodes"))
+        );
+        assert_eq!(s.stats().checks, 0);
+    }
+
+    #[test]
+    fn network_reports_refused_gate_and_multiset_queries() {
+        for (gate, writes, lanes, nodes, completed) in [
+            // Two lane declarations exhaust the first allowance. Let the
+            // second swap intern its true and false constants as well.
+            (Gate::Swap, [1, 0], 2, 2, 0),
+            (Gate::Swap, [1, 0], 2, 4, 1),
+            // Leave room for both local checks, but not a tag comparison
+            // and count increment for every input lane.
+            (Gate::CopyFirst, [0, 0], 16, 32, 2),
+        ] {
+            let mut s = Solver::new();
+            s.set_exhaustive_limit(0);
+            let reads = [s.declare_bv("x", 32), s.declare_bv("y", 32)];
+            let exchange = Exchange {
+                wires: [0, 1],
+                gate,
+                reads,
+                writes: writes.map(|i| reads[i]),
+            };
+            let mut budget = AttemptBudget::new(
+                Work {
+                    expression_nodes: nodes,
+                    ..Work::UNLIMITED
+                },
+                1_000_000,
+            );
+            let error = assert_refusal(completed, || {
+                check_network(&mut s, &mut budget, lanes, Order::Unsigned, &[exchange])
+            });
+            assert_eq!(
+                error,
+                Error::Resource(Exhaustion::BudgetExceeded("expression_nodes"))
+            );
+            assert_eq!(s.stats().checks, completed as u64);
+        }
     }
 
     #[test]
@@ -313,7 +422,7 @@ mod driver {
     use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
     use ir_image::elf;
     use ir_sat::{
-        proof::{AttemptBudget, BvVal, Term, Work},
+        proof::{AttemptBudget, BvVal, Exhaustion, Term, Work},
         receipt::{MachineKind, Program},
     };
     use std::{collections::BTreeMap, fs};
@@ -927,6 +1036,77 @@ mod driver {
     }
 
     fn projection_guards() {
+        let ret = Program::lift(
+            MachineKind::X86SysVElf64,
+            &SYSV,
+            &X86,
+            RET,
+            &[0xc3],
+            Address {
+                context: x86::LONG,
+                pc: RET,
+            },
+        )
+        .expect("ordinary ret");
+        let project = |limits, fail_read, over_limit, cancel_at_ret| {
+            let mut s = solver();
+            if over_limit {
+                s.tt();
+                s.update_config(|cfg| cfg.term_limit = 0);
+            }
+            let mut b = AttemptBudget::new(limits, u64::MAX);
+            let cancel = b.cancellation();
+            let mut read = false;
+            let error = assert_refusal(0, || {
+                call(0).project(&ret, &mut s, &mut b, |s, _, _, _| {
+                    read = true;
+                    let pc = s.bv_u64(RET, 64);
+                    if cancel_at_ret {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if fail_read {
+                        return Err(Error::Resource(Exhaustion::BudgetExceeded("transfer")));
+                    }
+                    Ok(Some(pc))
+                })
+            });
+            assert_eq!(s.stats().checks, 0);
+            (error, read)
+        };
+        let resource = |name| Error::Resource(Exhaustion::BudgetExceeded(name));
+        let no_nodes = Work {
+            expression_nodes: 0,
+            ..Work::UNLIMITED
+        };
+        let no_steps = Work {
+            ir_steps: 0,
+            ..Work::UNLIMITED
+        };
+        assert!(matches!(
+            project(Work::UNLIMITED, false, true, false),
+            (Error::Solver(_), false)
+        ));
+        assert_eq!(
+            project(no_nodes, false, false, false),
+            (resource("expression_nodes"), false)
+        );
+        assert_eq!(
+            project(no_steps, false, false, false),
+            (resource("ir_steps"), false)
+        );
+        assert_eq!(
+            project(Work::UNLIMITED, true, false, false),
+            (resource("transfer"), true)
+        );
+        // Cancel during the return read. The step's node charge takes
+        // precedence even when the transfer also failed: one refusal.
+        for fail_read in [false, true] {
+            assert_eq!(
+                project(Work::UNLIMITED, fail_read, false, true),
+                (Error::Resource(Exhaustion::Cancelled), true)
+            );
+        }
+
         // test edi,edi; jz other; loop: dec edi; jnz loop; ret
         // other: inc edi; inc edi; ret. The untaken arm leaves enough
         // blocks for two iterations to fit the old block-count bound.

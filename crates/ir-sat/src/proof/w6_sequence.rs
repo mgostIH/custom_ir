@@ -913,29 +913,64 @@ pub fn check(
     spec: Sequence,
     budget: &mut AttemptBudget,
 ) -> Result<Outcome, Error> {
-    budget.preflight(Work {
-        checker_work: 1,
-        ..Work::default()
-    })?;
+    let _subject = super::telemetry::subject(|| super::SourceId::new(program, 0));
+    let site = |count| super::QuerySite {
+        kind: super::QueryKind::W6Sequence,
+        from: Some(Origin::Entry),
+        label: Some(format!("{spec:?}")),
+        obligations: (0..count).map(|i| super::ObligationId(0, i)).collect(),
+        ..super::QuerySite::default()
+    };
+    budget
+        .preflight(Work {
+            checker_work: 1,
+            ..Work::default()
+        })
+        .map_err(Error::from)
+        .inspect_err(|e| super::telemetry::refused(e, || site(0)))?;
     let mut s = Solver::new();
     let mut run = Check::new(&mut s, program, spec)?;
-    budget.reserve_nodes(s.len(), s.len())?;
-    if run.domain != s.tt() {
+    let witness = run.domain != s.tt();
+    budget
+        .reserve_nodes(s.len(), s.len())
+        .map_err(Error::from)
+        .inspect_err(|e| {
+            super::telemetry::refused(e, || {
+                if witness {
+                    super::QuerySite {
+                        kind: super::QueryKind::Witness,
+                        ..super::QuerySite::default()
+                    }
+                } else {
+                    site(0)
+                }
+            })
+        })?;
+    if witness {
+        super::telemetry::kind(super::QueryKind::Witness);
         match budget.query(&mut s, &[run.domain])? {
             SolveResult::Sat(_) => {}
             SolveResult::Unsat(_) => return Err(Error::EmptyDomain(Origin::Entry)),
             SolveResult::Unknown(reason) => return Err(reason.into()),
         }
     }
-    run.execute(&mut s, budget)?;
+    run.execute(&mut s, budget)
+        .inspect_err(|e| super::telemetry::refused(e, || site(run.goals.len())))?;
     let before = s.len();
-    let scan = run.scan_goals(&mut s, budget)?;
+    let scan = run
+        .scan_goals(&mut s, budget)
+        .inspect_err(|e| super::telemetry::refused(e, || site(run.goals.len())))?;
     let valid = run
         .goals
         .iter()
         .fold(s.tt(), |acc, &(_, goal)| s.and2(acc, goal));
     let bad = s.not(valid);
-    budget.reserve_nodes(s.len(), s.len() - before)?;
+    let query = || site(run.goals.len());
+    budget
+        .reserve_nodes(s.len(), s.len() - before)
+        .map_err(Error::from)
+        .inspect_err(|e| super::telemetry::refused(e, query))?;
+    super::telemetry::site(query);
     match budget.query(&mut s, &[bad])? {
         SolveResult::Unknown(reason) => Err(reason.into()),
         SolveResult::Unsat(proof) => Ok(Outcome::Proved(CheckedSequence {

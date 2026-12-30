@@ -86,6 +86,14 @@ pub struct ExprId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeclId(ExprId);
+
+impl ExprId {
+    /// Dense, child-first node number within the supplied raw DAG. The
+    /// process-local arena guard is deliberately not a portable identifier.
+    pub fn index(self) -> u32 {
+        self.index
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BinderId(ExprId);
 
@@ -262,6 +270,18 @@ impl RawExprArena {
         }
     }
 
+    pub fn nodes(&self) -> impl ExactSizeIterator<Item = (ExprId, &RawNode)> {
+        self.nodes.iter().enumerate().map(|(index, node)| {
+            (
+                ExprId {
+                    arena: self.id,
+                    index: index as u32,
+                },
+                node.as_ref(),
+            )
+        })
+    }
+
     pub fn node(&self, id: ExprId) -> Result<&RawNode, Error> {
         if id.arena != self.id {
             return Err(Error::InvalidTerm);
@@ -406,6 +426,125 @@ impl RawExprArena {
     }
 }
 
+/// Declaration provenance in a structured raw procedure. A binder is not
+/// a free declaration: it has to be instantiated before entering a query.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawOwner {
+    Boundary,
+    Local,
+    Ghost,
+    Auxiliary,
+    Witness,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RawDeclaration {
+    pub id: DeclId,
+    pub scope: super::ContextId,
+    pub owner: RawOwner,
+}
+
+/// Typed syntax and lexical ownership, independent of all solver arenas.
+/// Construction uses the same checked DAG as `RawStatement` and lemmas.
+#[derive(Debug)]
+pub struct RawArena {
+    expressions: RawExprArena,
+    contexts: super::ContextArena,
+    declarations: std::collections::BTreeMap<ExprId, RawDeclaration>,
+}
+
+impl RawArena {
+    pub fn new(parents: &[Option<usize>]) -> Result<Self, Error> {
+        Ok(Self {
+            expressions: RawExprArena::new(),
+            contexts: super::ContextArena::new(parents)?,
+            declarations: Default::default(),
+        })
+    }
+
+    pub fn expressions(&self) -> &RawExprArena {
+        &self.expressions
+    }
+    pub fn contexts(&self) -> &super::ContextArena {
+        &self.contexts
+    }
+    pub fn declarations(&self) -> impl Iterator<Item = &RawDeclaration> {
+        self.declarations.values()
+    }
+    pub fn declaration(&self, id: DeclId) -> Result<&RawDeclaration, Error> {
+        self.declarations.get(&id.expr()).ok_or(Error::InvalidTerm)
+    }
+
+    pub fn declare(
+        &mut self,
+        scope: super::ContextId,
+        owner: RawOwner,
+        name: impl Into<String>,
+        sort: RawSort,
+    ) -> Result<DeclId, Error> {
+        if self.contexts.id(scope.index)? != scope
+            || (owner == RawOwner::Boundary && scope.index != 0)
+        {
+            return Err(Error::InvalidContext);
+        }
+        let id = self.expressions.declare(name, sort);
+        self.declarations
+            .insert(id.expr(), RawDeclaration { id, scope, owner });
+        Ok(id)
+    }
+
+    pub fn binder(&mut self, name: impl Into<String>, sort: RawSort) -> BinderId {
+        self.expressions.binder(name, sort)
+    }
+    pub fn boolean(&mut self, value: bool) -> ExprId {
+        self.expressions.boolean(value)
+    }
+    pub fn bv(&mut self, value: BvVal) -> ExprId {
+        self.expressions.bv(value)
+    }
+    pub fn apply(&mut self, op: RawOp, args: &[ExprId]) -> Result<ExprId, Error> {
+        self.expressions.apply(op, args)
+    }
+
+    pub(super) fn visible(
+        &self,
+        scope: super::ContextId,
+        roots: &[ExprId],
+        binder: Option<BinderId>,
+    ) -> Result<(), Error> {
+        if self.contexts.id(scope.index)? != scope {
+            return Err(Error::InvalidContext);
+        }
+        for id in self.expressions.topological(roots)? {
+            match &self.expressions.node(id)?.kind {
+                RawKind::Declaration(_)
+                    if !self.contexts.contains(self.declarations[&id].scope, scope) =>
+                {
+                    return Err(Error::InvalidContext);
+                }
+                RawKind::Bound(_) if binder.map(BinderId::expr) != Some(id) => {
+                    return Err(Error::IndexCapture);
+                }
+                RawKind::Declaration(_)
+                | RawKind::Bound(_)
+                | RawKind::Apply(_)
+                | RawKind::Bool(_)
+                | RawKind::Bv(_) => (),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn instantiate(
+        &mut self,
+        binder: BinderId,
+        body: ExprId,
+        value: ExprId,
+    ) -> Result<ExprId, Error> {
+        CheckedSubstitution::instantiate(&mut self.expressions, binder, body, value)
+    }
+}
+
 /// A single invocation. Two lowerings deliberately get independent fresh
 /// declarations. The map is a construction record, not a proof of rewriting.
 #[derive(Debug)]
@@ -417,6 +556,13 @@ pub struct Lowering {
 }
 
 impl Lowering {
+    pub(super) fn check_arena(&self, raw: &RawExprArena, s: &Terms) -> Result<(), Error> {
+        if self.raw != raw.id || self.solver != s.arena_id() {
+            return Err(Error::InvalidTerm);
+        }
+        Ok(())
+    }
+
     pub(super) fn storage_for(nodes: usize) -> usize {
         nodes * size_of::<(u32, Term)>()
     }

@@ -156,6 +156,35 @@ fn problem_identity_binds_every_requested_dimension() -> Test {
     thunk.subjects[0] = SubjectKey::new(&redirected);
     assert_ne!(lifted.subjects[0], thunk.subjects[0]);
     assert_ne!(lifted.canonical_bytes(), thunk.canonical_bytes());
+
+    let narrow = direct.clone().restrict_code([(entry, entry.pc + 4)])?;
+    let broad = [(entry, entry.pc + 8)];
+    let once = direct.clone().restrict_code(broad)?;
+    let twice = narrow.clone().restrict_code(broad)?;
+    for (original, alien) in [(&direct, &redirected), (&direct, &narrow), (&once, &twice)] {
+        let source = SourceId::new(original, 1);
+        let other = SourceId::new(alien, 1);
+        assert_eq!(source.original, other.original);
+        assert_eq!(source.image, other.image);
+        assert_ne!(source, other);
+        let mut arena = RawArena::new(&[None])?;
+        let yes = arena.boolean(true);
+        let plan = RawProcedurePlan::new(
+            RawObligationPlan::new(source, arena),
+            Box::default(),
+            yes,
+            yes,
+            Box::default(),
+        )?;
+        let mut solver = Solver::new();
+        let same = Procedure::new(&mut solver, original)?;
+        let different = Procedure::new(&mut solver, alien)?;
+        plan.lower(&mut solver, &same)?;
+        assert!(matches!(
+            plan.lower(&mut solver, &different),
+            Err(Error::InvalidTransition)
+        ));
+    }
     for mut altered in [d.clone(), d.clone(), d.clone()].into_iter().enumerate() {
         match altered.0 {
             0 => altered.1.registers[0].width = Width::B16,
@@ -553,6 +582,400 @@ fn original_transition_inventory_cannot_be_edited_by_a_proposal() -> Test {
             TransitionEvidence::check(&summary, &edited),
             Err(Error::InvalidTransition)
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_procedure_keeps_scopes_occurrences_and_the_temporary_boundary() -> Test {
+    let program = ir(0x20000000, ID)?;
+    let source = SourceId::new(&program, 7);
+    let mut arena = RawArena::new(&[None, Some(0), Some(0)])?;
+    let root = arena.contexts().id(0)?;
+    let left = arena.contexts().id(1)?;
+    let right = arena.contexts().id(2)?;
+    let input = arena.declare(root, RawOwner::Boundary, "arg", RawSort::bv(8)?)?;
+    let output = arena.declare(root, RawOwner::Boundary, "arg", RawSort::bv(8)?)?;
+    let hidden = arena.declare(left, RawOwner::Local, "local", RawSort::Bool)?;
+    let yes = arena.boolean(true);
+    let no = arena.boolean(false);
+    let erased = arena.apply(RawOp::Eq, &[input.expr(), input.expr()])?;
+    let result = arena.apply(RawOp::Eq, &[input.expr(), output.expr()])?;
+    let binder = arena.binder("i", RawSort::bv(8)?);
+    let body = arena.apply(RawOp::Eq, &[binder.expr(), input.expr()])?;
+    let mut raw = RawObligationPlan::new(source, arena);
+    assert_eq!(
+        raw.premise(right, hidden.expr()),
+        Err(Error::InvalidContext)
+    );
+    assert_eq!(raw.premise(root, body), Err(Error::IndexCapture));
+    let p0 = raw.premise(root, erased)?;
+    let p1 = raw.premise(root, erased)?;
+    let p2 = raw.premise(root, yes)?;
+    let p3 = raw.instance(
+        root,
+        RawInstance {
+            binder,
+            body,
+            value: input.expr(),
+        },
+    )?;
+    assert_eq!(raw.premises()[p3.index()].expression, erased);
+    assert_eq!(
+        raw.premises()[p3.index()]
+            .instance
+            .expect("instance")
+            .binder,
+        binder
+    );
+    let goal = || RawGoal {
+        from: Origin::Entry,
+        to: 0,
+        goal: Goal::Assertion,
+        label: "constant bad".into(),
+        assertion: no,
+        role: RawRole::Violation,
+        dependencies: Box::default(),
+    };
+    let a = raw.obligation(root, goal())?;
+    let b = raw.obligation(
+        root,
+        RawGoal {
+            dependencies: Box::new([a]),
+            ..goal()
+        },
+    )?;
+    assert_ne!(a, b);
+    assert_eq!(
+        raw.query(root, &[], &[p0, p0], QueryPurpose::Conjunction),
+        Err(Error::InvalidContext)
+    );
+    let query = raw.query(
+        root,
+        &[yes, yes],
+        &[p0, p1, p2, p3],
+        QueryPurpose::RejectAny(Box::new([a, b])),
+    )?;
+    let mut plan = RawProcedurePlan::new(
+        raw,
+        Box::new([
+            (input, BoundarySlot::Parameter(ValueId(0))),
+            (output, BoundarySlot::Return(0)),
+        ]),
+        yes,
+        erased,
+        Box::new([("output", result)]),
+    )?;
+    plan.annotate(
+        root,
+        RawAnnotation::Cut {
+            block: BlockId(0),
+            invariant: erased,
+            rank: Box::new([input.expr()]),
+        },
+    )?;
+    let raw = plan.obligations();
+    let q = &raw.queries()[query.index()];
+    assert_eq!(q.premises.as_ref(), &[p0, p1, p2, p3]);
+    assert_eq!(q.plan.obligations(), &[a, b]);
+    assert_eq!(q.plan.roots()[..2], [yes, yes]);
+    assert_eq!(q.plan.assumptions()[..4], [erased, erased, yes, erased]);
+    let disjunction = q.plan.assumptions()[4];
+    assert_eq!(
+        raw.arena().expressions().node(disjunction)?.args(),
+        &[no, no]
+    );
+    let mut s = Solver::new();
+    let live = Procedure::new(&mut s, &program)?;
+    let lowered = plan.lower(&mut s, &live)?;
+    assert_eq!(lowered.term(&s, erased)?, lowered.term(&s, yes)?);
+    assert_eq!(lowered.term(&s, disjunction)?, s.ff());
+    assert_eq!(
+        lowered.term(&Solver::new(), erased),
+        Err(Error::InvalidTerm)
+    );
+    let mut attempt = budget();
+    let res = with_query_telemetry(
+        QueryRun::Proof,
+        move |event| {
+            assert_eq!(event.site.raw_query, Some(query));
+            assert_eq!(event.site.premises.as_ref(), &[p0, p1, p2, p3]);
+            assert_eq!(event.site.fixed_roots, 2);
+            assert_eq!(event.site.obligations.as_ref(), &[a, b]);
+            assert_eq!(event.source, Some(source));
+        },
+        || raw.solve(query, &lowered, &mut s, &mut attempt),
+    )?;
+    assert!(matches!(res, sat_smt::SolveResult::Unsat(_)));
+    let different = ir(0x20000000, "fn @id(%x:bv8) -> bv8 { entry: ret 1:bv8 }")?;
+    let other = Procedure::new(&mut s, &different)?;
+    assert!(matches!(
+        plan.lower(&mut s, &other),
+        Err(Error::InvalidTransition)
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejected_raw_inputs_do_not_consume_expression_or_occurrence_ids() -> Test {
+    let source = SourceId::new(&ir(0, ID)?, 0);
+    let mut arena = RawArena::new(&[None, Some(0)])?;
+    let root = arena.contexts().id(0)?;
+    let child = arena.contexts().id(1)?;
+    let input = arena
+        .declare(root, RawOwner::Boundary, "arg", RawSort::bv(8)?)?
+        .expr();
+    let binder = arena.binder("i", RawSort::bv(8)?);
+    let sum = arena.apply(RawOp::Add, &[binder.expr(), input])?;
+    let condition = arena.apply(RawOp::Eq, &[sum, input])?;
+    let yes = arena.boolean(true);
+    let mut raw = RawObligationPlan::new(source, arena);
+    let goal = |role| RawGoal {
+        from: Origin::Entry,
+        to: 0,
+        goal: Goal::Assertion,
+        label: "goal".into(),
+        assertion: yes,
+        role,
+        dependencies: Box::default(),
+    };
+    let a = raw.obligation(root, goal(RawRole::Violation))?;
+    let b = raw.obligation(root, goal(RawRole::Violation))?;
+    let witness = raw.obligation(root, goal(RawRole::Witness(WitnessKind::Entry)))?;
+    let hidden = raw.obligation(child, goal(RawRole::Violation))?;
+    let n = raw.arena().expressions().nodes().len();
+    for (last, reason) in [
+        (witness, Error::InvalidTerm),
+        (hidden, Error::InvalidContext),
+    ] {
+        let bad = QueryPurpose::RejectAny(Box::new([a, b, last]));
+        assert_eq!(raw.query(root, &[], &[], bad), Err(reason));
+    }
+    for obligation in [a, witness] {
+        let wrong = QueryPurpose::Witness {
+            kind: WitnessKind::GroundCut,
+            obligation,
+        };
+        assert_eq!(raw.query(root, &[], &[], wrong), Err(Error::InvalidTerm));
+    }
+    let reject = || QueryPurpose::RejectAny(Box::new([a, b]));
+    assert_eq!(
+        raw.query(root, &[input], &[], reject()),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(
+        raw.query(root, &[input], &[], QueryPurpose::RejectAny(Box::default())),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(
+        raw.instance(
+            root,
+            RawInstance {
+                binder,
+                body: sum,
+                value: input
+            }
+        ),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(
+        raw.instance(
+            root,
+            RawInstance {
+                binder,
+                body: condition,
+                value: yes
+            }
+        ),
+        Err(Error::IndexCapture)
+    );
+    assert_eq!(raw.arena().expressions().nodes().len(), n);
+    let query = raw.query(root, &[], &[], reject())?;
+    assert_eq!(query.index(), 0);
+    assert_eq!(raw.queries()[0].plan.roots()[0].index() as usize, n);
+    let premise = raw.instance(
+        root,
+        RawInstance {
+            binder,
+            body: condition,
+            value: input,
+        },
+    )?;
+    assert_eq!(premise.index(), 0);
+    assert_eq!(raw.premises()[0].expression.index() as usize, n + 2);
+    Ok(())
+}
+
+#[test]
+fn panicking_sink_cannot_skip_phase_or_contract_node_charges() -> Test {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let program = ir(0, ID)?;
+    for structured in [false, true] {
+        let mut s = Solver::new();
+        let mut procedure = Procedure::new(&mut s, &program)?;
+        let zero = s.bv_zero(8);
+        procedure.requires = s.eq(procedure.entry().value(ValueId(0))?, zero);
+        let yes = LiveExpr::boolean(&mut s, true);
+        let all = EntryContract::new(&s, yes)?;
+        let contract = ContractPlan::new(all.clone(), all, InhabitationSeed::new(&s, yes)?);
+        let start = s.len();
+        let mut b = budget();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            with_query_telemetry(
+                QueryRun::Proof,
+                |q| {
+                    if q.site.kind == QueryKind::Coverage {
+                        panic!("coverage sink");
+                    }
+                },
+                || {
+                    if structured {
+                        procedure.check_contract_with_budget(&mut s, &contract, 1, None, &mut b)
+                    } else {
+                        procedure.check_with_budget(&mut s, 1, &mut b)
+                    }
+                },
+            )
+        }))
+        .expect_err("coverage must reach the sink");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"coverage sink"));
+        assert!(s.len() > start);
+        assert_eq!(b.spent().expression_nodes, (s.len() - start) as u64);
+    }
+    Ok(())
+}
+
+#[test]
+fn observing_live_rechecks_changes_neither_storage_nor_attempt_charges() -> Test {
+    use std::{cell::RefCell, rc::Rc};
+    let program = ir(0, ID)?;
+    let run = || -> Result<_, Error> {
+        let mut s = Solver::new();
+        let p = Procedure::new(&mut s, &program)?;
+        let mut b = budget();
+        let summary = p.check_with_budget(&mut s, 1, &mut b)?;
+        let plan = summary.proof().plan();
+        Ok((
+            plan.storage_bytes(),
+            b.spent(),
+            b.peaks(),
+            s.stats().checks,
+            s.last_check_telemetry().clone(),
+        ))
+    };
+    let baseline = run()?;
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let output = events.clone();
+    let observed = with_query_telemetry(
+        QueryRun::Recheck,
+        move |e| output.borrow_mut().push(e.clone()),
+        run,
+    )?;
+    assert_eq!(baseline, observed);
+    let events = events.borrow();
+    assert_eq!(events.len() as u64, observed.3);
+    assert_eq!(
+        events.last().expect("query").solver.as_ref(),
+        Some(&observed.4)
+    );
+    assert!(events.iter().any(|e| e.site.kind == QueryKind::Witness));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.site.kind == QueryKind::RejectAny && !e.site.obligations.is_empty())
+    );
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event.id.index(), i);
+        assert_eq!(event.run, QueryRun::Recheck);
+        assert_eq!(event.source, Some(SourceId::new(&program, 0)));
+    }
+    Ok(())
+}
+
+#[test]
+fn telemetry_keeps_mutant_and_cancelled_queries_without_stale_solver_fields() -> Test {
+    use std::{cell::RefCell, rc::Rc};
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let output = events.clone();
+    let mut s = Solver::new();
+    let mut b = budget();
+    let no = s.ff();
+    let mut raw = RawExprArena::new();
+    let truth = raw.boolean(true);
+    let q = QueryPlan::capture(&raw, &[], &[truth])?;
+    with_query_telemetry(
+        QueryRun::Mutant,
+        move |e| output.borrow_mut().push(e.clone()),
+        || -> Test {
+            assert!(w6_structure::counterexample(&mut s, &mut b, no)?.is_some());
+            // A pre-solver query refusal must not copy the SAT query's gauges.
+            let mut exhausted = AttemptBudget::new(
+                Work {
+                    checker_work: 0,
+                    ..Work::UNLIMITED
+                },
+                u64::MAX,
+            );
+            assert!(matches!(
+                q.solve(&raw, &mut s, &mut exhausted),
+                Err(Error::Resource(Exhaustion::BudgetExceeded("checker_work")))
+            ));
+            b.cancellation().store(true, Ordering::Relaxed);
+            assert!(matches!(
+                q.solve(&raw, &mut s, &mut b),
+                Err(Error::Resource(Exhaustion::Cancelled))
+            ));
+            assert!(matches!(
+                w6_structure::counterexample(&mut s, &mut b, no),
+                Err(Error::Resource(Exhaustion::Cancelled))
+            ));
+            let mut no_nodes = AttemptBudget::new(
+                Work {
+                    expression_nodes: 0,
+                    ..Work::UNLIMITED
+                },
+                u64::MAX,
+            );
+            let condition = s.declare_bool("fresh");
+            assert!(matches!(
+                w6_structure::counterexample(&mut s, &mut no_nodes, condition),
+                Err(Error::Resource(Exhaustion::BudgetExceeded(
+                    "expression_nodes"
+                )))
+            ));
+            Ok(())
+        },
+    )?;
+    let events = events.borrow();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0].run, QueryRun::Mutant);
+    assert_eq!(events[0].site.kind, QueryKind::W6Structure);
+    assert_eq!(events[0].outcome, QueryOutcome::Sat);
+    assert_eq!(events[0].solver.as_ref(), Some(s.last_check_telemetry()));
+    assert_eq!(
+        events[1].outcome,
+        QueryOutcome::Exhausted(Exhaustion::BudgetExceeded("checker_work"))
+    );
+    assert_eq!(events[1].solver, None);
+    assert_eq!(events[1].work, Work::default());
+    assert_eq!(
+        events[2].outcome,
+        QueryOutcome::Exhausted(Exhaustion::Cancelled)
+    );
+    assert_eq!(events[2].solver, None);
+    assert_eq!(
+        events[3].outcome,
+        QueryOutcome::Exhausted(Exhaustion::Cancelled)
+    );
+    assert_eq!(
+        events[4].outcome,
+        QueryOutcome::Exhausted(Exhaustion::BudgetExceeded("expression_nodes"))
+    );
+    for event in &events[3..] {
+        assert_eq!(event.site.kind, QueryKind::W6Structure);
+        assert_eq!(event.original_roots, 1);
+        assert_eq!(event.solver, None);
+        assert_eq!(event.work, Work::default());
     }
     Ok(())
 }

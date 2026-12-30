@@ -1,11 +1,14 @@
 //! A deterministic stream transducer, closed over (state, byte). Cursor zero
 //! denotes the original snapshot; each consumption uses its next byte, never
 //! a later mutable RAM version or a producer-chosen alternative address.
+use crate::CheckedBitVector as Bits;
 use crate::error::Result;
 use crate::induction::{Environment, Procedure, Progress};
-use crate::machine::{concrete, mask, word_tag};
+use crate::machine::{Operation, word_tag};
 use crate::theorem_v2::{Evidence, Kernel};
 use crate::{DeclId, ExprId, Op, Ownership, Sort};
+use std::borrow::Cow;
+use std::num::NonZeroU16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Reference {
@@ -31,32 +34,30 @@ pub struct Consumption {
     pub next: ExprId,
 }
 
-impl Kernel<'_> {
-    /// A finite assignment is an inhabitation proof only after replaying
-    /// every reachable operator of the raw, pre-normalization predicate.
+impl<'a> Kernel<'a> {
+    /// Evaluate only the reachable, pre-normalization predicate. Literals
+    /// borrow the statement; computed values have metered backing storage.
     pub(crate) fn evaluate(
         &mut self,
         root: ExprId,
         assignment: &[(DeclId, ExprId)],
-    ) -> Result<u128> {
+    ) -> Result<Cow<'a, Bits>> {
         self.expr(root)?;
         let n = root.0 as usize + 1;
         let mut needed = self.budget.filled(n, false, self.at)?;
-        let mut values = self.budget.filled(n, 0u128, self.at)?;
+        let mut values: Vec<Option<Cow<'a, Bits>>> = self.budget.reserve(n, self.at)?;
         let mut slots = self
             .budget
             .filled(self.core.declarations.len(), None, self.at)?;
         self.budget.charge(assignment.len(), self.at)?;
         for &(d, x) in assignment {
             let index = d.0 as usize;
-            let value = if let Op::Bool(v) = self.expr(x)?.op {
-                u128::from(v)
-            } else {
-                self.literal(x)?
-            };
+            if !matches!(self.expr(x)?.op, Op::Bool(_)) {
+                self.literal(x)?;
+            }
             if index >= slots.len()
                 || self.expr(x)?.sort != self.core.declarations[index].sort
-                || slots[index].replace(value).is_some()
+                || slots[index].replace(x).is_some()
             {
                 return Err(self.at.invalid("duplicate or ill-typed assignment"));
             }
@@ -71,42 +72,73 @@ impl Kernel<'_> {
                 }
             }
         }
+        let at = self.at;
         for (i, e) in self.core.expressions[..n].iter().enumerate() {
             if !needed[i] {
+                values.push(None);
                 continue;
             }
-            let width = |s: Sort| match s {
-                Sort::Bool => Ok(1),
-                Sort::Bv(w) if w.get() <= 128 => Ok(w.get()),
+            let w = match e.sort {
+                Sort::Bool => 1,
+                Sort::Bv(w) if self.symbolic || w.get() <= 128 => w.get(),
                 Sort::Bv(_) | Sort::Array { .. } => {
-                    Err(self.at.invalid("unsupported evaluation sort"))
+                    return Err(at.invalid("unsupported evaluation sort"));
                 }
             };
-            let w = width(e.sort)?;
-            let child = |j: usize| values[e.args[j].0 as usize];
-            let arg_width = |j: usize| width(self.core.expressions[e.args[j].0 as usize].sort);
+            let get = |x: ExprId| values[x.0 as usize].as_deref().expect("reachable child");
+            let child = |j: usize| get(e.args[j]);
+            let boolean = |v: bool, b: &mut crate::CheckerBudget| -> Result<_> {
+                Ok(Cow::Owned(Bits::new(
+                    NonZeroU16::MIN,
+                    b.filled(1, u8::from(v), at)?,
+                )?))
+            };
             let value = match e.op {
-                Op::Var(d) => slots[d.0 as usize]
-                    .ok_or_else(|| self.at.invalid("unbound seed or reference variable"))?,
-                Op::Bits(_) => self.literal(ExprId(i as u32))?,
-                Op::Bool(b) => u128::from(b),
-                Op::Not => 1 - child(0),
-                Op::Xor => child(0) ^ child(1),
-                Op::Implies => (1 - child(0)) | child(1),
-                Op::And => u128::from(e.args.iter().all(|x| values[x.0 as usize] == 1)),
-                Op::Or => u128::from(e.args.iter().any(|x| values[x.0 as usize] == 1)),
-                Op::Ite => child(if child(0) == 1 { 1 } else { 2 }),
-                Op::Extract { low, .. } => child(0) >> low,
-                Op::Concat => (child(0) << arg_width(1)?) | child(1),
-                Op::ZeroExtend(_) => child(0),
-                Op::SignExtend(_) => {
-                    let shift = 128 - arg_width(0)?;
-                    (((child(0) << shift) as i128) >> shift) as u128
+                Op::Var(d) => {
+                    let x = slots[d.0 as usize]
+                        .ok_or_else(|| at.invalid("unbound seed or reference variable"))?;
+                    if let Op::Bool(v) = self.expr(x)?.op {
+                        boolean(v, self.budget)?
+                    } else {
+                        Cow::Borrowed(self.literal(x)?)
+                    }
+                }
+                Op::Bits(_) => Cow::Borrowed(self.literal(ExprId(i as u32))?),
+                Op::Bool(v) => boolean(v, self.budget)?,
+                Op::Not => boolean(child(0).little_endian() == [0], self.budget)?,
+                Op::Xor => boolean(child(0) != child(1), self.budget)?,
+                Op::Implies => boolean(
+                    child(0).little_endian() == [0] || child(1).little_endian() == [1],
+                    self.budget,
+                )?,
+                Op::And => boolean(
+                    e.args.iter().all(|&x| get(x).little_endian() == [1]),
+                    self.budget,
+                )?,
+                Op::Or => boolean(
+                    e.args.iter().any(|&x| get(x).little_endian() == [1]),
+                    self.budget,
+                )?,
+                Op::Ite => {
+                    let chosen = child(if child(0).little_endian() == [1] {
+                        1
+                    } else {
+                        2
+                    });
+                    let bytes = chosen.little_endian();
+                    self.budget.charge(bytes.len(), at)?;
+                    let mut copy = self.budget.reserve(bytes.len(), at)?;
+                    copy.extend_from_slice(bytes);
+                    Cow::Owned(Bits::new(chosen.width(), copy)?)
                 }
                 Op::Select | Op::Store | Op::ConstArray => {
-                    return Err(self.at.invalid("array-valued seed or monitor"));
+                    return Err(at.invalid("array-valued seed or monitor"));
                 }
-                Op::Eq
+                Op::Extract { .. }
+                | Op::ZeroExtend(_)
+                | Op::SignExtend(_)
+                | Op::Concat
+                | Op::Eq
                 | Op::BvNot
                 | Op::Neg
                 | Op::BvAnd
@@ -126,19 +158,43 @@ impl Kernel<'_> {
                 | Op::Ule
                 | Op::Slt
                 | Op::Sle => {
-                    let code = word_tag(&e.op).ok_or_else(|| self.at.invalid("unknown word op"))?;
-                    concrete(
-                        code,
-                        arg_width(0)?,
+                    let op = if let Op::Extract { low, .. } = e.op {
+                        Operation::Extract(low)
+                    } else if matches!(e.op, Op::ZeroExtend(_)) {
+                        Operation::ZeroExtend
+                    } else if matches!(e.op, Op::SignExtend(_)) {
+                        Operation::SignExtend
+                    } else {
+                        Operation::Word(
+                            word_tag(&e.op).ok_or_else(|| at.invalid("unknown word op"))?,
+                        )
+                    };
+                    Cow::Owned(crate::scalar::compute(
+                        op,
+                        w,
                         child(0),
-                        if e.args.len() > 1 { child(1) } else { 0 },
-                    )
-                    .ok_or_else(|| self.at.invalid("unsupported computation"))?
+                        child(e.args.len() - 1),
+                        self.budget,
+                        at,
+                    )?)
                 }
             };
-            values[i] = value & mask(w);
+            values.push(Some(value));
         }
-        Ok(values[n - 1])
+        Ok(values.pop().flatten().expect("reachable root"))
+    }
+
+    fn evaluates_to(
+        &mut self,
+        root: ExprId,
+        assignment: &[(DeclId, ExprId)],
+        expected: ExprId,
+    ) -> Result<bool> {
+        let value = self.evaluate(root, assignment)?;
+        let expected = self.literal(expected)?;
+        // Borrowing a literal avoids allocating it, not scanning its bytes.
+        self.budget.charge(value.little_endian().len(), self.at)?;
+        Ok(value.as_ref() == expected)
     }
 }
 
@@ -225,8 +281,7 @@ pub(crate) fn advance(
         let x = p.entry.memory[i];
         if !p.cells[i].read
             || k.width(step.next)? != k.width(point.state)?
-            || k.evaluate(r.step, &[(r.state, point.state), (r.byte, x)])?
-                != k.literal(step.next)?
+            || !k.evaluates_to(r.step, &[(r.state, point.state), (r.byte, x)], step.next)?
         {
             return Err(k.at.invalid("monitor step equation"));
         }
@@ -254,7 +309,7 @@ pub(crate) fn terminal(
         return k.equal(actual, point.state, proof, facts);
     }
     if proof != Evidence::Direct
-        || k.evaluate(r.observe, &[(r.state, point.state)])? != k.literal(actual)?
+        || !k.evaluates_to(r.observe, &[(r.state, point.state)], actual)?
     {
         return Err(k.at.invalid("monitor observation"));
     }
@@ -282,7 +337,8 @@ pub(crate) fn compose(k: &mut Kernel<'_>, a: &Procedure, b: &Procedure) -> Resul
         || a.domain != b.domain
         || a.original.abi != b.original.abi
         || a.original.context != b.original.context
-        || a.original.image != b.original.image
+        || a.original.image.is_some() != b.original.image.is_some()
+        || (!k.symbolic && a.original.image != b.original.image)
         || a.original.parameters != b.original.parameters
         || a.imports != b.imports
         || a.progress != b.progress

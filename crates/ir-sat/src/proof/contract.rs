@@ -3,7 +3,7 @@
 
 use super::{
     Clauses, ContextArena, Error, EvidenceKind, Goal, LiveExpr, Obligation, ObligationId,
-    ObligationPlan, Origin, QueryPlan, QueryPurpose, Universal, WitnessKind, Work,
+    ObligationPlan, Origin, QueryPlan, QueryPurpose, Universal, WitnessKind,
     check::Accounting,
     logic::{self, Candidate, DomainQuery},
     segment::boolean,
@@ -122,6 +122,13 @@ pub struct CheckedInhabitation {
     plan: ObligationPlan,
 }
 
+#[derive(Clone, Copy)]
+enum ContractQuery {
+    SeedWitness,
+    SeedImplication,
+    Coverage,
+}
+
 impl CheckedInhabitation {
     pub fn seed(&self) -> InhabitationSeed {
         self.seed
@@ -134,21 +141,21 @@ impl CheckedInhabitation {
         &mut self,
         s: &mut Solver,
         accounting: &mut Accounting<'_>,
-        kind: DomainQuery,
+        kind: ContractQuery,
         label: impl Into<String>,
         roots: &[Term],
     ) -> Result<Option<Model>, Error> {
         let context = self.plan.contexts.id(0)?;
         let id = ObligationId(context.arena, self.plan.obligations.len());
         let (purpose, evidence) = match kind {
-            DomainQuery::Inhabited => (
+            ContractQuery::SeedWitness => (
                 QueryPurpose::Witness {
                     kind: WitnessKind::Entry,
                     obligation: id,
                 },
                 EvidenceKind::Satisfiable,
             ),
-            DomainQuery::CoversRequested => (
+            ContractQuery::SeedImplication | ContractQuery::Coverage => (
                 QueryPurpose::RejectAny(Box::new([id])),
                 EvidenceKind::Solver,
             ),
@@ -164,6 +171,19 @@ impl CheckedInhabitation {
             evidence,
             assertion: LiveExpr::new(s, *roots.last().ok_or(Error::InvalidTerm)?),
             dependencies: Arc::default(),
+        });
+        super::telemetry::site(|| super::QuerySite {
+            kind: match kind {
+                ContractQuery::SeedWitness | ContractQuery::SeedImplication => {
+                    super::QueryKind::Seed
+                }
+                ContractQuery::Coverage => super::QueryKind::Coverage,
+            },
+            from: Some(Origin::Entry),
+            obligations: Box::new([id]),
+            goals: Box::new([(0, Goal::Coverage(0))]),
+            label: Some(self.plan.obligations[id.index()].label.clone()),
+            ..super::QuerySite::default()
         });
         match accounting {
             Accounting::SolverLifetime(budget) => Ok(budget.query(s, roots)?),
@@ -217,9 +237,8 @@ impl ContractPlan {
                     .sum::<usize>()
         };
         accounting.with_retained(bytes, |mut accounting| {
-            let start = s.len();
             if let Accounting::Attempt(attempt) = &mut accounting {
-                attempt.reserve_nodes(start, 0)?;
+                attempt.reserve_nodes(s.len(), 0)?;
             }
             let mut evidence = CheckedInhabitation {
                 seed: self.inhabitation,
@@ -229,15 +248,19 @@ impl ContractPlan {
                     queries: Vec::with_capacity(count),
                 },
             };
-            let result = self.discharge(s, &mut accounting, scope, proposal, &mut evidence);
-            if let Accounting::Attempt(attempt) = &mut accounting {
-                attempt.charge_batch(Work {
-                    expression_nodes: (s.len() - start) as u64,
-                    ..Work::default()
-                })?;
-                attempt.reserve_nodes(s.len(), 0)?;
-            }
-            let required = result?;
+            let discharge = |s: &mut Solver, accounting: &mut Accounting<'_>| {
+                self.discharge(s, accounting, scope, proposal, &mut evidence)
+            };
+            let required = match &mut accounting {
+                Accounting::SolverLifetime(_) => discharge(s, &mut accounting),
+                Accounting::Attempt(attempt) => {
+                    let result = attempt.with_node_batch(s, |s, attempt| {
+                        discharge(s, &mut Accounting::Attempt(attempt))
+                    })?;
+                    attempt.reserve_nodes(s.len(), 0)?;
+                    result
+                }
+            }?;
             debug_assert_eq!(evidence.plan.storage_bytes(), bytes());
             Ok((induct(s, accounting)?, required, evidence))
         })
@@ -260,9 +283,9 @@ impl ContractPlan {
             seed,
             |_| Ok(domain),
             |s, kind, roots| {
-                let label = match kind {
-                    DomainQuery::Inhabited => SEED_SAT,
-                    DomainQuery::CoversRequested => SEED_SCALAR,
+                let (kind, label) = match kind {
+                    DomainQuery::Inhabited => (ContractQuery::SeedWitness, SEED_SAT),
+                    DomainQuery::CoversRequested => (ContractQuery::SeedImplication, SEED_SCALAR),
                 };
                 evidence.query(s, accounting, kind, label, roots)
             },
@@ -285,7 +308,7 @@ impl ContractPlan {
                 .query(
                     s,
                     accounting,
-                    DomainQuery::CoversRequested,
+                    ContractQuery::SeedImplication,
                     label,
                     &[seed, bad],
                 )?
@@ -324,7 +347,7 @@ impl ContractPlan {
                 .query(
                     s,
                     accounting,
-                    DomainQuery::CoversRequested,
+                    ContractQuery::Coverage,
                     label,
                     &[domain, known, bad],
                 )?

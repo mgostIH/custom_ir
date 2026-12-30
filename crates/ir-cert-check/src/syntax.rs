@@ -197,18 +197,17 @@ impl<'a> TypedDag<'a> {
         if nodes.len() > budget.limits.max_expressions {
             return Err(at.exceeded("expression limit"));
         }
+        budget.charge(nodes.len(), at)?;
         let mut immutable = budget.reserve(nodes.len(), at)?;
         for (i, node) in nodes.iter().enumerate() {
             let at = ErrorLocation::record(Section::Expressions, i);
             node.sort.check_width(budget.limits.max_width, at)?;
-            if matches!(node.op, Op::And | Op::Or) {
-                if node.args.len() > budget.limits.max_work {
-                    return Err(at.exceeded("expression arity limit"));
-                }
-            } else if node.args.len() > 3 {
+            if !matches!(node.op, Op::And | Op::Or) && node.args.len() > 3 {
                 return Err(at.malformed("expression arity"));
             }
+            budget.charge(node.args.len(), at)?;
             let mut sorts = budget.reserve(node.args.len(), at)?;
+            let mut pure = true;
             for child in &node.args {
                 sorts.push(
                     nodes[..i]
@@ -216,15 +215,14 @@ impl<'a> TypedDag<'a> {
                         .ok_or_else(|| at.malformed("forward expression reference"))?
                         .sort,
                 );
+                pure &= immutable[child.0 as usize];
             }
             if !node.well_sorted(&sorts, declarations) {
                 return Err(at.malformed("ill-sorted expression or invalid arity"));
             }
-            let pure = if let Op::Var(d) = node.op {
-                declarations[d.0 as usize].ownership == Ownership::ImmutableFormal
-            } else {
-                node.args.iter().all(|id| immutable[id.0 as usize])
-            };
+            if let Op::Var(d) = node.op {
+                pure = declarations[d.0 as usize].ownership == Ownership::ImmutableFormal;
+            }
             immutable.push(pure);
         }
         Ok(Self {
