@@ -98,43 +98,27 @@ def _kernel_overflow_uid() -> int | None:
 
 
 def _ancestors_safe(candidate: Path, uid: int, overflow_uid: int | None) -> bool:
-    """Ensure every path component from `candidate` up to `/` resists directory swaps."""
-    # If the kernel's overflowuid equals our euid, ownership cannot be distinguished
-    # from unmapped foreign owners.
-    if overflow_uid is not None and uid == overflow_uid:
+    """Ensure every path component from `candidate` up to `/` is verifiably owned.
+
+    Fails closed when `/proc/sys/kernel/overflowuid` is unreadable, when `uid`
+    matches `overflow_uid`, or when any ancestor is a symlink, unmapped, or
+    group/other-writable without the sticky bit.
+    """
+    if overflow_uid is None or uid == overflow_uid:
         return False
-    # Check the leaf strictly: must be owned by root (0) or euid, non-symlink, and
-    # either owner-private (no group/other write) or sticky.
-    for depth, node in enumerate((candidate, *candidate.parents)):
+    for node in (candidate, *candidate.parents):
         if node.is_symlink() or not node.is_dir():
             return False
         try:
             st = os.lstat(node)
         except OSError:
             return False
-        is_leaf = depth == 0
         sticky = bool(st.st_mode & stat.S_ISVTX)
         owner_private = (st.st_mode & 0o022) == 0
-        if is_leaf:
-            if st.st_uid not in (0, uid):
-                return False
-            if not (owner_private or sticky):
-                return False
-        else:
-            # Ancestors must be non-writable by others unless sticky; reject unmapped
-            # owners except sticky system `/tmp` where unprivileged user namespaces map
-            # host root to overflowuid.
-            if not (owner_private or sticky):
-                return False
-            if st.st_uid not in (0, uid):
-                is_sticky_sys_tmp = (
-                    overflow_uid is not None
-                    and st.st_uid == overflow_uid
-                    and sticky
-                    and node in (Path("/tmp"), Path("/var/tmp"))
-                )
-                if not is_sticky_sys_tmp:
-                    return False
+        if st.st_uid not in (0, uid):
+            return False
+        if not (owner_private or sticky):
+            return False
     return True
 
 

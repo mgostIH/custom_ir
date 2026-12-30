@@ -14,7 +14,7 @@ import tempfile
 from typing import Any
 
 from .corpus import build_corpus
-from .runner import ALL_ARMS, run_blind_eval
+from .runner import ALL_ARMS, _ancestors_safe, _kernel_overflow_uid, run_blind_eval
 
 
 _CACHE_MARKER = ".blind_eval_cache_v1"
@@ -58,15 +58,16 @@ def main(argv: list[str] | None = None) -> int:
 
     out_root = args.out.resolve()
     out_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not _ancestors_safe(out_root, os.geteuid(), _kernel_overflow_uid()):
+        raise RuntimeError(f"refusing untrusted staging root {out_root}")
     cache_root = out_root / "caches"
     _safe_reset_cache_root(cache_root)
 
     corpus = build_corpus(out_root / "corpus")
-    # Create an exclusive staging parent for this run only; never adopt or delete
-    # any pre-existing directory under `out_root`.
+    # Create an exclusive 0o700 staging parent inside the validated `out_root`;
+    # `TemporaryDirectory` creates and removes only its own directory (no chmod race).
     with tempfile.TemporaryDirectory(prefix=".blind-snap-", dir=out_root) as snap_tmp:
         snap_root = Path(snap_tmp)
-        os.chmod(snap_root, 0o700)
         report = run_blind_eval(
             corpus,
             args.custom_ir.resolve(),
