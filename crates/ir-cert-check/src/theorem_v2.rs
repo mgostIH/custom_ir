@@ -55,6 +55,7 @@ pub enum Grade {
 #[derive(Debug)]
 pub struct Verified {
     grade: Grade,
+    symbolic_ram: bool,
     termination: Option<Progress>,
     budget: CheckerBudget,
 }
@@ -70,16 +71,22 @@ impl Verified {
         &self.budget
     }
     pub fn trusted_assumptions(&self) -> &'static [&'static str] {
-        match self.grade {
-            Grade::Mathematical => &[],
-            Grade::SuppliedIr => &["external verified original SSA", "flat byte RAM"],
-            Grade::LiftedIr => &[
+        const fn assumptions(ram: &'static str) -> [&'static str; 5] {
+            [
                 "external verified original SSA",
-                "flat byte RAM",
+                ram,
                 "image mapping and lossless lifting",
                 "fixed decoded instruction fetch",
                 "ABI and call/return linkage",
-            ],
+            ]
+        }
+        const FLAT: [&str; 5] = assumptions("flat byte RAM");
+        const ARRAY: [&str; 5] = assumptions("symbolic array RAM");
+        let trusted = if self.symbolic_ram { &ARRAY } else { &FLAT };
+        match self.grade {
+            Grade::Mathematical => &[],
+            Grade::SuppliedIr => &trusted[..2],
+            Grade::LiftedIr => trusted,
         }
     }
 }
@@ -330,6 +337,7 @@ pub(crate) fn check(
         return Err(at.invalid("missing procedure derivation"));
     }
     let mut grade = Grade::Mathematical;
+    let mut symbolic_ram = false;
     for (i, p) in subjects.iter().enumerate() {
         k.at = ErrorLocation::record(Section::Statement, i);
         if let Some(image) = &p.original.image {
@@ -352,6 +360,7 @@ pub(crate) fn check(
             grade = Grade::SuppliedIr;
         }
         k.contract = symbolic.as_ref().map(|s| &s.machines[i]);
+        symbolic_ram |= k.ram().is_some();
         crate::induction::check(&mut k, &subjects, &inductions, i)?;
     }
     if !k.faults.is_empty() {
@@ -421,6 +430,7 @@ pub(crate) fn check(
     )?;
     Ok(Verified {
         grade,
+        symbolic_ram,
         termination,
         budget,
     })

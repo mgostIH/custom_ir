@@ -1,7 +1,7 @@
 //! Path 1: reduce a raw VC before bit blasting. No optimized SMT term, SAT
 //! variable, model or theory unit is trusted by the standalone verifier.
 //! SAT of an abstraction is only a request for further read consistency.
-use super::{Error, ExprId, RawExprArena, RawKind, RawOp, RawSort};
+use super::{BvVal, Error, ExprId, RawExprArena, RawKind, RawOp, RawSort};
 use sat_smt::proof::{
     ArrayRead, BooleanProofMode, BooleanProofOutcome, CanonicalCnf, ElaborationLimits, LratProfile,
     ProofProfile, ProofQuery, ReadIndex, TheoryReductionEvidence, TheoryRule,
@@ -148,7 +148,7 @@ impl Statement {
         } else {
             None
         };
-        let mut builder = Bridge::new(self);
+        let mut builder = Bridge::new(self, ProofProfile::default().max_origin_nodes);
         builder.collect(lowered.as_ref().map(|(raw, theory)| (raw, *theory)))?;
         if let Some((raw, hints)) = lowered {
             builder.translate(&raw, hints)?;
@@ -179,6 +179,7 @@ struct Bridge {
     next: usize,
     witnesses: Vec<Witness>,
     indices: HashMap<ExprId, ExprId>,
+    max_reads: usize,
     reads: BTreeMap<(ExprId, ExprId), ExprId>,
     pending: VecDeque<Read>,
     demands: Vec<Demand>,
@@ -189,7 +190,7 @@ struct Bridge {
 }
 
 impl Bridge {
-    fn new(statement: Statement) -> Self {
+    fn new(statement: Statement, max_reads: usize) -> Self {
         let names = statement
             .arena
             .nodes()
@@ -210,6 +211,7 @@ impl Bridge {
             next: 0,
             witnesses: vec![],
             indices: HashMap::new(),
+            max_reads,
             reads: BTreeMap::new(),
             pending: VecDeque::new(),
             demands: vec![],
@@ -243,6 +245,11 @@ impl Bridge {
     fn read(&mut self, array: ExprId, index: ExprId) -> Result<ExprId, Error> {
         if let Some(&id) = self.reads.get(&(array, index)) {
             return Ok(id);
+        }
+        // Every source of reads, including the initial store-chain walk,
+        // pays before allocating a Select or enlarging the pending queue.
+        if self.reads.len() >= self.max_reads {
+            return Err(Error::Unsupported("array demand limit".into()));
         }
         let term = self.apply(RawOp::Select, &[array, index])?;
         self.reads.insert((array, index), term);
@@ -342,7 +349,7 @@ impl Bridge {
         }
         // Observe changed keys at the equality endpoint, not merely at
         // the inner store that wrote them. Do not mix unrelated chains.
-        for endpoint in equality_arrays {
+        for &endpoint in &equality_arrays {
             let mut work = vec![endpoint];
             let mut seen = HashSet::new();
             while let Some(array) = work.pop() {
@@ -361,10 +368,22 @@ impl Bridge {
         }
         let mut previous = HashMap::new();
         let mut multiple = HashSet::new();
-        while let Some(read @ Read { array, index, term }) = self.pending.pop_front() {
-            if self.reads.len() > ProofProfile::default().max_origin_nodes {
-                return Err(Error::Unsupported("array demand limit".into()));
-            }
+        loop {
+            let Some(read @ Read { array, index, term }) = self.pending.pop_front() else {
+                // All natural keys have propagated. One zero probe per
+                // unobserved positive component suffices to expose unequal
+                // defaults, without instantiating unrelated index pairs.
+                let Some(&endpoint) = equality_arrays.first() else {
+                    break;
+                };
+                let RawSort::Array { index, .. } = self.statement.arena.sort(endpoint)? else {
+                    return Err(Error::InvalidTerm);
+                };
+                let zero = self.statement.arena.bv(BvVal::zero(index.get().into()));
+                self.read(endpoint, zero)?;
+                continue;
+            };
+            equality_arrays.remove(&array);
             if let Some(edges) = incident.get(&array) {
                 for &(eq, other) in edges {
                     self.read(other, index)?;
@@ -600,5 +619,43 @@ impl Bridge {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU16;
+
+    #[test]
+    fn prefix_equalities_stop_before_allocating_the_next_select() -> Result<(), Error> {
+        let mut raw = RawExprArena::new();
+        let byte = NonZeroU16::new(8).expect("byte");
+        let sort = RawSort::Array {
+            index: byte.try_into()?,
+            value: byte,
+        };
+        let initial = raw.declare("ram", sort).expr();
+        let mut array = initial;
+        let mut vc = raw.boolean(true);
+        // Every store prefix is an equality endpoint. The initial walk
+        // alone would enqueue 1+...+8 reads before reaching the drain.
+        for n in 0..8 {
+            let key = raw.bv(BvVal::from_u64(n, 8));
+            array = raw.apply(RawOp::Store, &[array, key, key])?;
+            let eq = raw.apply(RawOp::Eq, &[array, initial])?;
+            vc = raw.apply(RawOp::And, &[vc, eq])?;
+        }
+        let statement = Statement::refutation(raw, vc, LratProfile::RupOnly)?;
+        let mut bridge = Bridge::new(statement, 6);
+        assert!(
+            matches!(bridge.collect(None), Err(Error::Unsupported(reason)) if reason == "array demand limit")
+        );
+        assert_eq!(bridge.statement.arena.nodes().len(), bridge.prefix + 6);
+        assert_eq!(bridge.reads.len(), 6);
+        assert_eq!(bridge.pending.len(), 6);
+        let (&(array, index), &term) = bridge.reads.first_key_value().expect("prior demand");
+        assert_eq!(bridge.read(array, index)?, term, "memo hit at the cap");
+        Ok(())
     }
 }

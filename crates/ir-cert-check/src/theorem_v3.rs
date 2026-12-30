@@ -9,7 +9,9 @@ use crate::{
 };
 pub use theorem_v2::{Evidence, Goal, Grade, Problem, Verified};
 
-pub const PROFILE: &str = "custom-ir-symbolic-theorem-cert-v3";
+/// Revision 2 adds statement-bound machine contracts and proof-only safety
+/// obligations. The original v3 packet had neither table.
+pub const PROFILE: &str = "custom-ir-symbolic-theorem-cert-v3r2";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Artifact {
@@ -18,7 +20,8 @@ pub struct Artifact {
     pub image_namespaces: Vec<u32>,
     /// Independently supplied layout and host stream, one per subject.
     pub machines: Vec<MachineContract>,
-    /// Proof-only, in subject/phase/instruction order.
+    /// Proof-only, in subject order. Each nonliteral layout has one entry
+    /// proof followed by the transfers in phase/instruction order.
     pub faults: Vec<FaultProof>,
     pub lrat_profile: LratProfile,
     /// Auxiliary definitions are root-scoped. Locals and Skolem witnesses

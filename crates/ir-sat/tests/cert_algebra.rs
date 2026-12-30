@@ -501,7 +501,7 @@ fn affine_equation(q: &ProofQuery, proof: &AffineEqualityEvidence) -> [Vec<u8>; 
     statement.id(eq.args[0]);
     statement.id(eq.args[1]);
     statement.count(0);
-    let mut packet = Wire(b"custom-ir-symbolic-theorem-cert-v3".to_vec());
+    let mut packet = Wire(b"custom-ir-symbolic-theorem-cert-v3r2".to_vec());
     packet.count(statement.0.len());
     packet.0.extend_from_slice(&statement.0);
     packet.section(0, |_| {});

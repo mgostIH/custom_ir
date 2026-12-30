@@ -10,6 +10,12 @@ fn bv(width: u16) -> Sort {
     Sort::Bv(NonZeroU16::new(width).expect("nonzero operation width"))
 }
 
+pub(super) fn carry_width(width: u16, at: ErrorLocation) -> Result<u16> {
+    width
+        .checked_add(1)
+        .ok_or_else(|| at.invalid("carry width overflow"))
+}
+
 pub(super) fn ram_sort() -> Sort {
     Sort::Array {
         index: NonZeroU16::new(64).expect("index"),
@@ -34,6 +40,16 @@ impl Expansion {
         budget: &mut CheckerBudget,
     ) -> Result<Self> {
         Builder::new(dag.nodes, budget, ErrorLocation::new(Section::Statement)).scalar(op, args)
+    }
+
+    /// The entry obligation for a nonliteral layout. No transfer, address
+    /// permissions, phase facts or memory contents enter this proposition.
+    pub fn layout(
+        dag: &TypedDag<'_>,
+        slices: &[Slice],
+        budget: &mut CheckerBudget,
+    ) -> Result<Self> {
+        Builder::new(dag.nodes, budget, ErrorLocation::new(Section::Statement)).layout(slices)
     }
 
     pub fn transfer(
@@ -222,9 +238,7 @@ impl<'a> Builder<'a> {
         let w = self.width(*args.first().ok_or_else(invalid)?)?;
         let value = match (op, args) {
             (AddCarry | SubBorrow, &[a, b, c]) if self.width(b)? == w && self.width(c)? == 1 => {
-                let wide = w
-                    .checked_add(1)
-                    .ok_or_else(|| self.at.invalid("carry width overflow"))?;
+                let wide = carry_width(w, self.at)?;
                 let x = self.zext(a, w, wide)?;
                 let y = self.zext(b, w, wide)?;
                 let ci = self.zext(c, 1, wide)?;
@@ -367,6 +381,29 @@ impl<'a> Builder<'a> {
         })
     }
 
+    fn slice_span(&mut self, slice: &Slice, zero: ExprId, one: ExprId) -> Result<Span> {
+        let w = self.width(slice.length)?;
+        if self.width(slice.base)? != 64 || !matches!(w, 64 | 65) {
+            return Err(self.at.invalid("symbolic slice width"));
+        }
+        let len = self.zext(slice.length, w, 66)?;
+        self.span(slice.base, len, zero, one)
+    }
+
+    pub(super) fn layout(mut self, slices: &[Slice]) -> Result<Expansion> {
+        let (first, rest) = slices
+            .split_first()
+            .ok_or_else(|| self.at.invalid("empty layout proof"))?;
+        let zero = self.number(66, 0)?;
+        let one = self.number(66, 1)?;
+        let mut valid = self.slice_span(first, zero, one)?.valid;
+        for slice in rest {
+            let next = self.slice_span(slice, zero, one)?.valid;
+            valid = self.emit(Sort::Bool, Op::And, &[valid, next])?;
+        }
+        self.finish(&[], Some(valid))
+    }
+
     fn covered(&mut self, spans: &[Span], start: ExprId, end: ExprId) -> Result<ExprId> {
         let mut allowed = self.emit(Sort::Bool, Op::Bool(false), &[])?;
         for s in spans {
@@ -387,7 +424,8 @@ impl<'a> Builder<'a> {
         coverage: Coverage,
     ) -> Result<Expansion> {
         let bytes = access.width / 8;
-        if !matches!(args.len(), 1 | 2)
+        if coverage == Coverage::Layout
+            || !matches!(args.len(), 1 | 2)
             || self.sort(ram)? != ram_sort()
             || self.width(args[0])? != 64
             || bytes == 0
@@ -410,11 +448,7 @@ impl<'a> Builder<'a> {
         let mut safe = self.emit(Sort::Bool, Op::And, &[aligned, occupied.valid])?;
         let mut spans = self.budget.reserve(slices.len(), self.at)?;
         for s in slices {
-            if self.width(s.base)? != 64 || !matches!(self.width(s.length)?, 64 | 65) {
-                return Err(self.at.invalid("symbolic slice width"));
-            }
-            let len = self.zext(s.length, self.width(s.length)?, 66)?;
-            let span = self.span(s.base, len, zero, one)?;
+            let span = self.slice_span(s, zero, one)?;
             safe = self.emit(Sort::Bool, Op::And, &[safe, span.valid])?;
             if if store.is_some() { s.write } else { s.read } {
                 spans.push(span);

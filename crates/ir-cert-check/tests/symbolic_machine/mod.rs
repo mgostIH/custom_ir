@@ -116,6 +116,49 @@ fn invalid(t: &theorem_v3::Artifact) {
 }
 
 #[test]
+fn literal_carry_and_borrow_require_a_representable_extra_bit() {
+    for op in [Operation::AddCarry, Operation::SubBorrow] {
+        for w in [u16::MAX - 1, u16::MAX] {
+            let mut a = raw();
+            let zero = word(&mut a, w, vec![0; usize::from(w).div_ceil(8)]);
+            let flag = bits(&mut a, 1, 0);
+            let code = Instruction {
+                op,
+                args: vec![Imm(zero), Imm(zero), Imm(flag)],
+                results: vec![bind(0, w), bind(1, 1), bind(2, 1)],
+            };
+            let mut p = procedure(
+                vec![block(
+                    vec![code],
+                    Terminator::Return(vec![V(0), V(1), V(2)]),
+                )],
+                Environment::default(),
+            );
+            p.original.returns = vec![w, 1, 1];
+            p.post_return = vec![zero, flag, flag];
+            let mut ph = phase(
+                0,
+                Environment::default(),
+                flag,
+                &[Some(zero)],
+                vec![exit(3)],
+            );
+            ph.instructions[0].results.extend([flag, flag]);
+            add(&mut a, p, vec![ph]);
+            let result = verify_v3(&v3(a, &[0]));
+            if w == u16::MAX {
+                assert_eq!(
+                    result.expect_err("cannot widen").reason,
+                    "carry width overflow"
+                );
+            } else {
+                result.expect("last representable carry width");
+            }
+        }
+    }
+}
+
+#[test]
 fn adc_sbb_select_and_balanced_popcount_keep_every_bit() {
     for w in [129u16, 256, 512] {
         let size = usize::from(w).div_ceil(8);
@@ -271,6 +314,87 @@ fn byte_selection_is_not_pshufb_and_lane_order_is_observable() {
 }
 
 #[test]
+fn machine_and_fault_tables_have_a_distinct_wire_revision() {
+    let mut a = raw();
+    let x = bits(&mut a, 8, 0);
+    a.problem.goal = Goal::Equation { left: x, right: x };
+    a.equation = Some(proof(&mut a, x, x, Rule::Refl));
+    let t = v3(a, &[]);
+    let packet = symbolic::encode(&t).expect("revision 2");
+    let payload = packet
+        .strip_prefix(b"custom-ir-symbolic-theorem-cert-v3r2")
+        .expect("versioned packet");
+    verify_v3(&t).expect("revision 2 round trip");
+
+    let old = b"custom-ir-symbolic-theorem-cert-v3";
+    let mut legacy = old.to_vec();
+    legacy.extend_from_slice(payload);
+    let reject_old = |bytes: &[u8]| {
+        let err = symbolic::decode(bytes, &mut CheckerBudget::new(CheckerLimits::default()))
+            .expect_err("old profile");
+        assert_eq!(
+            (err.kind, err.location.section),
+            (ErrorKind::Malformed, Section::Header)
+        );
+    };
+    reject_old(&legacy); // retagged new tables
+    // Restore the R102 equation layout: a one-byte statement length,
+    // no machine count, and no fault count before inductions and Some(0).
+    let n = usize::from(payload[0]);
+    assert!(n < 128);
+    assert_eq!(legacy.remove(old.len() + n), 0);
+    legacy[old.len()] -= 1;
+    assert_eq!(legacy.remove(legacy.len() - 4), 0);
+    reject_old(&legacy);
+}
+
+fn append_response(t: &mut theorem_v3::Artifact, subject: usize, byte: u8) {
+    let x = bits(&mut t.theorem, 8, byte.into());
+    t.machines[subject].responses.push((7, x));
+    let code = &mut t.theorem.problem.subjects[subject].original.blocks[0].instructions;
+    let trace = &mut t.theorem.inductions[subject].phases[0].instructions;
+    code.push(instr(
+        Operation::ReadInput {
+            id: 7,
+            kind: InputKind::Host,
+        },
+        &[],
+        Some(bind(100, 8)),
+    ));
+    trace.push(InstructionDerivation {
+        ordinal: trace.len() as u32,
+        results: vec![x],
+        access: vec![],
+    });
+}
+
+#[test]
+fn host_streams_cannot_reopen_across_calls_or_monitor_simulations() {
+    let calls = v3(calls(1, false), &[3, 3]);
+    verify_v3(&calls).expect("ordinary ABI call");
+    for subject in [0, 1] {
+        let mut t = calls.clone();
+        append_response(&mut t, subject, 42);
+        assert_eq!(
+            verify_v3(&t).expect_err("callee or caller stream").reason,
+            "host responses require a standalone procedure"
+        );
+    }
+    let mut t = v3(scalar_and_packed_simulation(), &[10, 11]);
+    verify_v3(&t).expect("ordinary simulation");
+    append_response(&mut t, 1, 7);
+    assert_eq!(
+        verify_v3(&t).expect_err("one-sided stream").reason,
+        "host responses require a standalone procedure"
+    );
+    append_response(&mut t, 0, 8);
+    assert_eq!(
+        verify_v3(&t).expect_err("uncoupled responses").reason,
+        "host responses require a standalone procedure"
+    );
+}
+
+#[test]
 fn read_input_is_a_dynamic_event_not_an_id_lookup() {
     let mut a = raw();
     let (_, x) = var(&mut a, 256, Ownership::ImmutableFormal);
@@ -387,6 +511,142 @@ fn transfer(
             evidence: Evidence::Direct,
         },
     )
+}
+
+fn layout(a: &mut Artifact, slices: &[Slice]) -> FaultProof {
+    let built = Expansion::layout(
+        &dag(a),
+        slices,
+        &mut CheckerBudget::new(CheckerLimits::default()),
+    )
+    .expect("entry layout");
+    a.problem.expressions.extend(built.nodes);
+    FaultProof {
+        safe: built.safe.expect("geometry predicate"),
+        coverage: Coverage::Layout,
+        evidence: Evidence::Direct,
+    }
+}
+
+fn no_access(a: &mut Artifact, ram: ExprId, measure: ExprId) {
+    let entry = Environment {
+        memory: vec![ram],
+        ..Environment::default()
+    };
+    let p = procedure(
+        vec![block(vec![], Terminator::Return(vec![]))],
+        entry.clone(),
+    );
+    add(a, p, vec![phase(0, entry, measure, &[], vec![exit(0)])]);
+}
+
+#[test]
+fn entry_requires_canonical_nonwrapping_slices_even_without_transfers() {
+    let hole = 1u64 << 47;
+    let max = u64::MAX;
+    for (start, len, valid) in [
+        (max, 0u128, true),
+        (max, 1, true),
+        (max - 1, 2, true),
+        (max, 2, false),
+        (hole, 0, false),
+        (hole - 1, 2, false),
+        (0, u128::from(max), false),
+        (0, 1u128 << 64, false),
+        (1, (1u128 << 64) + 1, false),
+    ] {
+        let mut a = raw();
+        let (_, ram) = ram_var(&mut a);
+        let base = bits(&mut a, 64, start.into());
+        let length = bits(&mut a, 65, len);
+        no_access(&mut a, ram, base);
+        let mut t = v3(a, &[0]);
+        t.machines[0].ram = Some(Ram {
+            slices: vec![Slice {
+                base,
+                length,
+                read: false,
+                write: false,
+            }],
+            post: None,
+        });
+        if valid {
+            for lifted in [false, true] {
+                if lifted {
+                    lift(&mut t.theorem);
+                }
+                let checked = verify_v3(&t).expect("canonical slice");
+                assert!(
+                    checked
+                        .trusted_assumptions()
+                        .contains(&"symbolic array RAM")
+                );
+                assert!(!checked.trusted_assumptions().contains(&"flat byte RAM"));
+            }
+        } else {
+            assert_eq!(
+                verify_v3(&t).expect_err("invalid entry geometry").reason,
+                "invalid RAM slice geometry"
+            );
+        }
+    }
+    let mut finite = raw();
+    let z = bits(&mut finite, 1, 0);
+    let p = procedure(
+        vec![block(vec![], Terminator::Return(vec![]))],
+        Environment::default(),
+    );
+    add(
+        &mut finite,
+        p,
+        vec![phase(0, Environment::default(), z, &[], vec![exit(0)])],
+    );
+    assert!(
+        accept(&finite)
+            .trusted_assumptions()
+            .contains(&"flat byte RAM")
+    );
+    assert!(
+        verify_v3(&v3(finite, &[0]))
+            .expect("finite layout in v3")
+            .trusted_assumptions()
+            .contains(&"flat byte RAM")
+    );
+}
+
+#[test]
+fn open_entry_layout_requires_universal_evidence_not_a_good_seed() {
+    let mut a = raw();
+    let (_, ram) = ram_var(&mut a);
+    let (d, base) = var(&mut a, 64, Ownership::ImmutableFormal);
+    let length = bits(&mut a, 64, 0);
+    let allowed = bits(&mut a, 64, 8);
+    let forbidden = bits(&mut a, 64, 1 << 47);
+    let slices = vec![Slice {
+        base,
+        length,
+        read: true,
+        write: true,
+    }];
+    let proof = layout(&mut a, &slices);
+    no_access(&mut a, ram, base);
+    a.problem.subjects[0].domain = Some(proof.safe);
+    a.inductions[0].seed.push((d, allowed));
+    let mut t = v3(a, &[0]);
+    t.machines[0].ram = Some(Ram { slices, post: None });
+    t.faults.push(proof);
+    verify_v3(&t).expect("entry domain proves canonical empty slice");
+    t.theorem.inductions[0].seed[0].1 = forbidden;
+    invalid(&t);
+    t.theorem.inductions[0].seed[0].1 = allowed;
+    t.faults.clear();
+    invalid(&t);
+    t.faults.push(proof);
+    let tautology = expr(&mut t.theorem, Sort::Bool, Op::Eq, &[base, base]);
+    t.theorem.problem.subjects[0].domain = Some(tautology);
+    invalid(&t);
+    t.faults[0].safe = tautology;
+    invalid(&t);
 }
 
 fn memory_case(
@@ -656,7 +916,9 @@ fn symbolic_addresses_require_fault_proofs_separate_from_array_value() {
     };
     let (store, mut write) = transfer(&mut a, op, ram, &[i, value], &slices, Coverage::Single);
     let (read, mut load) = transfer(&mut a, op, store, &[j], &slices, Coverage::Union);
-    let domain = expr(&mut a, Sort::Bool, Op::And, &[write.safe, load.safe]);
+    let mut entry_proof = layout(&mut a, &slices);
+    let transfers = expr(&mut a, Sort::Bool, Op::And, &[write.safe, load.safe]);
+    let domain = expr(&mut a, Sort::Bool, Op::And, &[entry_proof.safe, transfers]);
     let yes = expr(&mut a, Sort::Bool, Op::Bool(true), &[]);
     let ctx = ContextId(1);
     a.contexts.push(ContextNode::Assume {
@@ -665,16 +927,19 @@ fn symbolic_addresses_require_fault_proofs_separate_from_array_value() {
     });
     for (lhs, rule) in [
         (domain, Rule::Assumption(ctx)),
-        (write.safe, Rule::AndElim(ProofId(0))),
-        (load.safe, Rule::AndElim(ProofId(0))),
+        (transfers, Rule::AndElim(ProofId(0))),
+        (entry_proof.safe, Rule::AndElim(ProofId(0))),
+        (write.safe, Rule::AndElim(ProofId(1))),
+        (load.safe, Rule::AndElim(ProofId(1))),
     ] {
         a.proofs.push(ProofNode {
             conclusion: Judgment::TermEq { ctx, lhs, rhs: yes },
             rule,
         });
     }
-    write.evidence = Evidence::Core(ProofId(1));
-    load.evidence = Evidence::Core(ProofId(2));
+    entry_proof.evidence = Evidence::Core(ProofId(2));
+    write.evidence = Evidence::Core(ProofId(3));
+    load.evidence = Evidence::Core(ProofId(4));
     let key = a.problem.expressions[store.0 as usize].args[1];
     let data = a.problem.expressions[store.0 as usize].args[2];
     let index = a.problem.expressions[read.0 as usize].args[1];
@@ -719,11 +984,17 @@ fn symbolic_addresses_require_fault_proofs_separate_from_array_value() {
     a.inductions[0].seed = vec![(di, length), (dj, length)];
     let mut t = v3(a, &[0]);
     t.machines[0].ram = Some(Ram { slices, post: None });
-    t.faults = vec![write, load];
+    t.faults = vec![entry_proof, write, load];
     verify_v3(&t).expect("symbolic RAM hit and miss");
-    t.faults[0].evidence = Evidence::Core(value_proof);
+    t.faults[0].evidence = write.evidence;
     invalid(&t);
-    t.faults[0] = write;
+    t.faults[0] = entry_proof;
+    t.faults[1].coverage = Coverage::Layout;
+    invalid(&t);
+    t.faults[1] = write;
+    t.faults[1].evidence = Evidence::Core(value_proof);
+    invalid(&t);
+    t.faults[1] = write;
     t.theorem.inductions[0].phases[0].outgoing[0].conclusion =
         Conclusion::Exit(vec![load.evidence]);
     invalid(&t);

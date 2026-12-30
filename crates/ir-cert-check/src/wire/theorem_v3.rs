@@ -1,5 +1,6 @@
-//! v3: profile, framed expected statement (LRAT policy, image namespaces,
-//! original problem), disjoint proof declarations, extension and derivation.
+//! v3r2: profile, framed expected statement (LRAT policy, image namespaces,
+//! original problem, machines), proof declarations, extension, core proof,
+//! entry/transfer safety obligations and derivation.
 use super::theorem_v2::{self, Field};
 use super::{Bounds, Reader, Writer};
 use crate::error::{ErrorLocation, Result};
@@ -56,17 +57,22 @@ impl Field for Slice {
 
 impl Field for FaultProof {
     fn put(&self, w: &mut Writer) -> Result<()> {
-        (self.coverage == Coverage::Union).put(w)?;
+        w.0.push(match self.coverage {
+            Coverage::Single => 0,
+            Coverage::Union => 1,
+            Coverage::Layout => 2,
+        });
         self.safe.put(w)?;
         self.evidence.put(w)
     }
 
     fn get(r: &mut Reader<'_>, b: &mut CheckerBudget) -> Result<Self> {
         Ok(Self {
-            coverage: if bool::get(r, b)? {
-                Coverage::Union
-            } else {
-                Coverage::Single
+            coverage: match r.byte()? {
+                0 => Coverage::Single,
+                1 => Coverage::Union,
+                2 => Coverage::Layout,
+                _ => return Err(r.at().malformed("unknown RAM safety obligation")),
             },
             safe: r.expr()?,
             evidence: crate::theorem_v3::Evidence::get(r, b)?,
@@ -136,7 +142,7 @@ pub(crate) fn packet(
         bounds: Bounds::default(),
     };
     if r.take(PROFILE.len())? != PROFILE.as_bytes() {
-        return Err(at.malformed("not a symbolic theorem-v3 proof"));
+        return Err(at.malformed("not a symbolic theorem-v3r2 proof"));
     }
     let n = r.count(1)?;
     let body = r.take(n)?;

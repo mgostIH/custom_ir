@@ -949,6 +949,44 @@ fn path1_refines_only_colliding_reads_and_never_promotes_a_sat_residual() -> Res
 }
 
 #[test]
+fn path1_refutes_unobserved_positive_constant_array_equalities() -> Result<(), Error> {
+    let checker = checker();
+    for width in [1, 17, 64] {
+        let mut raw = RawExprArena::new();
+        let RawSort::Array { index, .. } = array(width)? else {
+            unreachable!()
+        };
+        let zero = raw.bv(BvVal::zero(8));
+        let one = raw.bv(BvVal::from_u64(1, 8));
+        let a = raw.apply(RawOp::ConstArray(index), &[zero])?;
+        let b = raw.apply(RawOp::ConstArray(index), &[one])?;
+        let vc = raw.apply(RawOp::Eq, &[a, b])?;
+        let statement = Statement::refutation(raw, vc, LratProfile::RupOnly)?;
+        let expected = statement.expected();
+        let proof = statement.prove(None)?;
+        assert!(proof.witnesses.is_empty());
+        assert_eq!(
+            proof
+                .lemmas
+                .iter()
+                .filter(|l| l.rule == ArrayRule::EqInstantiation)
+                .count(),
+            1
+        );
+        assert_eq!(
+            proof
+                .lemmas
+                .iter()
+                .filter(|l| l.rule == ArrayRule::Constant)
+                .count(),
+            2
+        );
+        checker.verify_frames(&expected, &proof.encode(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn path1_positive_equality_observes_inner_store_at_the_final_array() -> Result<(), Error> {
     let checker = checker();
     let mut raw = RawExprArena::new();

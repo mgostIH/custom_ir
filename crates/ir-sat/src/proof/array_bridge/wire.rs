@@ -3,7 +3,7 @@
 use super::*;
 use crate::proof::export_v2::Wire;
 
-const PROFILE: &[u8] = b"custom-ir-symbolic-theorem-cert-v3";
+const PROFILE: &[u8] = b"custom-ir-symbolic-theorem-cert-v3r2";
 
 struct Tables {
     declarations: HashMap<ExprId, u32>,

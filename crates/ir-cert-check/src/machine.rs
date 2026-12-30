@@ -26,9 +26,9 @@ pub struct Slice {
     pub write: bool,
 }
 
-/// Explicit host coupling: an ordered stream of (input ID, response).
-/// Subjects share a response only by naming the same immutable input term.
-/// Undefined values are not in this stream.
+/// An ordered stream of (input ID, immutable response), excluding undefined
+/// values. Only standalone procedures can consume a stream: call summaries
+/// do not thread a cursor and `Goal::Simulation` does not couple host events.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MachineContract {
     pub ram: Option<Ram>,
@@ -47,6 +47,9 @@ pub enum Coverage {
     Single,
     /// Exact permitted union, one obligation per address lane.
     Union,
+    /// Entry geometry, before any transfers. Required exactly when at least
+    /// one slice base or length is not a literal.
+    Layout,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -376,6 +379,20 @@ impl<'a> Kernel<'a> {
         let Some(contract) = self.contract else {
             return Ok(());
         };
+        if !contract.responses.is_empty() {
+            self.budget.charge(p.original.blocks.len(), self.at)?;
+            if p.original.abi.is_some()
+                || p.reference.is_some()
+                || p.original
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b.term, Terminator::Call { .. }))
+            {
+                return Err(self
+                    .at
+                    .invalid("host responses require a standalone procedure"));
+            }
+        }
         self.budget.charge(contract.responses.len(), self.at)?;
         for &(_, x) in &contract.responses {
             self.input(x)?;
@@ -389,20 +406,74 @@ impl<'a> Kernel<'a> {
             {
                 return Err(self.at.invalid("mixed finite and array RAM contracts"));
             }
-            self.budget.charge(ram.slices.len(), self.at)?;
-            for slice in &ram.slices {
-                self.input(slice.base)?;
-                self.input(slice.length)?;
-                if self.width(slice.base)? != 64 || !matches!(self.width(slice.length)?, 64 | 65) {
-                    return Err(self.at.invalid("RAM slice width"));
-                }
-            }
+            self.check_layout(&ram.slices, p.domain)?;
             if let Some(post) = ram.post {
                 self.input(post)?;
                 self.check_ram(post)?;
             }
         }
         Ok(())
+    }
+
+    fn check_layout(&mut self, slices: &[Slice], domain: Option<ExprId>) -> Result<()> {
+        self.budget.charge(slices.len(), self.at)?;
+        let mut symbolic = false;
+        for &Slice { base, length, .. } in slices {
+            self.input(base)?;
+            self.input(length)?;
+            if self.width(base)? != 64 || !matches!(self.width(length)?, 64 | 65) {
+                return Err(self.at.invalid("RAM slice width"));
+            }
+            let (Op::Bits(_), Op::Bits(len)) = (&self.expr(base)?.op, &self.expr(length)?.op)
+            else {
+                symbolic = true;
+                continue;
+            };
+            // A length >= 2^64 cannot fit in one canonical half. For an
+            // empty slice the base itself still has to be canonical.
+            let start = self.number(base, 64)?;
+            let bytes = len.little_endian();
+            let mut low = [0; 8];
+            low.copy_from_slice(&bytes[..8]);
+            let delta = u64::from_le_bytes(low).saturating_sub(1);
+            if bytes.get(8).is_some_and(|&high| high != 0)
+                || !canonical(start)
+                || start
+                    .checked_add(delta)
+                    .is_none_or(|end| start >> 47 != end >> 47)
+            {
+                return Err(self.at.invalid("invalid RAM slice geometry"));
+            }
+        }
+        if symbolic {
+            // The seed establishes inhabitation only, not universal safety.
+            // Neither phase invariants nor facts learned later are in scope.
+            let Some((proof, rest)) = self.faults.split_first() else {
+                return Err(self.at.invalid("missing RAM layout proof"));
+            };
+            if proof.coverage != Coverage::Layout {
+                return Err(self
+                    .at
+                    .invalid("expected RAM layout proof before transfers"));
+            }
+            self.faults = rest;
+            let built = expansion::Builder::new(&self.core.expressions, self.budget, self.at)
+                .layout(slices)?;
+            built.check(self, &[], Some(proof.safe))?;
+            self.check_safety(*proof, domain.as_slice())?;
+        }
+        Ok(())
+    }
+
+    fn check_safety(&mut self, proof: FaultProof, facts: &[ExprId]) -> Result<()> {
+        if proof.evidence == Evidence::Direct && !facts.contains(&proof.safe) {
+            if self.evaluate(proof.safe, &[])?.little_endian() != [1] {
+                return Err(self.at.invalid("false RAM safety obligation"));
+            }
+            Ok(())
+        } else {
+            self.establish(proof.safe, proof.evidence, facts)
+        }
     }
 
     // A phase is a universally quantified step. Each choice is disjoint from
@@ -562,6 +633,7 @@ impl<'a> Kernel<'a> {
             {
                 return Ok(false);
             }
+            expansion::carry_width(w, self.at)?;
             let (a, b, c) = (val(0)?, val(1)?, val(2)?);
             let bytes = self.budget.filled(a.little_endian().len(), 0, self.at)?;
             let (v, carry, overflow) =
@@ -754,13 +826,7 @@ impl<'a> Kernel<'a> {
                     let mut facts = self.budget.reserve(2, self.at)?;
                     facts.extend(p.domain);
                     facts.extend(phase.invariant);
-                    if proof.evidence == Evidence::Direct && !facts.contains(&proof.safe) {
-                        if self.evaluate(proof.safe, &[])?.little_endian() != [1] {
-                            return Err(self.at.invalid("faulting transfer"));
-                        }
-                    } else {
-                        self.establish(proof.safe, proof.evidence, &facts)?;
-                    }
+                    self.check_safety(*proof, &facts)?;
                     if write {
                         env.memory[0] = step.access[0];
                     }
