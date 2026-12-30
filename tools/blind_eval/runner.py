@@ -9,6 +9,7 @@ spoofing unimplemented autonomous discovery-to-cert-v2 CLI verdicts.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,6 @@ from tools.blind_harness.schema import (
     SchemaError,
     SubmittedResult,
 )
-from tools.blind_harness.strip import sha256_file
 
 from .corpus import BuiltCorpus, CorpusTask
 
@@ -153,8 +153,13 @@ def run_blind_eval(
     if not arms:
         raise SchemaError("at least one arm is required")
 
-    resolved_cache_root = cache_root.resolve()
-    resolved_private_root = corpus.private_root.resolve()
+    # Use abspath (not resolve) on roots so downstream symlink rejections still fire.
+    if cache_root.is_symlink():
+        raise SchemaError(f"refusing symlink cache_root {cache_root}")
+    if corpus.private_root.is_symlink():
+        raise SchemaError(f"refusing symlink private_root {corpus.private_root}")
+    abs_cache_root = Path(os.path.abspath(cache_root))
+    abs_private_root = Path(os.path.abspath(corpus.private_root))
     selected = corpus.tasks if tasks is None else tasks
     expected_ids = frozenset(ct.task.task_id for ct in selected)
 
@@ -178,9 +183,13 @@ def run_blind_eval(
         for ct in selected:
             pub = ct.task
             binding = pub.binding
-            resolved_pub_dir = ct.public_dir.resolve()
-            cache_manifest = prepare_arm_cache(resolved_cache_root, arm, pub.task_id)
-            cdir = cache_manifest.cache_dir.resolve()
+            if ct.public_dir.is_symlink():
+                raise CorpusValidationError(f"refusing symlink public_dir {ct.public_dir}")
+            abs_pub_dir = Path(os.path.abspath(ct.public_dir))
+            cache_manifest = prepare_arm_cache(abs_cache_root, arm, pub.task_id)
+            cdir = cache_manifest.cache_dir
+            if cdir.is_symlink():
+                raise CorpusValidationError(f"refusing symlink arm cache dir {cdir}")
             # Refuse pre-populated arm caches so implicit files such as
             # `accepted_premises.json` cannot leak state across runs or arms.
             existing_entries = {p.name for p in cdir.iterdir()}
@@ -196,7 +205,7 @@ def run_blind_eval(
             saw_timeout = False
             fail_details: list[str] = []
             for idx, subj in enumerate(pub.subjects):
-                raw_elf = resolved_pub_dir / subj.image_filename
+                raw_elf = abs_pub_dir / subj.image_filename
                 if raw_elf.is_symlink():
                     indexed_fail += 1
                     all_indexed = False
@@ -208,7 +217,7 @@ def run_blind_eval(
                     continue
                 elf_path = raw_elf.resolve()
                 try:
-                    elf_path.relative_to(resolved_pub_dir)
+                    elf_path.relative_to(abs_pub_dir.resolve())
                 except ValueError:
                     indexed_fail += 1
                     all_indexed = False
@@ -218,8 +227,19 @@ def run_blind_eval(
                         {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
                     )
                     continue
-                accessed.append(str(elf_path))
-                if not elf_path.is_file() or sha256_file(elf_path) != subj.image_sha256:
+                accessed.append(str(raw_elf))
+                try:
+                    raw_bytes = raw_elf.read_bytes()
+                except OSError as exc:
+                    indexed_fail += 1
+                    all_indexed = False
+                    err = f"unreadable_subject_image_s{idx}:{type(exc).__name__}"
+                    fail_details.append(err)
+                    index_failures.append(
+                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
+                    )
+                    continue
+                if hashlib.sha256(raw_bytes).hexdigest() != subj.image_sha256:
                     indexed_fail += 1
                     all_indexed = False
                     err = f"subject_hash_mismatch_before_index_s{idx}"
@@ -242,10 +262,18 @@ def run_blind_eval(
                     )
                     continue
 
+                # Write verified bytes to a private 0o400 snapshot so the indexer
+                # inspects the exact bytes that passed the SHA-256 check (no TOCTOU).
+                snap_path = cdir / f"s{idx}.input.bin"
+                snap_path.write_bytes(raw_bytes)
+                os.chmod(snap_path, 0o400)
                 subjects_attempted += 1
-                status, dt, sz, prof = _index_subject(
-                    resolved_bin, elf_path, subj.entry_pc, cdir, f"s{idx}", remaining_s
-                )
+                try:
+                    status, dt, sz, prof = _index_subject(
+                        resolved_bin, snap_path, subj.entry_pc, cdir, f"s{idx}", remaining_s
+                    )
+                finally:
+                    snap_path.unlink(missing_ok=True)
                 total_wall += dt
                 total_idx_bytes += sz
                 index_times.append(dt)
@@ -318,13 +346,13 @@ def run_blind_eval(
             )
             rec = adjudicate_submission(
                 pub,
-                resolved_pub_dir,
+                abs_pub_dir,
                 ct.truth,
                 sub,
-                discovery_root=resolved_pub_dir,
+                discovery_root=abs_pub_dir,
                 arm_cache_dir=cdir,
-                cache_root=resolved_cache_root,
-                private_paths=(resolved_private_root,),
+                cache_root=abs_cache_root,
+                private_paths=(abs_private_root,),
                 runner_wall_seconds=total_wall,
                 runner_work_units=0,
             )
