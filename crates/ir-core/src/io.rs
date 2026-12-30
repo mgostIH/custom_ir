@@ -357,6 +357,15 @@ impl PinnedOutput {
         self,
         write: impl FnOnce(&mut BufWriter<File>) -> Result<(), E>,
     ) -> Result<u64, String> {
+        self.write_atomic_inner(write, || Ok(()))
+            .map(|(len, _)| len)
+    }
+
+    fn write_atomic_inner<E: Display>(
+        self,
+        write: impl FnOnce(&mut BufWriter<File>) -> Result<(), E>,
+        before_rename: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(u64, Option<(u64, u64)>), String> {
         let base = self.base_dir();
         let target = base.join(&self.leaf);
         if self.policy == WritePolicy::CreateNew && fs::symlink_metadata(&target).is_ok() {
@@ -394,7 +403,7 @@ impl PinnedOutput {
                 ));
             }
             let tmp = PathBuf::from(format!("/proc/self/fd/{}/payload", stage_fd.as_raw_fd()));
-            let result = (|| -> Result<u64, String> {
+            let result = (|| -> Result<(u64, Option<(u64, u64)>), String> {
                 let file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -412,6 +421,7 @@ impl PinnedOutput {
                 if !link_meta.is_file() || link_meta.dev() != open_meta.dev() || link_meta.ino() != open_meta.ino() {
                     return Err("staged file inode changed before publish".into());
                 }
+                before_rename()?;
                 match self.policy {
                     WritePolicy::Replace => {
                         fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
@@ -422,9 +432,10 @@ impl PinnedOutput {
                     }
                 }
                 let len = open_meta.len();
+                let staged_id = Some((open_meta.dev(), open_meta.ino()));
                 drop(file);
                 let _ = self.parent_dir.sync_all();
-                Ok(len)
+                Ok((len, staged_id))
             })();
             if result.is_err() {
                 let _ = fs::remove_file(&tmp);
@@ -473,13 +484,22 @@ impl PinnedOutput {
             let file = opts
                 .open(&tmp)
                 .map_err(|e| format!("{}: {e}", self.display.display()))?;
-            let result = (|| -> Result<u64, String> {
+            let result = (|| -> Result<(u64, Option<(u64, u64)>), String> {
                 let mut writer = BufWriter::new(file);
                 write(&mut writer).map_err(|e| e.to_string())?;
                 writer.flush().map_err(|e| e.to_string())?;
                 let file = writer.into_inner().map_err(|e| e.into_error().to_string())?;
                 file.sync_all().map_err(|e| e.to_string())?;
-                let len = file.metadata().map_err(|e| e.to_string())?.len();
+                let meta = file.metadata().map_err(|e| e.to_string())?;
+                let len = meta.len();
+                #[cfg(unix)]
+                let staged_id = {
+                    use std::os::unix::fs::MetadataExt;
+                    Some((meta.dev(), meta.ino()))
+                };
+                #[cfg(not(unix))]
+                let staged_id = None;
+                before_rename()?;
                 match self.policy {
                     WritePolicy::Replace => {
                         fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
@@ -498,7 +518,7 @@ impl PinnedOutput {
                 if let Ok(dir) = File::open(&self.parent_path) {
                     let _ = dir.sync_all();
                 }
-                Ok(len)
+                Ok((len, staged_id))
             })();
             if result.is_err() {
                 let _ = fs::remove_file(&tmp);
@@ -518,6 +538,19 @@ impl PinnedOutput {
     /// Convenience wrapper around [`Self::write_atomic_with`] for byte slices.
     pub fn write_atomic_bytes(self, bytes: &[u8]) -> Result<(), String> {
         self.write_atomic_with(|w| w.write_all(bytes))
+    }
+
+    /// Stage and publish a byte slice atomically, invoking `before_rename`
+    /// after syncing the staged file and immediately before publishing it into
+    /// place. On Unix, returns the staged file's `(dev, ino)` captured before
+    /// rename.
+    pub fn write_atomic_bytes_checked(
+        self,
+        bytes: &[u8],
+        before_rename: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Option<(u64, u64)>, String> {
+        self.write_atomic_inner(|w| w.write_all(bytes), before_rename)
+            .map(|(_, id)| id)
     }
 }
 

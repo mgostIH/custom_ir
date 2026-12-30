@@ -42,6 +42,11 @@ const LINUX_O_NOFOLLOW_NONBLOCK_CLOEXEC: i32 = 0o100000 | 0o4000 | 0o2000000;
 const LINUX_O_DIR_NOFOLLOW_CLOEXEC: i32 = 0o200000 | 0o400000 | 0o2000000;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const LINUX_O_DIR_NOFOLLOW_CLOEXEC: i32 = 0o40000 | 0o100000 | 0o2000000;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
+const LINUX_O_PATH: i32 = 0o10000000;
 const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Validation or I/O error raised when reading or validating a blind task spec.
@@ -618,8 +623,19 @@ fn check_cache_dir_safe(dir: &Path) -> Result<(), BlindSpecError> {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
 ))]
+struct CreatedDirEntry {
+    parent: fs::File,
+    seg: std::ffi::OsString,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
 struct CreatedDirsGuard {
-    created: Vec<(fs::File, std::ffi::OsString)>,
+    created: Vec<CreatedDirEntry>,
 }
 
 #[cfg(all(
@@ -634,12 +650,21 @@ impl CreatedDirsGuard {
     }
 
     /// Best-effort removal of every directory created during the walk, in reverse
-    /// order through each pinned parent descriptor. Never touches pre-existing dirs.
+    /// order through each pinned parent descriptor, only when `(dev, ino)` still
+    /// matches what this walk created. Never touches pre-existing dirs.
     fn rollback(self) {
-        use std::os::fd::AsRawFd;
-        for (parent, seg) in self.created.into_iter().rev() {
-            let target = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(seg);
-            let _ = fs::remove_dir(target);
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        for entry in self.created.into_iter().rev() {
+            let target =
+                PathBuf::from(format!("/proc/self/fd/{}", entry.parent.as_raw_fd()))
+                    .join(entry.seg);
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && meta.file_type().is_dir()
+                && meta.dev() == entry.dev
+                && meta.ino() == entry.ino
+            {
+                let _ = fs::remove_dir(target);
+            }
         }
     }
 }
@@ -651,92 +676,122 @@ impl CreatedDirsGuard {
 fn open_or_create_private_dir_pinned(
     dir: &Path,
 ) -> Result<(fs::File, CreatedDirsGuard), BlindSpecError> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
+    if dir.as_os_str().is_empty() {
+        return Err(BlindSpecError::new("refusing empty cache_dir"));
+    }
     if dir.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(BlindSpecError::new(format!(
             "refusing NUL byte in cache_dir {}",
             dir.display()
         )));
     }
-    if dir
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(BlindSpecError::new(format!(
-            "refusing parent traversal component in cache_dir {}",
-            dir.display()
-        )));
-    }
-    let abs = if dir.is_absolute() {
-        dir.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| BlindSpecError::new(format!("cannot resolve cwd for cache_dir: {e}")))?
-            .join(dir)
-    };
-    if abs
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(BlindSpecError::new(format!(
-            "refusing parent traversal component in cache_dir {}",
-            abs.display()
-        )));
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true).custom_flags(LINUX_O_DIR_NOFOLLOW_CLOEXEC);
-    let mut cur = opts
-        .open("/")
-        .map_err(|e| BlindSpecError::new(format!("cannot open root directory: {e}")))?;
-    let mut guard = CreatedDirsGuard::new();
-
-    for comp in abs.components() {
-        let seg = match comp {
-            std::path::Component::RootDir | std::path::Component::CurDir => continue,
-            std::path::Component::Normal(s) => s,
+    let mut segments = Vec::new();
+    for comp in dir.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => segments.push(s),
             std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
-                guard.rollback();
                 return Err(BlindSpecError::new(format!(
                     "refusing unsafe component in cache_dir {}",
                     dir.display()
                 )));
             }
-        };
+        }
+    }
+
+    let anchor = if dir.is_absolute() { "/" } else { "." };
+    let mut step_opts = OpenOptions::new();
+    step_opts
+        .read(true)
+        .custom_flags(LINUX_O_DIR_NOFOLLOW_CLOEXEC | LINUX_O_PATH);
+    let mut final_opts = OpenOptions::new();
+    final_opts
+        .read(true)
+        .custom_flags(LINUX_O_DIR_NOFOLLOW_CLOEXEC);
+
+    let mut guard = CreatedDirsGuard::new();
+    if segments.is_empty() {
+        let cur = final_opts.open(anchor).map_err(|e| {
+            BlindSpecError::new(format!("cannot open cache_dir anchor {anchor}: {e}"))
+        })?;
+        return Ok((cur, guard));
+    }
+
+    let mut cur = step_opts.open(anchor).map_err(|e| {
+        BlindSpecError::new(format!("cannot open cache_dir anchor {anchor}: {e}"))
+    })?;
+    let last_idx = segments.len() - 1;
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let is_last = idx == last_idx;
+        let open_opts = if is_last { &final_opts } else { &step_opts };
         let step = {
             use std::os::fd::AsRawFd;
             PathBuf::from(format!("/proc/self/fd/{}", cur.as_raw_fd())).join(seg)
         };
-        let next = match opts.open(&step) {
+        let next = match open_opts.open(&step) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if let Err(mk_err) = fs::DirBuilder::new().mode(0o700).create(&step) {
-                    guard.rollback();
-                    return Err(BlindSpecError::new(format!(
-                        "cannot create cache_dir component {}: {mk_err}",
-                        seg.to_string_lossy()
-                    )));
-                }
-                let parent_clone = match cur.try_clone() {
-                    Ok(f) => f,
-                    Err(cl_err) => {
-                        let _ = fs::remove_dir(&step);
+                let created_now = match fs::DirBuilder::new().mode(0o700).create(&step) {
+                    Ok(()) => true,
+                    Err(mk_err) if mk_err.kind() == io::ErrorKind::AlreadyExists => false,
+                    Err(mk_err) => {
                         guard.rollback();
                         return Err(BlindSpecError::new(format!(
-                            "cannot clone parent dir fd: {cl_err}"
+                            "cannot create cache_dir component {}: {mk_err}",
+                            seg.to_string_lossy()
                         )));
                     }
                 };
-                guard.created.push((parent_clone, seg.to_os_string()));
-                match opts.open(&step) {
-                    Ok(file) => file,
-                    Err(reopen_err) => {
-                        guard.rollback();
-                        return Err(BlindSpecError::new(format!(
-                            "cannot open created cache_dir component {}: {reopen_err}",
-                            seg.to_string_lossy()
-                        )));
+                if created_now {
+                    let parent_clone = match cur.try_clone() {
+                        Ok(f) => f,
+                        Err(cl_err) => {
+                            let _ = fs::remove_dir(&step);
+                            guard.rollback();
+                            return Err(BlindSpecError::new(format!(
+                                "cannot clone parent dir fd: {cl_err}"
+                            )));
+                        }
+                    };
+                    let file = match open_opts.open(&step) {
+                        Ok(file) => file,
+                        Err(reopen_err) => {
+                            guard.rollback();
+                            return Err(BlindSpecError::new(format!(
+                                "cannot open created cache_dir component {}: {reopen_err}",
+                                seg.to_string_lossy()
+                            )));
+                        }
+                    };
+                    let meta = match file.metadata() {
+                        Ok(m) => m,
+                        Err(meta_err) => {
+                            guard.rollback();
+                            return Err(BlindSpecError::new(format!(
+                                "cannot stat created cache_dir component {}: {meta_err}",
+                                seg.to_string_lossy()
+                            )));
+                        }
+                    };
+                    guard.created.push(CreatedDirEntry {
+                        parent: parent_clone,
+                        seg: seg.to_os_string(),
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                    });
+                    file
+                } else {
+                    match open_opts.open(&step) {
+                        Ok(file) => file,
+                        Err(reopen_err) => {
+                            guard.rollback();
+                            return Err(BlindSpecError::new(format!(
+                                "cannot open existing cache_dir component {}: {reopen_err}",
+                                seg.to_string_lossy()
+                            )));
+                        }
                     }
                 }
             }
@@ -759,20 +814,57 @@ fn open_or_create_private_dir_pinned(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
 )))]
-fn create_private_dir_all(dir: &Path) -> Result<(), BlindSpecError> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+fn create_private_dir_all_tracked(dir: &Path) -> Result<Vec<PathBuf>, BlindSpecError> {
+    if dir.as_os_str().is_empty() {
+        return Err(BlindSpecError::new("refusing empty cache_dir"));
     }
-    builder.create(dir).map_err(|e| {
-        BlindSpecError::new(format!(
-            "cannot create cache_dir {}: {e}",
-            dir.display()
-        ))
-    })
+    let mut created = Vec::new();
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::RootDir
+                | std::path::Component::CurDir
+                | std::path::Component::Prefix(_)
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&cur) {
+                    Ok(()) => created.push(cur.clone()),
+                    Err(mk_err) if mk_err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(mk_err) => {
+                        for path in created.into_iter().rev() {
+                            let _ = fs::remove_dir(path);
+                        }
+                        return Err(BlindSpecError::new(format!(
+                            "cannot create cache_dir {}: {mk_err}",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+            Err(err) => {
+                for path in created.into_iter().rev() {
+                    let _ = fs::remove_dir(path);
+                }
+                return Err(BlindSpecError::new(format!(
+                    "cannot inspect cache_dir {}: {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(created)
 }
 
 /// Resolve existing prefixes canonically so `link/..` follows the symlink target
@@ -877,14 +969,32 @@ fn symlink_chain_targets(path: &Path) -> Result<Vec<PathBuf>, BlindSpecError> {
 }
 
 fn paths_match_target(a: &Path, b: &Path) -> Result<bool, BlindSpecError> {
-    if let (Ok(la), Ok(lb)) = (
-        resolve_path_preserving_symlinks(a),
-        resolve_path_preserving_symlinks(b),
-    ) && la == lb
-    {
+    let la = resolve_path_preserving_symlinks(a)?;
+    let lb = resolve_path_preserving_symlinks(b)?;
+    if la == lb {
         return Ok(true);
     }
-    if let (Ok(ia), Ok(ib)) = (ir_core::io::path_identity(a), ir_core::io::path_identity(b))
+    let ia = match ir_core::io::path_identity(a) {
+        Ok(id) => Some(id),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(BlindSpecError::new(format!(
+                "cannot resolve path identity for {}: {err}",
+                a.display()
+            )));
+        }
+    };
+    let ib = match ir_core::io::path_identity(b) {
+        Ok(id) => Some(id),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(BlindSpecError::new(format!(
+                "cannot resolve path identity for {}: {err}",
+                b.display()
+            )));
+        }
+    };
+    if let (Some(ia), Some(ib)) = (ia, ib)
         && ia == ib
     {
         return Ok(true);
@@ -916,7 +1026,10 @@ impl PublishedCertificate {
     }
 
     /// Best-effort rollback removing the published file through the pinned parent
-    /// descriptor only if its `(dev, ino)` still matches what this call wrote.
+    /// descriptor only if its `(dev, ino)` still matches the staged file written
+    /// by this call. Assumes exclusive single-writer ownership of the `0o700`
+    /// per-task cache dir (as provisioned by `prepare_arm_cache`) across the final
+    /// `symlink_metadata` + `remove_file` pair.
     pub fn rollback(self) {
         #[cfg(all(
             target_os = "linux",
@@ -1018,6 +1131,18 @@ pub fn publish_certificate_atomic_for_inputs(
     bytes: &[u8],
     protected_inputs: &[&Path],
 ) -> Result<PublishedCertificate, BlindSpecError> {
+    publish_certificate_atomic_for_inputs_checked(cache_dir, bytes, protected_inputs, || Ok(()))
+}
+
+pub(crate) fn publish_certificate_atomic_for_inputs_checked(
+    cache_dir: &Path,
+    bytes: &[u8],
+    protected_inputs: &[&Path],
+    before_rename: impl FnOnce() -> Result<(), String>,
+) -> Result<PublishedCertificate, BlindSpecError> {
+    if cache_dir.as_os_str().is_empty() {
+        return Err(BlindSpecError::new("refusing empty cache_dir"));
+    }
     if bytes.is_empty() {
         return Err(BlindSpecError::new("refusing to write empty certificate"));
     }
@@ -1069,16 +1194,28 @@ pub fn publish_certificate_atomic_for_inputs(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
     )))]
-    let pinned = {
+    let (pinned, created_dirs) = {
         check_no_ancestor_symlinks(cache_dir, "cache_dir")?;
-        if let Err(err) = fs::symlink_metadata(cache_dir)
-            && err.kind() == io::ErrorKind::NotFound
-        {
-            create_private_dir_all(cache_dir)?;
+        let created_dirs = create_private_dir_all_tracked(cache_dir)?;
+        if let Err(err) = check_cache_dir_safe(cache_dir) {
+            for path in created_dirs.into_iter().rev() {
+                let _ = fs::remove_dir(path);
+            }
+            return Err(err);
         }
-        check_cache_dir_safe(cache_dir)?;
-        ir_core::io::PinnedOutput::prepare(&dest, WritePolicy::Replace)
-            .map_err(|e| BlindSpecError::new(format!("cannot pin {}: {e}", dest.display())))?
+        let pinned = match ir_core::io::PinnedOutput::prepare(&dest, WritePolicy::Replace) {
+            Ok(p) => p,
+            Err(e) => {
+                for path in created_dirs.into_iter().rev() {
+                    let _ = fs::remove_dir(path);
+                }
+                return Err(BlindSpecError::new(format!(
+                    "cannot pin {}: {e}",
+                    dest.display()
+                )));
+            }
+        };
+        (pinned, created_dirs)
     };
 
     let rollback_created = || {
@@ -1087,6 +1224,13 @@ pub fn publish_certificate_atomic_for_inputs(
             any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
         ))]
         created_guard.rollback();
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        )))]
+        for path in created_dirs.into_iter().rev() {
+            let _ = fs::remove_dir(path);
+        }
     };
 
     let pinned_target = pinned.pinned_parent().join(pinned.leaf());
@@ -1107,48 +1251,16 @@ pub fn publish_certificate_atomic_for_inputs(
         return Err(err);
     }
 
-    let leaf = pinned.leaf().to_os_string();
-    #[cfg(not(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-    )))]
-    let pinned_parent = pinned.pinned_parent();
-    if let Err(e) = pinned.write_atomic_bytes(bytes) {
-        rollback_created();
-        return Err(BlindSpecError::new(format!(
-            "cannot write {}: {e}",
-            dest.display()
-        )));
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-    ))]
-    let published_id = {
-        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
-        let live_path =
-            PathBuf::from(format!("/proc/self/fd/{}", rollback_dir.as_raw_fd())).join(&leaf);
-        fs::symlink_metadata(live_path)
-            .ok()
-            .filter(|m| m.file_type().is_file())
-            .map(|m| (m.dev(), m.ino()))
+    let staged_id = match pinned.write_atomic_bytes_checked(bytes, before_rename) {
+        Ok(id) => id,
+        Err(e) => {
+            rollback_created();
+            return Err(BlindSpecError::new(format!(
+                "cannot write {}: {e}",
+                dest.display()
+            )));
+        }
     };
-    #[cfg(all(
-        unix,
-        not(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-        ))
-    ))]
-    let published_id = {
-        use std::os::unix::fs::MetadataExt;
-        fs::symlink_metadata(pinned_parent.join(leaf))
-            .ok()
-            .filter(|m| m.file_type().is_file())
-            .map(|m| (m.dev(), m.ino()))
-    };
-    #[cfg(not(unix))]
-    let _ = (pinned_parent, leaf);
 
     Ok(PublishedCertificate {
         relative_path: CERTIFICATE_FILENAME.to_owned(),
@@ -1158,7 +1270,7 @@ pub fn publish_certificate_atomic_for_inputs(
         ))]
         parent_dir: rollback_dir,
         #[cfg(unix)]
-        published_id,
+        published_id: staged_id,
         #[cfg(not(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
@@ -1860,12 +1972,19 @@ mod tests {
                 assert!(dir.is_dir());
             }
 
-            // 4. Stale `PublishedCertificate::rollback()` leaves a later publication intact.
+            // 4. Stale `PublishedCertificate::rollback()` leaves a later publication intact,
+            // and staged `(dev, ino)` captured prior to rename matches the published file.
             let rb_cache = dir.join("rb_cache");
             let first = publish_certificate_atomic_for_inputs(&rb_cache, b"first", &[])
                 .expect("publish first");
             let second = publish_certificate_atomic_for_inputs(&rb_cache, b"second", &[])
                 .expect("publish second");
+            {
+                use std::os::unix::fs::MetadataExt;
+                let live_meta =
+                    fs::symlink_metadata(rb_cache.join(CERTIFICATE_FILENAME)).expect("live meta");
+                assert_eq!(second.published_id, Some((live_meta.dev(), live_meta.ino())));
+            }
             first.rollback();
             assert_eq!(
                 fs::read(rb_cache.join(CERTIFICATE_FILENAME)).expect("read second"),
@@ -1873,6 +1992,49 @@ mod tests {
             );
             second.rollback();
             assert!(!rb_cache.join(CERTIFICATE_FILENAME).exists());
+
+            // 5. Empty path rejected immediately.
+            assert!(write_certificate_atomic(Path::new(""), b"data").is_err());
+
+            // 6. `paths_match_target` propagates `ELOOP` directly (not swallowed to Ok(false)).
+            assert!(paths_match_target(&real_cache.join(CERTIFICATE_FILENAME), &eloop_input).is_err());
+
+            // 7. `before_rename` abort leaves no `certificate.bin` (and rolls back newly
+            // created cache dir).
+            let abort_cache = dir.join("abort_cache");
+            assert!(
+                publish_certificate_atomic_for_inputs_checked(
+                    &abort_cache,
+                    b"aborted",
+                    &[],
+                    || Err("deadline expired before rename".to_owned()),
+                )
+                .is_err()
+            );
+            assert!(!abort_cache.join(CERTIFICATE_FILENAME).exists());
+            assert!(!abort_cache.exists());
+
+            // 8. Relative multi-level path publish works anchored to `.` (exercising
+            // `O_PATH` intermediate traversal without mutating process cwd).
+            struct CleanupRelDirs(Vec<PathBuf>);
+            impl Drop for CleanupRelDirs {
+                fn drop(&mut self) {
+                    for p in self.0.iter().rev() {
+                        let _ = fs::remove_file(p.join(CERTIFICATE_FILENAME));
+                        let _ = fs::remove_dir(p);
+                    }
+                }
+            }
+            let rel_root = PathBuf::from(format!(".r106a_rel_cache_test_{}", std::process::id()));
+            let rel_path = rel_root.join("sub");
+            let _rel_cleanup = CleanupRelDirs(vec![rel_root, rel_path.clone()]);
+            let rel_pub = publish_certificate_atomic_for_inputs(&rel_path, b"rel_ok", &[])
+                .expect("relative publish");
+            assert_eq!(
+                fs::read(rel_path.join(CERTIFICATE_FILENAME)).expect("read rel"),
+                b"rel_ok"
+            );
+            rel_pub.rollback();
         }
 
         // Omitted requested_domain_max_len must be rejected (explicit null stays allowed).
