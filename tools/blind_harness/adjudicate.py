@@ -278,8 +278,10 @@ def _check_subject_images(
 def _with_immutable_snapshots(
     snapshots: list[tuple[str, bytes]],
     fn: Callable[[tuple[Path, ...]], tuple[bool, str]],
+    *,
+    snapshot_parent: Path | None = None,
 ) -> tuple[bool, str]:
-    with tempfile.TemporaryDirectory(prefix="blind-replay-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="blind-replay-", dir=snapshot_parent) as tmp_dir:
         root = Path(tmp_dir)
         paths: list[Path] = []
         for name, raw in snapshots:
@@ -295,6 +297,8 @@ def validate_negative_twin(
     public_dir: Path,
     truth: GroundTruth,
     witness_replay_fn: WitnessReplayFn,
+    *,
+    snapshot_parent: Path | None = None,
 ) -> None:
     """Verify a negative corpus task retains a valid, admissible discrepancy witness."""
     if truth.task_id != task.task_id:
@@ -309,7 +313,9 @@ def validate_negative_twin(
         if w_err is not None:
             raise CorpusValidationError(f"negative twin {task.task_id}: {w_err}")
         differs, _ = _with_immutable_snapshots(
-            snapshots, lambda paths, w=witness: witness_replay_fn(paths, task.binding, w)
+            snapshots,
+            lambda paths, w=witness: witness_replay_fn(paths, task.binding, w),
+            snapshot_parent=snapshot_parent,
         )
         if not differs:
             raise CorpusValidationError(

@@ -631,7 +631,9 @@ def build_corpus(
                                 return (False, f"diverged on {vec_hex}: {out_r} != {out_c}")
                         return (True, "ok")
 
-                    ok_pos, detail_pos = _with_immutable_snapshots(snapshots, _check_positive_snaps)
+                    ok_pos, detail_pos = _with_immutable_snapshots(
+                        snapshots, _check_positive_snaps, snapshot_parent=build_root
+                    )
                     if not ok_pos:
                         raise CorpusValidationError(f"stripped positive pair {variant_id} {detail_pos}")
                 else:
@@ -648,7 +650,9 @@ def build_corpus(
                             return (True, f"{out_r} != {out_c}")
                         return (False, "equal")
 
-                    validate_negative_twin(pub_task, pub_dir, truth, _replay_stripped)
+                    validate_negative_twin(
+                        pub_task, pub_dir, truth, _replay_stripped, snapshot_parent=build_root
+                    )
 
                 tasks.append(CorpusTask(task=pub_task, truth=truth, public_dir=pub_dir))
                 truths.append(truth)
