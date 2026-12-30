@@ -1,0 +1,548 @@
+//! Deterministic blind-equivalence driver state machine and Wave 2 engine hook interface.
+
+use std::time::{Duration, Instant};
+
+use ir_sat::compare::{DisjointIoDomain, IoPlacement};
+
+use crate::blind::{
+    arms_abc::{
+        AdmittedPair, AlgebraSummary, StageInput, StageOutcome, TransitionSummary, admit_and_lift,
+        algebra_incomplete_note, analyze_pair_transitions, run_arm_a_core, run_arm_b_core,
+        run_arm_c_probes,
+    },
+    manifest::{ArmManifest, arm_manifest},
+    spec::{
+        BlindArm, BlindMilestone, BlindOutcome, BlindSubmission, BlindTaskSpec, BlindWitness,
+        IncompleteReason, TheoremScope, validate_witness_against_spec, write_certificate_atomic,
+    },
+};
+
+/// Context handed to a Wave 2 engine hook implementing Arms `D..F1`.
+pub struct BlindHookContext<'a> {
+    pub spec: &'a BlindTaskSpec,
+    pub arm: BlindArm,
+    pub manifest: ArmManifest,
+    pub domain: DisjointIoDomain,
+    pub placement: IoPlacement,
+    pub admitted: &'a AdmittedPair,
+    pub transitions: Option<&'a [TransitionSummary; 2]>,
+    pub algebra: Option<&'a AlgebraSummary>,
+    pub deadline: Instant,
+    pub remaining_work_units: u64,
+}
+
+/// Decision returned by a Wave 2 engine hook.
+pub enum BlindHookOutcome {
+    PortableTheorem {
+        theorem_scope: TheoremScope,
+        certificate_bytes: Vec<u8>,
+        notes: String,
+    },
+    LiveTheoremOnly {
+        theorem_scope: TheoremScope,
+        evidence_bytes: Vec<u8>,
+        notes: String,
+    },
+    ReplayedDifference {
+        witness: BlindWitness,
+        notes: String,
+    },
+    Incomplete {
+        reason: IncompleteReason,
+        first_failed_milestone: String,
+        notes: String,
+    },
+}
+
+/// Outcome plus resource accounting returned by a Wave 2 engine hook.
+pub struct BlindHookResult {
+    pub outcome: BlindHookOutcome,
+    pub extra_milestones: Vec<BlindMilestone>,
+    pub extra_membership_queries: u64,
+    pub extra_sat_gates: u64,
+    pub extra_cdcl_ticks: u64,
+    pub extra_checker_work: u64,
+    pub extra_inconclusive_replays: u64,
+    pub extra_unsupported_replays: u64,
+    pub extra_budget_exhausted_replays: u64,
+    pub extra_out_of_domain_models: u64,
+}
+
+/// Extension point for Wave 2 Arms `D, E, F, E0, E1, F0, F1`.
+pub trait BlindEngineHook {
+    fn run(&mut self, ctx: &BlindHookContext<'_>) -> BlindHookResult;
+}
+
+struct DriverState {
+    started: Instant,
+    deadline: Instant,
+    max_work_units: u64,
+    sub: BlindSubmission,
+}
+
+impl DriverState {
+    fn new(spec: &BlindTaskSpec, arm: BlindArm) -> Self {
+        let started = Instant::now();
+        let timeout = Duration::from_secs_f64(spec.max_wall_s.max(0.0));
+        let deadline = started.checked_add(timeout).unwrap_or(started);
+        Self {
+            started,
+            deadline,
+            max_work_units: spec.max_work_units,
+            sub: BlindSubmission::base(spec, arm),
+        }
+    }
+
+    fn remaining_work(&self) -> u64 {
+        self.max_work_units.saturating_sub(self.sub.metrics.work_units)
+    }
+
+    fn push_milestone(&mut self, name: impl Into<String>, wall_seconds: f64, work_units: u64) {
+        let clamped_wall = if wall_seconds.is_finite() && wall_seconds >= 0.0 {
+            wall_seconds
+        } else {
+            0.0
+        };
+        self.sub.milestones.push(BlindMilestone {
+            name: name.into(),
+            wall_seconds: clamped_wall,
+            work_units,
+        });
+        self.sub.metrics.work_units = self.sub.metrics.work_units.saturating_add(work_units);
+    }
+
+    fn timed_out(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    fn finalize(mut self) -> BlindSubmission {
+        let elapsed = self.started.elapsed().as_secs_f64();
+        self.sub.metrics.wall_seconds = if elapsed.is_finite() && elapsed >= 0.0 {
+            elapsed
+        } else {
+            0.0
+        };
+        self.sub
+    }
+
+    fn finish_incomplete(
+        mut self,
+        reason: IncompleteReason,
+        milestone: impl Into<String>,
+        notes: impl Into<String>,
+    ) -> BlindSubmission {
+        self.sub.claimed_outcome = BlindOutcome::Incomplete;
+        self.sub.proof_origin = "none".to_owned();
+        self.sub.theorem_scope = None;
+        self.sub.witness = None;
+        self.sub.incomplete_reason = Some(reason);
+        self.sub.first_failed_milestone = Some(milestone.into());
+        self.sub.notes = notes.into();
+        self.finalize()
+    }
+
+    fn finish_stage(mut self, spec: &BlindTaskSpec, outcome: StageOutcome) -> BlindSubmission {
+        match outcome {
+            StageOutcome::LiveTheorem {
+                theorem_scope,
+                evidence_bytes,
+                notes,
+            } => {
+                self.sub.claimed_outcome = BlindOutcome::LiveTheoremOnly;
+                self.sub.proof_origin = "live_kernel".to_owned();
+                self.sub.theorem_scope = Some(theorem_scope);
+                self.sub.first_failed_milestone = Some("export".to_owned());
+                self.sub.metrics.certificate_bytes = evidence_bytes.len() as u64;
+                if let Some(cache_dir) = &spec.cache_dir
+                    && !evidence_bytes.is_empty()
+                {
+                    match write_certificate_atomic(cache_dir, &evidence_bytes) {
+                        Ok(rel) => self.sub.certificate_path = Some(rel),
+                        Err(err) => {
+                            return self.finish_incomplete(
+                                IncompleteReason::CertificateBudget,
+                                "export",
+                                format!("failed to persist live evidence: {err}"),
+                            );
+                        }
+                    }
+                }
+                self.sub.notes = notes;
+                self.finalize()
+            }
+            StageOutcome::ReplayedDifference { witness, notes } => {
+                if let Err(err) = validate_witness_against_spec(spec, &witness) {
+                    self.sub.metrics.out_of_domain_models =
+                        self.sub.metrics.out_of_domain_models.saturating_add(1);
+                    return self.finish_incomplete(
+                        IncompleteReason::ReplayInconclusive,
+                        "replay",
+                        format!("witness rejected by contract validator: {err}"),
+                    );
+                }
+                self.sub.claimed_outcome = BlindOutcome::ReplayedDifference;
+                self.sub.proof_origin = "none".to_owned();
+                self.sub.witness = Some(witness);
+                self.sub.notes = notes;
+                self.finalize()
+            }
+            StageOutcome::Incomplete {
+                reason,
+                milestone,
+                notes,
+            } => self.finish_incomplete(reason, milestone, notes),
+        }
+    }
+}
+
+/// Run the deterministic blind-equivalence driver without an external Wave 2 engine hook.
+pub fn run_blind_equiv(spec: &BlindTaskSpec, arm: BlindArm) -> BlindSubmission {
+    run_blind_equiv_with_hook(spec, arm, None)
+}
+
+/// Run the deterministic blind-equivalence driver with an optional Wave 2 engine hook.
+pub fn run_blind_equiv_with_hook(
+    spec: &BlindTaskSpec,
+    arm: BlindArm,
+    hook: Option<&mut dyn BlindEngineHook>,
+) -> BlindSubmission {
+    let manifest = arm_manifest(arm);
+    let mut state = DriverState::new(spec, arm);
+
+    if let Err(err) = spec.validate() {
+        state.push_milestone("admit", state.started.elapsed().as_secs_f64(), 1);
+        return state.finish_incomplete(
+            IncompleteReason::UnsupportedEnvironment,
+            "admit",
+            format!("invalid task specification: {err}"),
+        );
+    }
+
+    // 1–2. Admit & Recover.
+    let admit_t0 = Instant::now();
+    let (admitted, admit_work, recover_work) = match admit_and_lift(spec) {
+        Ok(tuple) => tuple,
+        Err(fail) => {
+            let wall = admit_t0.elapsed().as_secs_f64();
+            state.push_milestone(fail.milestone, wall, fail.work_units.max(1));
+            return state.finish_incomplete(fail.reason, fail.milestone, fail.detail);
+        }
+    };
+    let admit_wall = admit_t0.elapsed().as_secs_f64();
+    state.push_milestone("admit", admit_wall * 0.5, admit_work.max(1));
+    state.push_milestone("recover", admit_wall * 0.5, recover_work.max(1));
+
+    if state.timed_out() {
+        return state.finish_incomplete(
+            IncompleteReason::Timeout,
+            "generate",
+            "deadline reached after lifting",
+        );
+    }
+
+    let functions = [
+        admitted.sides[0].program.original().function(),
+        admitted.sides[1].program.original().function(),
+    ];
+    let ranges = [
+        admitted.sides[0].readonly_ranges.as_slice(),
+        admitted.sides[1].readonly_ranges.as_slice(),
+    ];
+    let stage_input = StageInput {
+        spec,
+        functions,
+        domain: admitted.domain,
+        ranges,
+        placement: admitted.placement,
+    };
+
+    // 3–4. Generate & Probe (Arm A baseline runs for every arm).
+    let probe_t0 = Instant::now();
+    let (outcome_a, stats_a) = run_arm_a_core(&stage_input, state.deadline, state.remaining_work());
+    state.sub.metrics.membership_queries = state
+        .sub
+        .metrics
+        .membership_queries
+        .saturating_add(stats_a.membership_queries);
+    state.sub.metrics.sat_gates = state.sub.metrics.sat_gates.saturating_add(stats_a.sat_gates);
+    state.sub.metrics.inconclusive_replays = state
+        .sub
+        .metrics
+        .inconclusive_replays
+        .saturating_add(stats_a.inconclusive_replays);
+    state.sub.metrics.out_of_domain_models = state
+        .sub
+        .metrics
+        .out_of_domain_models
+        .saturating_add(stats_a.out_of_domain_models);
+    state.push_milestone(
+        "probe",
+        probe_t0.elapsed().as_secs_f64(),
+        stats_a.work_units.max(1),
+    );
+
+    if matches!(
+        outcome_a,
+        StageOutcome::ReplayedDifference { .. } | StageOutcome::LiveTheorem { .. }
+    ) || !manifest.transition
+    {
+        return state.finish_stage(spec, outcome_a);
+    }
+
+    if state.timed_out() {
+        return state.finish_incomplete(
+            IncompleteReason::Timeout,
+            "fit",
+            "deadline reached before transition recovery",
+        );
+    }
+
+    // 5. Fit: structural transition recovery (`+T`).
+    let fit_t0 = Instant::now();
+    let transitions = match analyze_pair_transitions(functions) {
+        Ok(t) => t,
+        Err(fail) => {
+            state.push_milestone(
+                fail.milestone,
+                fit_t0.elapsed().as_secs_f64(),
+                fail.work_units.max(1),
+            );
+            return state.finish_incomplete(fail.reason, fail.milestone, fail.detail);
+        }
+    };
+    let trans_work = transitions[0]
+        .work_units
+        .saturating_add(transitions[1].work_units)
+        .max(1);
+    state.push_milestone("fit", fit_t0.elapsed().as_secs_f64(), trans_work);
+
+    // 6–7. Construct & Check (Arm B total lockstep/stream check).
+    let check_t0 = Instant::now();
+    let (outcome_b, stats_b) = run_arm_b_core(
+        &stage_input,
+        &transitions,
+        Some(&admitted),
+        state.deadline,
+        state.remaining_work(),
+    );
+    state.sub.metrics.membership_queries = state
+        .sub
+        .metrics
+        .membership_queries
+        .saturating_add(stats_b.membership_queries);
+    state.sub.metrics.sat_gates = state.sub.metrics.sat_gates.saturating_add(stats_b.sat_gates);
+    state.sub.metrics.inconclusive_replays = state
+        .sub
+        .metrics
+        .inconclusive_replays
+        .saturating_add(stats_b.inconclusive_replays);
+    state.sub.metrics.out_of_domain_models = state
+        .sub
+        .metrics
+        .out_of_domain_models
+        .saturating_add(stats_b.out_of_domain_models);
+    state.push_milestone(
+        "construct",
+        check_t0.elapsed().as_secs_f64(),
+        stats_b.work_units.max(1),
+    );
+
+    if matches!(
+        outcome_b,
+        StageOutcome::ReplayedDifference { .. } | StageOutcome::LiveTheorem { .. }
+    ) || !manifest.algebra
+    {
+        return state.finish_stage(spec, outcome_b);
+    }
+
+    if state.timed_out() {
+        return state.finish_incomplete(
+            IncompleteReason::Timeout,
+            "probe",
+            "deadline reached before algebraic probes",
+        );
+    }
+
+    // 8. Generic algebraic probes (`+L`).
+    let alg_t0 = Instant::now();
+    let (algebra, alg_witness, stats_c, alg_timed_out) =
+        run_arm_c_probes(&stage_input, state.deadline, state.remaining_work());
+    state.sub.metrics.membership_queries = state
+        .sub
+        .metrics
+        .membership_queries
+        .saturating_add(stats_c.membership_queries);
+    state.sub.metrics.inconclusive_replays = state
+        .sub
+        .metrics
+        .inconclusive_replays
+        .saturating_add(stats_c.inconclusive_replays);
+    state.push_milestone(
+        "check",
+        alg_t0.elapsed().as_secs_f64(),
+        stats_c.work_units.max(1),
+    );
+
+    if let Some(witness) = alg_witness {
+        return state.finish_stage(
+            spec,
+            StageOutcome::ReplayedDifference {
+                witness,
+                notes: "arm C algebraic probe found replayed difference".to_owned(),
+            },
+        );
+    }
+
+    if !manifest.requires_engine_hook() {
+        let reason = if alg_timed_out {
+            IncompleteReason::AlgebraBudget
+        } else {
+            IncompleteReason::NoApplicableTheory
+        };
+        return state.finish_incomplete(reason, "construct", algebra_incomplete_note(&algebra));
+    }
+
+    // Arms D, E, F, E0, E1, F0, F1 delegate to Wave 2 hook when installed.
+    let Some(engine_hook) = hook else {
+        let reason = if alg_timed_out {
+            IncompleteReason::Timeout
+        } else {
+            IncompleteReason::NoApplicableTheory
+        };
+        return state.finish_incomplete(
+            reason,
+            "engine_hook_pending",
+            format!(
+                "arm {} requires Wave 2 engine hook; {}",
+                arm,
+                algebra_incomplete_note(&algebra)
+            ),
+        );
+    };
+
+    if state.timed_out() {
+        return state.finish_incomplete(
+            IncompleteReason::Timeout,
+            "replay",
+            "deadline reached before Wave 2 engine hook",
+        );
+    }
+
+    let hook_ctx = BlindHookContext {
+        spec,
+        arm,
+        manifest,
+        domain: admitted.domain,
+        placement: admitted.placement,
+        admitted: &admitted,
+        transitions: Some(&transitions),
+        algebra: Some(&algebra),
+        deadline: state.deadline,
+        remaining_work_units: state.remaining_work(),
+    };
+    let hook_t0 = Instant::now();
+    let result = engine_hook.run(&hook_ctx);
+    let hook_wall = hook_t0.elapsed().as_secs_f64();
+
+    if result.extra_milestones.is_empty() {
+        state.push_milestone("verify", hook_wall, 1);
+    } else {
+        for m in result.extra_milestones {
+            state.push_milestone(m.name, m.wall_seconds, m.work_units);
+        }
+    }
+    state.sub.metrics.membership_queries = state
+        .sub
+        .metrics
+        .membership_queries
+        .saturating_add(result.extra_membership_queries);
+    state.sub.metrics.sat_gates = state
+        .sub
+        .metrics
+        .sat_gates
+        .saturating_add(result.extra_sat_gates);
+    state.sub.metrics.cdcl_ticks = state
+        .sub
+        .metrics
+        .cdcl_ticks
+        .saturating_add(result.extra_cdcl_ticks);
+    state.sub.metrics.checker_work = state
+        .sub
+        .metrics
+        .checker_work
+        .saturating_add(result.extra_checker_work);
+    state.sub.metrics.inconclusive_replays = state
+        .sub
+        .metrics
+        .inconclusive_replays
+        .saturating_add(result.extra_inconclusive_replays);
+    state.sub.metrics.unsupported_replays = state
+        .sub
+        .metrics
+        .unsupported_replays
+        .saturating_add(result.extra_unsupported_replays);
+    state.sub.metrics.budget_exhausted_replays = state
+        .sub
+        .metrics
+        .budget_exhausted_replays
+        .saturating_add(result.extra_budget_exhausted_replays);
+    state.sub.metrics.out_of_domain_models = state
+        .sub
+        .metrics
+        .out_of_domain_models
+        .saturating_add(result.extra_out_of_domain_models);
+
+    match result.outcome {
+        BlindHookOutcome::PortableTheorem {
+            theorem_scope,
+            certificate_bytes,
+            notes,
+        } => {
+            if certificate_bytes.is_empty() {
+                return state.finish_incomplete(
+                    IncompleteReason::CheckerUnsupported,
+                    "verify",
+                    "hook returned portable_theorem with empty certificate bytes",
+                );
+            }
+            state.sub.claimed_outcome = BlindOutcome::PortableTheorem;
+            state.sub.proof_origin = "independent_checker".to_owned();
+            state.sub.theorem_scope = Some(theorem_scope);
+            state.sub.metrics.certificate_bytes = certificate_bytes.len() as u64;
+            if let Some(cache_dir) = &spec.cache_dir {
+                match write_certificate_atomic(cache_dir, &certificate_bytes) {
+                    Ok(rel) => state.sub.certificate_path = Some(rel),
+                    Err(err) => {
+                        return state.finish_incomplete(
+                            IncompleteReason::CertificateBudget,
+                            "export",
+                            format!("failed to persist portable certificate: {err}"),
+                        );
+                    }
+                }
+            }
+            state.sub.notes = notes;
+            state.finalize()
+        }
+        BlindHookOutcome::LiveTheoremOnly {
+            theorem_scope,
+            evidence_bytes,
+            notes,
+        } => state.finish_stage(
+            spec,
+            StageOutcome::LiveTheorem {
+                theorem_scope,
+                evidence_bytes,
+                notes,
+            },
+        ),
+        BlindHookOutcome::ReplayedDifference { witness, notes } => {
+            state.finish_stage(spec, StageOutcome::ReplayedDifference { witness, notes })
+        }
+        BlindHookOutcome::Incomplete {
+            reason,
+            first_failed_milestone,
+            notes,
+        } => state.finish_incomplete(reason, first_failed_milestone, notes),
+    }
+}

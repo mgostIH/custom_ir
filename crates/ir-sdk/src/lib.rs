@@ -261,6 +261,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blind;
 pub mod challenge;
 pub mod check;
 pub mod compare;
@@ -414,6 +415,13 @@ pub mod verify;
 pub mod view;
 pub mod workspace;
 
+pub use blind::{
+    ARM_MANIFESTS, ArmManifest, BlindArm, BlindCliArgs, BlindEngineHook, BlindHookContext,
+    BlindHookOutcome, BlindHookResult, BlindMetrics, BlindMilestone, BlindOutcome,
+    BlindSpecError, BlindSubject, BlindSubmission, BlindTaskSpec, BlindTrack, BlindWitness,
+    IncompleteReason, PAIRED_EDGES, SharingMode, TheoremScope, arm_manifest, run_blind_equiv,
+    run_blind_equiv_with_hook,
+};
 pub use check::{
     AddressGuardPolicy, CheckBuilder, CheckReport, CheckResult, CheckVerdict, ConditionalClaim,
     IsaCheckOptions, IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict,

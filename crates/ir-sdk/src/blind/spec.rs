@@ -1,0 +1,1148 @@
+//! Strict schema, task validation, and atomic certificate storage for blind evaluation.
+
+use std::{
+    collections::BTreeSet,
+    fmt,
+    fs::{self, OpenOptions},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use arch_common::{hex_bytes, sha256};
+use ir_core::io::WritePolicy;
+use ir_sat::compare::DisjointIoDomain;
+use serde::{Deserialize, Serialize};
+
+pub const PUBLIC_TASK_SCHEMA: &str = "w7_public_task_v2";
+pub const SUBMISSION_SCHEMA: &str = "w7_submission_v2";
+pub const SUPPORTED_ABI: &str = DisjointIoDomain::POLICY;
+pub const DEFAULT_CONTRACT_VERSION: &str = "w7_v2";
+pub const DEFAULT_TARGET_ARCH: &str = "x86_64";
+pub const DEFAULT_OBSERVATION_NAME: &str = "sysv_rax_out64";
+pub const DEFAULT_SPEC_NAME: &str = "total_disjoint_io_equiv";
+pub const DEFAULT_ENV_POLICY: &str = DisjointIoDomain::POLICY;
+pub const DEFAULT_INSTRUCTION_POLICY: &str = "x86_64_lossless_v1";
+pub const DEFAULT_MEMORY_MODEL: &str = "flat_ram_disjoint_io_v1";
+pub const DEFAULT_ADDRESS_GUARD_POLICY: &str = "retained_lossless_v1";
+pub const DEFAULT_LIFTING_POLICY: &str = "stripped_elf64_checked_mxcsr_v1";
+pub const DEFAULT_SUPPORTED_FRAGMENT: &str = "sysv_flat_ram_disjoint_io_v1";
+pub const CERTIFICATE_FILENAME: &str = "certificate.bin";
+
+pub const MAX_PUBLIC_TASK_BYTES: usize = 16 << 20;
+pub const MAX_IMAGE_FILE_BYTES: usize = 256 << 20;
+pub const MAX_CERTIFICATE_BYTES: usize = 64 << 20;
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+const LINUX_O_NOFOLLOW_NONBLOCK_CLOEXEC: i32 = 0o400000 | 0o4000 | 0o2000000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const LINUX_O_NOFOLLOW_NONBLOCK_CLOEXEC: i32 = 0o100000 | 0o4000 | 0o2000000;
+
+/// Validation or I/O error raised when reading or validating a blind task spec.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlindSpecError(pub String);
+
+impl BlindSpecError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+impl fmt::Display for BlindSpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlindSpecError {}
+
+/// Exact 10 experimental arms matching `tools/blind_harness/schema.py::Arm`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum BlindArm {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    E0,
+    E1,
+    F0,
+    F1,
+}
+
+impl BlindArm {
+    pub const ALL: [Self; 10] = [
+        Self::A,
+        Self::B,
+        Self::C,
+        Self::D,
+        Self::E,
+        Self::F,
+        Self::E0,
+        Self::E1,
+        Self::F0,
+        Self::F1,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+            Self::E => "E",
+            Self::F => "F",
+            Self::E0 => "E0",
+            Self::E1 => "E1",
+            Self::F0 => "F0",
+            Self::F1 => "F1",
+        }
+    }
+}
+
+impl fmt::Display for BlindArm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BlindArm {
+    type Err = BlindSpecError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "A" => Ok(Self::A),
+            "B" => Ok(Self::B),
+            "C" => Ok(Self::C),
+            "D" => Ok(Self::D),
+            "E" => Ok(Self::E),
+            "F" => Ok(Self::F),
+            "E0" => Ok(Self::E0),
+            "E1" => Ok(Self::E1),
+            "F0" => Ok(Self::F0),
+            "F1" => Ok(Self::F1),
+            other => Err(BlindSpecError::new(format!("unknown blind arm: {other:?}"))),
+        }
+    }
+}
+
+/// Evaluation track matching `tools/blind_harness/schema.py::Track`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum BlindTrack {
+    #[serde(rename = "track_1_supplied_entry")]
+    SuppliedEntry,
+    #[serde(rename = "track_2_recovered_entry")]
+    RecoveredEntry,
+}
+
+/// Outcome kind matching `tools/blind_harness/schema.py::OutcomeKind`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlindOutcome {
+    PortableTheorem,
+    LiveTheoremOnly,
+    ReplayedDifference,
+    Incomplete,
+    Rejected,
+}
+
+/// Theorem scope matching `tools/blind_harness/schema.py::TheoremScope`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TheoremScope {
+    PortableMachine,
+    PortableOriginalIr,
+    Conditional,
+    PartialCorrectness,
+    CheckedArithLemma,
+    RefutedVc,
+}
+
+/// Incomplete reason matching `tools/blind_harness/schema.py::IncompleteReason`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompleteReason {
+    UnsupportedInstruction,
+    UnsupportedEnvironment,
+    IncompleteControl,
+    TransitionRecovery,
+    DriverFailed,
+    CoordinateBudget,
+    NoApplicableTheory,
+    IncorrectCandidate,
+    InsufficientVocabulary,
+    IncompleteReachability,
+    InsufficientGrounding,
+    AlgebraBudget,
+    SolverBudget,
+    ReplayBudget,
+    ReplayInconclusive,
+    CertificateBudget,
+    CheckerUnsupported,
+    Timeout,
+}
+
+/// One subject binary in an equivalence task pair.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlindSubject {
+    pub role: String,
+    pub path: PathBuf,
+    pub image_filename: String,
+    pub image_sha256: String,
+    pub entry_pc: Option<u64>,
+    pub abi: String,
+    pub instruction_policy: String,
+    pub memory_model: String,
+    pub address_guard_policy: String,
+}
+
+/// Direct CLI constructor arguments for [`BlindTaskSpec::from_cli`].
+#[derive(Clone, Debug)]
+pub struct BlindCliArgs {
+    pub ref_path: PathBuf,
+    pub ref_entry: Option<u64>,
+    pub cand_path: PathBuf,
+    pub cand_entry: Option<u64>,
+    pub min_len: u64,
+    pub max_len: Option<u64>,
+    pub abi: String,
+    pub max_wall_s: f64,
+    pub max_work_units: u64,
+    pub cache_dir: Option<PathBuf>,
+}
+
+/// Validated blind binary-equivalence task specification.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlindTaskSpec {
+    pub task_id: String,
+    pub contract_version: String,
+    pub track: BlindTrack,
+    pub subjects: [BlindSubject; 2],
+    pub target_arch: String,
+    pub min_len: u64,
+    pub max_len: Option<u64>,
+    pub abi: String,
+    pub observation_name: String,
+    pub observation_digest: String,
+    pub spec_name: String,
+    pub spec_digest: String,
+    pub requires_total: bool,
+    pub environment_policy: String,
+    pub address_guard_policy: String,
+    pub lifting_policy: String,
+    pub supported_fragment: String,
+    pub max_wall_s: f64,
+    pub max_work_units: u64,
+    pub cache_dir: Option<PathBuf>,
+}
+
+/// Concrete witness payload matching `tools/blind_harness/schema.py::PrivateWitness`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BlindWitness {
+    pub input_bytes_hex: String,
+    pub environment_choices: Vec<(String, String)>,
+    pub expected_disagreement: String,
+}
+
+/// Per-milestone timing and work accounting matching `schema.py::Milestone`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlindMilestone {
+    pub name: String,
+    pub wall_seconds: f64,
+    pub work_units: u64,
+}
+
+/// Aggregate resource accounting matching `schema.py::ResourceMetrics`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlindMetrics {
+    pub wall_seconds: f64,
+    pub work_units: u64,
+    pub membership_queries: u64,
+    pub sat_gates: u64,
+    pub cdcl_ticks: u64,
+    pub certificate_bytes: u64,
+    pub checker_work: u64,
+    pub checker_max_memory_bytes: u64,
+    pub inconclusive_replays: u64,
+    pub unsupported_replays: u64,
+    pub budget_exhausted_replays: u64,
+    pub out_of_domain_models: u64,
+}
+
+/// Serialized submission matching `tools/blind_harness/schema.py::SubmittedResult`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlindSubmission {
+    pub schema: String,
+    pub task_id: String,
+    pub contract_version: String,
+    pub arm: BlindArm,
+    pub claimed_outcome: BlindOutcome,
+    pub subject_sha256s: Vec<String>,
+    pub entry_pcs: Vec<u64>,
+    pub domain_min_len: u64,
+    pub domain_max_len: Option<u64>,
+    pub observation_name: String,
+    pub observation_digest: String,
+    pub spec_name: String,
+    pub spec_digest: String,
+    pub is_total: bool,
+    pub environment_policy: String,
+    pub address_guard_policy: String,
+    pub lifting_policy: String,
+    pub cache_arm_owner: BlindArm,
+    pub cache_task_id: String,
+    pub proof_origin: String,
+    pub certificate_path: Option<String>,
+    pub theorem_scope: Option<TheoremScope>,
+    pub witness: Option<BlindWitness>,
+    pub incomplete_reason: Option<IncompleteReason>,
+    pub first_failed_milestone: Option<String>,
+    pub milestones: Vec<BlindMilestone>,
+    pub metrics: BlindMetrics,
+    pub notes: String,
+}
+
+impl BlindSubmission {
+    /// Construct a base submission copying every immutable binding field from `spec`.
+    pub fn base(spec: &BlindTaskSpec, arm: BlindArm) -> Self {
+        let entry_pcs = match (spec.subjects[0].entry_pc, spec.subjects[1].entry_pc) {
+            (Some(a), Some(b)) => vec![a, b],
+            _ => Vec::new(),
+        };
+        Self {
+            schema: SUBMISSION_SCHEMA.to_owned(),
+            task_id: spec.task_id.clone(),
+            contract_version: spec.contract_version.clone(),
+            arm,
+            claimed_outcome: BlindOutcome::Incomplete,
+            subject_sha256s: vec![
+                spec.subjects[0].image_sha256.clone(),
+                spec.subjects[1].image_sha256.clone(),
+            ],
+            entry_pcs,
+            domain_min_len: spec.min_len,
+            domain_max_len: spec.max_len,
+            observation_name: spec.observation_name.clone(),
+            observation_digest: spec.observation_digest.clone(),
+            spec_name: spec.spec_name.clone(),
+            spec_digest: spec.spec_digest.clone(),
+            is_total: spec.requires_total,
+            environment_policy: spec.environment_policy.clone(),
+            address_guard_policy: spec.address_guard_policy.clone(),
+            lifting_policy: spec.lifting_policy.clone(),
+            cache_arm_owner: arm,
+            cache_task_id: spec.task_id.clone(),
+            proof_origin: "none".to_owned(),
+            certificate_path: None,
+            theorem_scope: None,
+            witness: None,
+            incomplete_reason: None,
+            first_failed_milestone: None,
+            milestones: Vec::new(),
+            metrics: BlindMetrics::default(),
+            notes: String::new(),
+        }
+    }
+
+    /// Encode this submission as pretty JSON with finite-number discipline.
+    pub fn to_json_pretty(&self) -> Result<String, BlindSpecError> {
+        if !self.metrics.wall_seconds.is_finite() || self.metrics.wall_seconds < 0.0 {
+            return Err(BlindSpecError::new("metrics.wall_seconds must be finite and >= 0"));
+        }
+        serde_json::to_string_pretty(self)
+            .map_err(|e| BlindSpecError::new(format!("failed to serialize submission: {e}")))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPublicTask {
+    schema: String,
+    task_id: String,
+    track: BlindTrack,
+    subjects: Vec<RawSubjectDescriptor>,
+    binding: RawEvaluationBinding,
+    max_wall_seconds: f64,
+    max_work_units: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    allowed_hints: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSubjectDescriptor {
+    role: String,
+    image_filename: String,
+    image_sha256: String,
+    #[serde(default)]
+    entry_pc: Option<u64>,
+    abi: String,
+    instruction_policy: String,
+    memory_model: String,
+    address_guard_policy: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEvaluationBinding {
+    task_id: String,
+    contract_version: String,
+    track: BlindTrack,
+    subject_sha256s: Vec<String>,
+    #[serde(default)]
+    entry_pcs: Option<Vec<u64>>,
+    subject_abis: Vec<String>,
+    subject_instruction_policies: Vec<String>,
+    subject_memory_models: Vec<String>,
+    target_arch: String,
+    requested_domain_min_len: u64,
+    requested_domain_max_len: Option<u64>,
+    observation_digest: String,
+    observation_name: String,
+    spec_name: String,
+    spec_digest: String,
+    requires_total: bool,
+    environment_policy: String,
+    address_guard_policy: String,
+    lifting_policy: String,
+    supported_fragment: String,
+}
+
+fn is_lower_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_opaque_task_id(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("task-") else {
+        return false;
+    };
+    (12..=32).contains(&rest.len())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_image_filename(name: &str) -> Result<(), BlindSpecError> {
+    if name.is_empty()
+        || matches!(name, "." | ".." | "public_task.json" | "cache")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(BlindSpecError::new(format!("invalid image_filename {name:?}")));
+    }
+    Ok(())
+}
+
+/// Read a regular non-symlink file with a hard byte bound.
+pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BlindSpecError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        BlindSpecError::new(format!("cannot stat {}: {e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(BlindSpecError::new(format!(
+            "refusing symlink path {}",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(BlindSpecError::new(format!(
+            "expected regular file at {}",
+            path.display()
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(LINUX_O_NOFOLLOW_NONBLOCK_CLOEXEC);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        BlindSpecError::new(format!("cannot open {}: {e}", path.display()))
+    })?;
+    let opened = file.metadata().map_err(|e| {
+        BlindSpecError::new(format!("cannot inspect {}: {e}", path.display()))
+    })?;
+    if !opened.file_type().is_file() {
+        return Err(BlindSpecError::new(format!(
+            "opened object is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if opened.len() > max_bytes as u64 {
+        return Err(BlindSpecError::new(format!(
+            "file exceeds {max_bytes}-byte limit: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    (&mut file)
+        .take(max_bytes as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| BlindSpecError::new(format!("cannot read {}: {e}", path.display())))?;
+    if bytes.len() == max_bytes {
+        let mut extra = [0u8; 1];
+        match file.read_exact(&mut extra) {
+            Ok(()) => {
+                return Err(BlindSpecError::new(format!(
+                    "file exceeds {max_bytes}-byte limit: {}",
+                    path.display()
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(err) => {
+                return Err(BlindSpecError::new(format!(
+                    "cannot verify end of {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+fn check_regular_non_symlink(path: &Path, label: &str) -> Result<(), BlindSpecError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| BlindSpecError::new(format!("missing or unreadable {label} {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(BlindSpecError::new(format!(
+            "refusing symlink {label} {}",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(BlindSpecError::new(format!(
+            "{label} must be a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_cache_dir_safe(dir: &Path) -> Result<(), BlindSpecError> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(BlindSpecError::new(format!(
+                "refusing symlink cache_dir {}",
+                dir.display()
+            )));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(BlindSpecError::new(format!(
+                "cache_dir is not a directory: {}",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically persist certificate or live-kernel evidence bytes as `cache/certificate.bin`.
+pub fn write_certificate_atomic(cache_dir: &Path, bytes: &[u8]) -> Result<String, BlindSpecError> {
+    if bytes.is_empty() {
+        return Err(BlindSpecError::new("refusing to write empty certificate"));
+    }
+    if bytes.len() > MAX_CERTIFICATE_BYTES {
+        return Err(BlindSpecError::new(format!(
+            "certificate exceeds {MAX_CERTIFICATE_BYTES}-byte limit"
+        )));
+    }
+    check_cache_dir_safe(cache_dir)?;
+    if !cache_dir.exists() {
+        fs::create_dir_all(cache_dir).map_err(|e| {
+            BlindSpecError::new(format!("cannot create cache_dir {}: {e}", cache_dir.display()))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    check_cache_dir_safe(cache_dir)?;
+    let dest = cache_dir.join(CERTIFICATE_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && (meta.file_type().is_symlink() || meta.file_type().is_dir())
+    {
+        return Err(BlindSpecError::new(format!(
+            "refusing unsafe certificate target {}",
+            dest.display()
+        )));
+    }
+    ir_core::io::write_atomic_bytes(&dest, WritePolicy::Replace, bytes)
+        .map_err(|e| BlindSpecError::new(format!("cannot write {}: {e}", dest.display())))?;
+    Ok(CERTIFICATE_FILENAME.to_owned())
+}
+
+/// Validate strict hex witness encoding and length bounds against `spec`.
+pub(crate) fn validate_witness_against_spec(
+    spec: &BlindTaskSpec,
+    witness: &BlindWitness,
+) -> Result<(), BlindSpecError> {
+    if !witness.input_bytes_hex.len().is_multiple_of(2)
+        || !witness
+            .input_bytes_hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(BlindSpecError::new("witness input_bytes_hex is not valid hex"));
+    }
+    let len = (witness.input_bytes_hex.len() / 2) as u64;
+    if len < spec.min_len || spec.max_len.is_some_and(|max| len > max) {
+        return Err(BlindSpecError::new("witness length lies outside task domain"));
+    }
+    let mut env = std::collections::BTreeMap::new();
+    for (k, v) in &witness.environment_choices {
+        if !matches!(
+            k.as_str(),
+            "environment_policy" | "address_guard_policy" | "lifting_policy"
+        ) {
+            return Err(BlindSpecError::new(format!("unknown witness env key: {k:?}")));
+        }
+        if env.insert(k.as_str(), v.as_str()).is_some() {
+            return Err(BlindSpecError::new(format!("duplicate witness env key: {k:?}")));
+        }
+    }
+    if env.get("environment_policy").copied() != Some(spec.environment_policy.as_str()) {
+        return Err(BlindSpecError::new("witness environment_policy mismatch"));
+    }
+    if let Some(guard) = env.get("address_guard_policy").copied()
+        && guard != spec.address_guard_policy
+    {
+        return Err(BlindSpecError::new("witness address_guard_policy mismatch"));
+    }
+    if let Some(lift) = env.get("lifting_policy").copied()
+        && lift != spec.lifting_policy
+    {
+        return Err(BlindSpecError::new("witness lifting_policy mismatch"));
+    }
+    Ok(())
+}
+
+impl BlindTaskSpec {
+    /// Parse and validate a `w7_public_task_v2` manifest from disk without following symlinks.
+    pub fn from_public_task(path: &Path, cache_dir: Option<PathBuf>) -> Result<Self, BlindSpecError> {
+        let task_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(meta) = fs::symlink_metadata(task_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(BlindSpecError::new(format!(
+                "refusing symlink task directory {}",
+                task_dir.display()
+            )));
+        }
+        let raw = read_regular_nofollow(path, MAX_PUBLIC_TASK_BYTES)?;
+        let parsed: RawPublicTask = serde_json::from_slice(&raw)
+            .map_err(|e| BlindSpecError::new(format!("invalid public_task.json: {e}")))?;
+
+        if parsed.schema != PUBLIC_TASK_SCHEMA {
+            return Err(BlindSpecError::new(format!(
+                "unsupported schema {:?}, expected {PUBLIC_TASK_SCHEMA:?}",
+                parsed.schema
+            )));
+        }
+        if parsed.task_id != parsed.binding.task_id || parsed.track != parsed.binding.track {
+            return Err(BlindSpecError::new(
+                "public task header disagrees with evaluation binding",
+            ));
+        }
+        if parsed.subjects.len() != 2 {
+            return Err(BlindSpecError::new(format!(
+                "expected 2 subjects for binary equivalence, got {}",
+                parsed.subjects.len()
+            )));
+        }
+        let b = &parsed.binding;
+        if b.subject_sha256s.len() != 2
+            || b.subject_abis.len() != 2
+            || b.subject_instruction_policies.len() != 2
+            || b.subject_memory_models.len() != 2
+        {
+            return Err(BlindSpecError::new(
+                "evaluation binding subject arrays must have length 2",
+            ));
+        }
+
+        let binding_pcs: [Option<u64>; 2] = match parsed.track {
+            BlindTrack::SuppliedEntry => {
+                let Some(pcs) = &b.entry_pcs else {
+                    return Err(BlindSpecError::new(
+                        "track_1_supplied_entry requires binding.entry_pcs",
+                    ));
+                };
+                if pcs.len() != 2 {
+                    return Err(BlindSpecError::new("binding.entry_pcs must have length 2"));
+                }
+                [Some(pcs[0]), Some(pcs[1])]
+            }
+            BlindTrack::RecoveredEntry => {
+                if b.entry_pcs.is_some() {
+                    return Err(BlindSpecError::new(
+                        "track_2_recovered_entry must omit binding.entry_pcs",
+                    ));
+                }
+                [None, None]
+            }
+        };
+
+        let mut seen_names = BTreeSet::new();
+        let mut built = Vec::with_capacity(2);
+        for (i, desc) in parsed.subjects.into_iter().enumerate() {
+            validate_image_filename(&desc.image_filename)?;
+            if !seen_names.insert(desc.image_filename.clone()) {
+                return Err(BlindSpecError::new(format!(
+                    "duplicate image_filename {:?}",
+                    desc.image_filename
+                )));
+            }
+            if parsed.track == BlindTrack::SuppliedEntry && desc.entry_pc.is_none() {
+                return Err(BlindSpecError::new(format!(
+                    "track_1_supplied_entry requires entry_pc on subject {i}"
+                )));
+            }
+            if parsed.track == BlindTrack::RecoveredEntry && desc.entry_pc.is_some() {
+                return Err(BlindSpecError::new(format!(
+                    "track_2_recovered_entry must omit entry_pc on subject {i}"
+                )));
+            }
+            if desc.entry_pc != binding_pcs[i]
+                || desc.image_sha256 != b.subject_sha256s[i]
+                || desc.abi != b.subject_abis[i]
+                || desc.instruction_policy != b.subject_instruction_policies[i]
+                || desc.memory_model != b.subject_memory_models[i]
+                || desc.address_guard_policy != b.address_guard_policy
+            {
+                return Err(BlindSpecError::new(format!(
+                    "subject descriptor {i} disagrees with evaluation binding"
+                )));
+            }
+            let subj_path = task_dir.join(&desc.image_filename);
+            check_regular_non_symlink(&subj_path, "subject image")?;
+            built.push(BlindSubject {
+                role: desc.role,
+                path: subj_path,
+                image_filename: desc.image_filename,
+                image_sha256: desc.image_sha256,
+                entry_pc: desc.entry_pc,
+                abi: desc.abi,
+                instruction_policy: desc.instruction_policy,
+                memory_model: desc.memory_model,
+                address_guard_policy: desc.address_guard_policy,
+            });
+        }
+        let subjects: [BlindSubject; 2] = built
+            .try_into()
+            .map_err(|_| BlindSpecError::new("expected exactly 2 subjects"))?;
+
+        let spec = Self {
+            task_id: parsed.task_id,
+            contract_version: parsed.binding.contract_version,
+            track: parsed.track,
+            subjects,
+            target_arch: parsed.binding.target_arch,
+            min_len: parsed.binding.requested_domain_min_len,
+            max_len: parsed.binding.requested_domain_max_len,
+            abi: parsed.binding.subject_abis[0].clone(),
+            observation_name: parsed.binding.observation_name,
+            observation_digest: parsed.binding.observation_digest,
+            spec_name: parsed.binding.spec_name,
+            spec_digest: parsed.binding.spec_digest,
+            requires_total: parsed.binding.requires_total,
+            environment_policy: parsed.binding.environment_policy,
+            address_guard_policy: parsed.binding.address_guard_policy,
+            lifting_policy: parsed.binding.lifting_policy,
+            supported_fragment: parsed.binding.supported_fragment,
+            max_wall_s: parsed.max_wall_seconds,
+            max_work_units: parsed.max_work_units,
+            cache_dir,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Construct and validate a task specification directly from CLI arguments.
+    pub fn from_cli(args: BlindCliArgs) -> Result<Self, BlindSpecError> {
+        let ref_bytes = read_regular_nofollow(&args.ref_path, MAX_IMAGE_FILE_BYTES)?;
+        let cand_bytes = read_regular_nofollow(&args.cand_path, MAX_IMAGE_FILE_BYTES)?;
+        let ref_sha = hex_bytes(&sha256::digest(&ref_bytes));
+        let cand_sha = hex_bytes(&sha256::digest(&cand_bytes));
+        let ref_name = args
+            .ref_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ref.bin")
+            .to_owned();
+        let cand_name = args
+            .cand_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("cand.bin")
+            .to_owned();
+        let track = match (args.ref_entry, args.cand_entry) {
+            (Some(_), Some(_)) => BlindTrack::SuppliedEntry,
+            (None, None) => BlindTrack::RecoveredEntry,
+            _ => {
+                return Err(BlindSpecError::new(
+                    "both ref_entry and cand_entry must be supplied together or both omitted",
+                ));
+            }
+        };
+        let obs_digest = hex_bytes(&sha256::digest(DEFAULT_OBSERVATION_NAME.as_bytes()));
+        let spec_digest = hex_bytes(&sha256::digest(DEFAULT_SPEC_NAME.as_bytes()));
+        let mut id_input = Vec::new();
+        id_input.extend_from_slice(ref_sha.as_bytes());
+        id_input.push(0);
+        id_input.extend_from_slice(cand_sha.as_bytes());
+        id_input.push(0);
+        id_input.extend_from_slice(&args.min_len.to_le_bytes());
+        id_input.extend_from_slice(&args.max_len.unwrap_or(u64::MAX).to_le_bytes());
+        id_input.extend_from_slice(&args.ref_entry.unwrap_or(0).to_le_bytes());
+        id_input.extend_from_slice(&args.cand_entry.unwrap_or(0).to_le_bytes());
+        let task_hash = hex_bytes(&sha256::digest(&id_input));
+        let task_id = format!("task-{}", &task_hash[..16]);
+
+        let spec = Self {
+            task_id,
+            contract_version: DEFAULT_CONTRACT_VERSION.to_owned(),
+            track,
+            subjects: [
+                BlindSubject {
+                    role: "ref".to_owned(),
+                    path: args.ref_path,
+                    image_filename: ref_name,
+                    image_sha256: ref_sha,
+                    entry_pc: args.ref_entry,
+                    abi: args.abi.clone(),
+                    instruction_policy: DEFAULT_INSTRUCTION_POLICY.to_owned(),
+                    memory_model: DEFAULT_MEMORY_MODEL.to_owned(),
+                    address_guard_policy: DEFAULT_ADDRESS_GUARD_POLICY.to_owned(),
+                },
+                BlindSubject {
+                    role: "cand".to_owned(),
+                    path: args.cand_path,
+                    image_filename: cand_name,
+                    image_sha256: cand_sha,
+                    entry_pc: args.cand_entry,
+                    abi: args.abi.clone(),
+                    instruction_policy: DEFAULT_INSTRUCTION_POLICY.to_owned(),
+                    memory_model: DEFAULT_MEMORY_MODEL.to_owned(),
+                    address_guard_policy: DEFAULT_ADDRESS_GUARD_POLICY.to_owned(),
+                },
+            ],
+            target_arch: DEFAULT_TARGET_ARCH.to_owned(),
+            min_len: args.min_len,
+            max_len: args.max_len,
+            abi: args.abi,
+            observation_name: DEFAULT_OBSERVATION_NAME.to_owned(),
+            observation_digest: obs_digest,
+            spec_name: DEFAULT_SPEC_NAME.to_owned(),
+            spec_digest,
+            requires_total: true,
+            environment_policy: DEFAULT_ENV_POLICY.to_owned(),
+            address_guard_policy: DEFAULT_ADDRESS_GUARD_POLICY.to_owned(),
+            lifting_policy: DEFAULT_LIFTING_POLICY.to_owned(),
+            supported_fragment: DEFAULT_SUPPORTED_FRAGMENT.to_owned(),
+            max_wall_s: args.max_wall_s,
+            max_work_units: args.max_work_units,
+            cache_dir: args.cache_dir,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Enforce strict domain, ABI, budget, digest, and path-safety invariants.
+    pub fn validate(&self) -> Result<(), BlindSpecError> {
+        if !is_opaque_task_id(&self.task_id) {
+            return Err(BlindSpecError::new(format!(
+                "task_id must match task-<12..32 lowercase hex>, got {:?}",
+                self.task_id
+            )));
+        }
+        if self.contract_version.is_empty()
+            || self.observation_name.is_empty()
+            || self.spec_name.is_empty()
+        {
+            return Err(BlindSpecError::new(
+                "contract_version, observation_name, and spec_name must be non-empty",
+            ));
+        }
+        if self.abi != SUPPORTED_ABI {
+            return Err(BlindSpecError::new(format!(
+                "unsupported ABI {:?}, expected {SUPPORTED_ABI:?}",
+                self.abi
+            )));
+        }
+        if self.max_len.is_some_and(|max| max < self.min_len) {
+            return Err(BlindSpecError::new(format!(
+                "max_len {:?} is less than min_len {}",
+                self.max_len, self.min_len
+            )));
+        }
+        DisjointIoDomain::new(self.min_len, self.max_len)
+            .map_err(|e| BlindSpecError::new(format!("invalid disjoint I/O domain: {e}")))?;
+        if !self.max_wall_s.is_finite() || self.max_wall_s <= 0.0 {
+            return Err(BlindSpecError::new(
+                "max_wall_s must be finite and strictly positive",
+            ));
+        }
+        if self.max_work_units == 0 {
+            return Err(BlindSpecError::new("max_work_units must be > 0"));
+        }
+        if !is_lower_hex(&self.observation_digest, 64) {
+            return Err(BlindSpecError::new("observation_digest must be 64 lowercase hex chars"));
+        }
+        if !is_lower_hex(&self.spec_digest, 64) {
+            return Err(BlindSpecError::new("spec_digest must be 64 lowercase hex chars"));
+        }
+        for (i, subj) in self.subjects.iter().enumerate() {
+            if subj.abi != SUPPORTED_ABI {
+                return Err(BlindSpecError::new(format!(
+                    "subject {i} has unsupported ABI {:?}",
+                    subj.abi
+                )));
+            }
+            if !is_lower_hex(&subj.image_sha256, 64) {
+                return Err(BlindSpecError::new(format!(
+                    "subject {i} image_sha256 must be 64 lowercase hex chars"
+                )));
+            }
+            match (self.track, subj.entry_pc) {
+                (BlindTrack::SuppliedEntry, None) => {
+                    return Err(BlindSpecError::new(format!(
+                        "subject {i} missing entry_pc for track_1_supplied_entry"
+                    )));
+                }
+                (BlindTrack::RecoveredEntry, Some(_)) => {
+                    return Err(BlindSpecError::new(format!(
+                        "subject {i} must omit entry_pc for track_2_recovered_entry"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if let Some(dir) = &self.cache_dir {
+            check_cache_dir_safe(dir)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ir-sdk-blind-spec-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_public_task_fixture(dir: &Path, recovered: bool) -> (PathBuf, String, String) {
+        let ref_bytes = b"ref-image-bytes".to_vec();
+        let cand_bytes = b"cand-image-bytes".to_vec();
+        let ref_sha = hex_bytes(&sha256::digest(&ref_bytes));
+        let cand_sha = hex_bytes(&sha256::digest(&cand_bytes));
+        fs::write(dir.join("ref.elf"), &ref_bytes).expect("write ref");
+        fs::write(dir.join("cand.elf"), &cand_bytes).expect("write cand");
+        let obs_sha = hex_bytes(&sha256::digest(DEFAULT_OBSERVATION_NAME.as_bytes()));
+        let spec_sha = hex_bytes(&sha256::digest(DEFAULT_SPEC_NAME.as_bytes()));
+        let task_id = format!("task-{}", "a".repeat(16));
+        let track = if recovered {
+            "track_2_recovered_entry"
+        } else {
+            "track_1_supplied_entry"
+        };
+        let mut s0 = serde_json::json!({
+            "role": "ref",
+            "image_filename": "ref.elf",
+            "image_sha256": ref_sha,
+            "abi": SUPPORTED_ABI,
+            "instruction_policy": DEFAULT_INSTRUCTION_POLICY,
+            "memory_model": DEFAULT_MEMORY_MODEL,
+            "address_guard_policy": DEFAULT_ADDRESS_GUARD_POLICY,
+        });
+        let mut s1 = serde_json::json!({
+            "role": "cand",
+            "image_filename": "cand.elf",
+            "image_sha256": cand_sha,
+            "abi": SUPPORTED_ABI,
+            "instruction_policy": DEFAULT_INSTRUCTION_POLICY,
+            "memory_model": DEFAULT_MEMORY_MODEL,
+            "address_guard_policy": DEFAULT_ADDRESS_GUARD_POLICY,
+        });
+        let mut binding = serde_json::json!({
+            "task_id": task_id,
+            "contract_version": DEFAULT_CONTRACT_VERSION,
+            "track": track,
+            "subject_sha256s": [ref_sha, cand_sha],
+            "subject_abis": [SUPPORTED_ABI, SUPPORTED_ABI],
+            "subject_instruction_policies": [DEFAULT_INSTRUCTION_POLICY, DEFAULT_INSTRUCTION_POLICY],
+            "subject_memory_models": [DEFAULT_MEMORY_MODEL, DEFAULT_MEMORY_MODEL],
+            "target_arch": DEFAULT_TARGET_ARCH,
+            "requested_domain_min_len": 0,
+            "requested_domain_max_len": null,
+            "observation_digest": obs_sha,
+            "observation_name": DEFAULT_OBSERVATION_NAME,
+            "spec_name": DEFAULT_SPEC_NAME,
+            "spec_digest": spec_sha,
+            "requires_total": true,
+            "environment_policy": DEFAULT_ENV_POLICY,
+            "address_guard_policy": DEFAULT_ADDRESS_GUARD_POLICY,
+            "lifting_policy": DEFAULT_LIFTING_POLICY,
+            "supported_fragment": DEFAULT_SUPPORTED_FRAGMENT,
+        });
+        if !recovered {
+            s0["entry_pc"] = serde_json::json!(4096u64);
+            s1["entry_pc"] = serde_json::json!(8192u64);
+            binding["entry_pcs"] = serde_json::json!([4096u64, 8192u64]);
+        }
+        let manifest = serde_json::json!({
+            "schema": PUBLIC_TASK_SCHEMA,
+            "task_id": task_id,
+            "track": track,
+            "subjects": [s0, s1],
+            "binding": binding,
+            "max_wall_seconds": 30.0,
+            "max_work_units": 5000,
+            "allowed_hints": [],
+        });
+        let path = dir.join("public_task.json");
+        fs::write(&path, serde_json::to_vec_pretty(&manifest).expect("json")).expect("write");
+        (path, ref_sha, cand_sha)
+    }
+
+    #[test]
+    fn public_task_parses_both_tracks_and_rejects_invalid_specs() {
+        let dir = temp_dir("valid");
+        let (path, ref_sha, cand_sha) = write_public_task_fixture(&dir, false);
+        let spec = BlindTaskSpec::from_public_task(&path, None).expect("valid track 1");
+        assert_eq!(spec.track, BlindTrack::SuppliedEntry);
+        assert_eq!(spec.subjects[0].image_sha256, ref_sha);
+        assert_eq!(spec.subjects[1].image_sha256, cand_sha);
+        assert_eq!(spec.subjects[0].entry_pc, Some(4096));
+        assert_eq!(spec.max_len, None);
+
+        // Bad lengths.
+        let mut bad = spec.clone();
+        bad.min_len = 5;
+        bad.max_len = Some(4);
+        assert!(bad.validate().is_err());
+
+        // Bad ABI.
+        let mut bad = spec.clone();
+        bad.abi = "other_abi".to_owned();
+        assert!(bad.validate().is_err());
+
+        // Non-finite and non-positive wall budget.
+        for wall in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut bad = spec.clone();
+            bad.max_wall_s = wall;
+            assert!(bad.validate().is_err(), "wall={wall}");
+        }
+
+        // Zero work units.
+        let mut bad = spec.clone();
+        bad.max_work_units = 0;
+        assert!(bad.validate().is_err());
+
+        // Missing entry PC on track 1.
+        let mut bad = spec.clone();
+        bad.subjects[0].entry_pc = None;
+        assert!(bad.validate().is_err());
+
+        // Track 2 omits entry_pc cleanly.
+        let dir2 = temp_dir("track2");
+        let (path2, _, _) = write_public_task_fixture(&dir2, true);
+        let spec2 = BlindTaskSpec::from_public_task(&path2, None).expect("valid track 2");
+        assert_eq!(spec2.track, BlindTrack::RecoveredEntry);
+        assert_eq!(spec2.subjects[0].entry_pc, None);
+        assert_eq!(spec2.subjects[1].entry_pc, None);
+
+        // Missing entry_pc on track 1 manifest must be rejected.
+        let raw_t2 = fs::read_to_string(&path2).expect("read");
+        let raw_bad_t1 = raw_t2.replace("track_2_recovered_entry", "track_1_supplied_entry");
+        let bad_t1_path = dir2.join("bad_t1.json");
+        fs::write(&bad_t1_path, raw_bad_t1).expect("write");
+        assert!(BlindTaskSpec::from_public_task(&bad_t1_path, None).is_err());
+
+        // Symlinked public_task.json must be rejected.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&path, &link).expect("symlink");
+            assert!(BlindTaskSpec::from_public_task(&link, None).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn submission_json_schema_round_trips_and_writes_cert_atomically() {
+        let dir = temp_dir("roundtrip");
+        let (path, _, _) = write_public_task_fixture(&dir, false);
+        let cache = dir.join("cache");
+        let spec = BlindTaskSpec::from_public_task(&path, Some(cache.clone())).expect("spec");
+        let mut sub = BlindSubmission::base(&spec, BlindArm::B);
+        sub.claimed_outcome = BlindOutcome::LiveTheoremOnly;
+        sub.proof_origin = "live_kernel".to_owned();
+        sub.theorem_scope = Some(TheoremScope::PortableMachine);
+        sub.certificate_path = Some(write_certificate_atomic(&cache, b"evidence").expect("cert"));
+        sub.first_failed_milestone = Some("export".to_owned());
+        sub.milestones.push(BlindMilestone {
+            name: "admit".to_owned(),
+            wall_seconds: 0.01,
+            work_units: 2,
+        });
+        sub.metrics.wall_seconds = 0.02;
+        sub.metrics.work_units = 2;
+        sub.metrics.certificate_bytes = 8;
+
+        let encoded = sub.to_json_pretty().expect("serialize");
+        let value: serde_json::Value = serde_json::from_str(&encoded).expect("value");
+        assert_eq!(value["schema"], SUBMISSION_SCHEMA);
+        assert_eq!(value["arm"], "B");
+        assert_eq!(value["claimed_outcome"], "live_theorem_only");
+        assert_eq!(value["certificate_path"], "certificate.bin");
+        assert_eq!(value["domain_min_len"], 0);
+        assert!(value["domain_max_len"].is_null());
+        assert_eq!(value["is_total"], true);
+
+        let decoded: BlindSubmission = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, sub);
+        assert_eq!(
+            fs::read(cache.join("certificate.bin")).expect("read cert"),
+            b"evidence"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blind_arm_round_trips_display_and_from_str() {
+        for arm in BlindArm::ALL {
+            assert_eq!(BlindArm::from_str(arm.as_str()), Ok(arm));
+            assert_eq!(arm.to_string(), arm.as_str());
+        }
+        assert!(BlindArm::from_str("Z").is_err());
+    }
+}
