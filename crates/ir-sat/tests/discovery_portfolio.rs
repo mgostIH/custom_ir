@@ -1321,6 +1321,7 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
     let model = db
         .insert(
             Evidence::SymbolicModel {
+                scope: scope().into(),
                 model: 4,
                 input: Arc::from(&b"ok"[..]),
             },
@@ -1336,9 +1337,41 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
         .expect("bounded miss")
         .id;
     let cut = db
-        .insert(Evidence::SyntheticCut { snapshot: 3 }, Retention::Reusable)
+        .insert(
+            Evidence::SyntheticCut {
+                scope: scope().into(),
+                snapshot: 3,
+            },
+            Retention::Reusable,
+        )
         .expect("cut")
         .id;
+    // Foreign scope records must be rejected on admission.
+    let other_scope = EvidenceScope::from(ExperimentScope {
+        memory: 99,
+        ..scope()
+    });
+    assert_eq!(
+        db.insert(
+            Evidence::SyntheticCut {
+                scope: other_scope.clone(),
+                snapshot: 3,
+            },
+            Retention::Reusable,
+        ),
+        Err(EvidenceError::WrongScope)
+    );
+    assert_eq!(
+        db.insert(
+            Evidence::SymbolicModel {
+                scope: other_scope,
+                model: 4,
+                input: Arc::from(&b"ok"[..]),
+            },
+            Retention::Reusable,
+        ),
+        Err(EvidenceError::WrongScope)
+    );
     let expected = EvidenceScope::from(scope());
     for id in [model, miss, cut] {
         assert_eq!(
@@ -1738,10 +1771,27 @@ fn changing_dfa_preserves_raw_guarded_steps_and_rejects_stale_labels() {
         context: ContextKey(3),
         evidence: TransitionEvidence::GuardedOverapprox { guard_id: 4 },
     };
+    let step_ev = Evidence::Transition {
+        scope: scope().into(),
+        step: raw,
+    };
     let step = db
-        .insert(Evidence::Transition(raw), Retention::Reusable)
+        .insert(step_ev.clone(), Retention::Reusable)
         .expect("raw")
         .id;
+    assert_eq!(
+        db.insert(
+            Evidence::Transition {
+                scope: EvidenceScope::from(ExperimentScope {
+                    memory: 42,
+                    ..scope()
+                }),
+                step: raw,
+            },
+            Retention::Reusable,
+        ),
+        Err(EvidenceError::WrongScope)
+    );
     let implication = Evidence::Implication {
         step,
         dfa,
@@ -1788,7 +1838,7 @@ fn changing_dfa_preserves_raw_guarded_steps_and_rejects_stale_labels() {
     let (stamp, revised_edge) = db.view().ice_edge(revised, &expected).expect("revised");
     assert_eq!(Some(stamp), next.dfa);
     assert_ne!(edge.source_class, revised_edge.source_class);
-    assert_eq!(db.view().get(step), Some(&Evidence::Transition(raw)));
+    assert_eq!(db.view().get(step), Some(&step_ev));
     assert_eq!(
         db.view().ice_edge(label, &expected),
         Err(EvidenceError::InvalidDependency)
@@ -1824,8 +1874,12 @@ fn retired_dfa_cannot_return_even_after_an_unlabeled_epoch() {
         context: ContextKey(4),
         evidence: TransitionEvidence::GuardedOverapprox { guard_id: 5 },
     };
+    let step_ev = Evidence::Transition {
+        scope: scope().into(),
+        step: raw,
+    };
     let step = db
-        .insert(Evidence::Transition(raw), Retention::Reusable)
+        .insert(step_ev.clone(), Retention::Reusable)
         .expect("step")
         .id;
     let label = db
@@ -1846,7 +1900,7 @@ fn retired_dfa_cannot_return_even_after_an_unlabeled_epoch() {
     for retired in [a, b] {
         assert_eq!(db.advance(epoch(Some(retired))), Err(EvidenceError::Stale));
     }
-    assert_eq!(db.view().get(step), Some(&Evidence::Transition(raw)));
+    assert_eq!(db.view().get(step), Some(&step_ev));
 
     let mut bounded = EvidenceStore::new(scope(), epoch(Some(a)), 1, 4096).expect("store");
     assert_eq!(bounded.advance(epoch(Some(b))), Ok(vec![]));

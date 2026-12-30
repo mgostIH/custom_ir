@@ -658,6 +658,7 @@ impl Scheduler {
         result: WorkResult,
         record: u64,
         unpublished: u64,
+        protected: &std::collections::BTreeMap<EvidenceId, usize>,
     ) -> Result<(), Stop> {
         let exhausted = |limit| Stop::Exhausted {
             unit: Some(unit.id),
@@ -692,8 +693,9 @@ impl Scheduler {
                 charged = charged.with(memory, charged.get(memory).max(record + KEY_BYTES));
             }
             let before = u64::try_from(store.retained_bytes()).unwrap_or(u64::MAX);
-            let (admission, evicted) =
-                store.insert_tracked(evidence, tier).map_err(|e| match e {
+            let (admission, evicted) = store
+                .insert_tracked_preserving(evidence, tier, protected)
+                .map_err(|e| match e {
                     EvidenceError::Records => exhausted(Limit::EvidenceRecords),
                     EvidenceError::Bytes => exhausted(Limit::EvidenceBytes),
                     EvidenceError::Stale
@@ -851,12 +853,29 @@ impl Scheduler {
             }
             self.ledger.high_water_bytes = self.ledger.high_water_bytes.max(peak);
             let mut failure = None;
+            let mut protected = std::collections::BTreeMap::<EvidenceId, usize>::new();
+            for (_, result) in &results {
+                if let Some((ev, _)) = &result.evidence
+                    && let Some(parent) = ev.parent()
+                {
+                    *protected.entry(parent).or_default() += 1;
+                }
+            }
             // Scratch is gone, but each result still owns its evidence until
-            // publication. Include the current record and all later siblings
-            // while charging its key, even if the bounded store evicts it.
+            // publication. Protect parents referenced by later siblings so an
+            // earlier sibling cannot evict an ancestor used in the same epoch.
             for (unit, result) in results {
+                if let Some((ev, _)) = &result.evidence
+                    && let Some(parent) = ev.parent()
+                    && let Some(count) = protected.get_mut(&parent)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        protected.remove(&parent);
+                    }
+                }
                 let record = result.evidence_bytes();
-                if let Err(stop) = self.publish(store, unit, result, record, unpublished) {
+                if let Err(stop) = self.publish(store, unit, result, record, unpublished, &protected) {
                     failure.get_or_insert(stop);
                 }
                 unpublished = unpublished.saturating_sub(record);

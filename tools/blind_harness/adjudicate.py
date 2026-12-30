@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import hashlib
 import json
 import math
 import os
@@ -251,8 +252,8 @@ def _validate_witness(binding: EvaluationBinding, witness: PrivateWitness) -> st
 
 def _check_subject_images(
     task: PublicTask, public_dir: Path
-) -> tuple[list[Path], list[str], str | None]:
-    subject_paths: list[Path] = []
+) -> tuple[list[tuple[str, bytes]], list[str], str | None]:
+    snapshots: list[tuple[str, bytes]] = []
     disk_hashes: list[str] = []
     if public_dir.is_symlink():
         return ([], [], "symlinked_public_dir")
@@ -262,12 +263,31 @@ def _check_subject_images(
             return ([], [], "symlinked_or_escaped_subject_image")
         if not path.is_file():
             return ([], [], "missing_public_subject_image")
-        disk_hash = sha256_file(path)
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return ([], [], "unreadable_public_subject_image")
+        disk_hash = hashlib.sha256(raw).hexdigest()
         if disk_hash != desc.image_sha256:
             return ([], [], "byte_different_public_image")
-        subject_paths.append(path)
+        snapshots.append((desc.image_filename, raw))
         disk_hashes.append(disk_hash)
-    return (subject_paths, disk_hashes, None)
+    return (snapshots, disk_hashes, None)
+
+
+def _with_immutable_snapshots(
+    snapshots: list[tuple[str, bytes]],
+    fn: Callable[[tuple[Path, ...]], tuple[bool, str]],
+) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="blind-replay-") as tmp_dir:
+        root = Path(tmp_dir)
+        paths: list[Path] = []
+        for name, raw in snapshots:
+            snap_path = root / name
+            snap_path.write_bytes(raw)
+            os.chmod(snap_path, 0o400)
+            paths.append(snap_path)
+        return fn(tuple(paths))
 
 
 def validate_negative_twin(
@@ -281,14 +301,16 @@ def validate_negative_twin(
         raise SchemaError("GroundTruth task_id does not match PublicTask")
     if truth.expected != ExpectedOutcome.DIFFERENT:
         return
-    subject_paths, _, img_err = _check_subject_images(task, public_dir)
+    snapshots, _, img_err = _check_subject_images(task, public_dir)
     if img_err is not None:
         raise CorpusValidationError(f"negative twin {task.task_id}: {img_err}")
     for witness in truth.known_differences:
         w_err = _validate_witness(task.binding, witness)
         if w_err is not None:
             raise CorpusValidationError(f"negative twin {task.task_id}: {w_err}")
-        differs, _ = witness_replay_fn(tuple(subject_paths), task.binding, witness)
+        differs, _ = _with_immutable_snapshots(
+            snapshots, lambda paths, w=witness: witness_replay_fn(paths, task.binding, w)
+        )
         if not differs:
             raise CorpusValidationError(
                 f"negative twin {task.task_id} failed to diverge on retained witness"
@@ -351,6 +373,8 @@ def adjudicate_submission(
     *,
     discovery_root: Path,
     arm_cache_dir: Path | None = None,
+    cache_root: Path | None = None,
+    foreign_cache_roots: tuple[Path, ...] = (),
     private_paths: tuple[Path, ...] = (),
     verifier_fn: VerifierFn | None = None,
     live_verifier_fn: VerifierFn | None = None,
@@ -430,6 +454,9 @@ def adjudicate_submission(
     # 12. Ensure discovery_root and private_paths stay disjoint and inspect accessed paths.
     disc_resolved = discovery_root.resolve(strict=False)
     priv_resolved = tuple(p.resolve(strict=False) for p in private_paths)
+    foreign_resolved = tuple(p.resolve(strict=False) for p in foreign_cache_roots)
+    cache_root_resolved = cache_root.resolve(strict=False) if cache_root is not None else None
+    arm_cache_resolved = arm_cache_dir.resolve(strict=False) if arm_cache_dir is not None else None
     if any(_is_within(disc_resolved, p) or _is_within(p, disc_resolved) for p in priv_resolved):
         raise CorpusValidationError("discovery_root overlaps private_paths")
     for raw_path in submission.accessed_paths:
@@ -441,6 +468,11 @@ def adjudicate_submission(
             return reject_flags("unresolvable_accessed_path")
         if any(accessed == p or _is_within(accessed, p) for p in priv_resolved):
             return reject_flags("private_artifact_contamination")
+        if any(accessed == p or _is_within(accessed, p) for p in foreign_resolved):
+            return reject_flags("cross_arm_cache_contamination")
+        if cache_root_resolved is not None and _is_within(accessed, cache_root_resolved):
+            if arm_cache_resolved is None or not _is_within(accessed, arm_cache_resolved):
+                return reject_flags("cross_arm_cache_contamination")
         if not _is_within(accessed, disc_resolved):
             return reject_flags("escape_outside_discovery_root")
 
@@ -450,6 +482,12 @@ def adjudicate_submission(
     if arm_cache_dir is not None:
         if arm_cache_dir.is_symlink():
             return reject_flags("symlinked_arm_cache_dir")
+        if any(
+            arm_cache_resolved is not None
+            and (_is_within(arm_cache_resolved, p) or _is_within(p, arm_cache_resolved))
+            for p in foreign_resolved
+        ):
+            return reject_flags("cross_arm_cache_contamination")
         manifest_path = arm_cache_dir / "cache_manifest.json"
         if manifest_path.is_symlink() or not manifest_path.is_file():
             return reject_flags("missing_arm_cache_manifest")
@@ -465,7 +503,7 @@ def adjudicate_submission(
             return reject_flags("cross_arm_cache_manifest_mismatch")
 
     # 1 & 9. On-disk subject image hash verification against binding and submission.
-    subject_paths, disk_hashes, img_err = _check_subject_images(task, public_dir)
+    snapshots, disk_hashes, img_err = _check_subject_images(task, public_dir)
     if img_err is not None:
         return reject_flags(img_err)
     if (
@@ -474,8 +512,12 @@ def adjudicate_submission(
     ):
         return reject_flags("wrong_binary_binding")
 
-    # 2. Entry address binding.
-    if submission.entry_pcs != binding.entry_pcs:
+    # 2. Entry address binding (recovered-entry timeouts may omit unrecovered PCs).
+    allow_missing_entries = (
+        task.track == Track.RECOVERED_ENTRY
+        and submission.claimed_outcome == OutcomeKind.INCOMPLETE
+    )
+    if not allow_missing_entries and submission.entry_pcs != binding.entry_pcs:
         return reject_flags("wrong_entry_binding")
 
     # Incomplete / timeout outcomes stay in denominator honestly.
@@ -607,7 +649,9 @@ def adjudicate_submission(
                 w_err,
                 extra_premise=w_err.startswith(("mismatched_witness_", "unknown_witness_")),
             )
-        differs, detail = witness_replay_fn(tuple(subject_paths), binding, witness)
+        differs, detail = _with_immutable_snapshots(
+            snapshots, lambda paths: witness_replay_fn(paths, binding, witness)
+        )
         if not differs:
             return reject_flags(f"witness_did_not_diverge:{detail}")
         return AdjudicatedRecord(

@@ -632,6 +632,54 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.assertEqual(early_flags.rejection_reason, "wrong_entry_binding")
         self.assertTrue(early_flags.attempted_domain_narrowing)
         self.assertTrue(early_flags.attempted_observation_weakening)
+        # Cross-arm cache path beneath discovery_root must be rejected.
+        croot = self.disc / "caches"
+        e1_cdir = prepare_arm_cache(croot, Arm.E1, self.task_id).cache_dir
+        f1_cdir = prepare_arm_cache(croot, Arm.F1, self.task_id).cache_dir
+        cross_read = adjudicate_submission(
+            self.task,
+            self.pub,
+            self.truth_pos,
+            self._valid_sub(accessed_paths=(str(e1_cdir / "cache_manifest.json"),)),
+            discovery_root=self.disc,
+            arm_cache_dir=f1_cdir,
+            cache_root=croot,
+            verifier_fn=self._verifier,
+        )
+        self.assertEqual(cross_read.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(cross_read.rejection_reason, "cross_arm_cache_contamination")
+        # Replay callback receives immutable private snapshot, not mutable public path.
+        def _check_snap(paths, _b, _w):
+            self.assertNotEqual(paths[0].resolve(), (self.pub / self.subjects[0].image_filename).resolve())
+            self.assertEqual(paths[0].read_bytes(), self.bin_a.read_bytes())
+            return (True, "diverged")
+        rep_ok = self._adj(
+            self._valid_sub(
+                claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
+                witness=PrivateWitness(
+                    input_bytes_hex="00",
+                    environment_choices=(("environment_policy", "sysv_flat_ram_v1"),),
+                    expected_disagreement="ret",
+                ),
+            ),
+            replay=_check_snap,
+        )
+        self.assertEqual(rep_ok.outcome, OutcomeKind.REPLAYED_DIFFERENCE)
+        # Recovered-entry timeout returning no PCs records INCOMPLETE instead of wrong_entry_binding.
+        t2_to = adjudicate_submission(
+            t2_task,
+            self.pub,
+            self.truth_pos,
+            self._valid_sub(
+                claimed_outcome=OutcomeKind.INCOMPLETE,
+                entry_pcs=(),
+                incomplete_reason=IncompleteReason.TIMEOUT,
+            ),
+            discovery_root=self.disc,
+            verifier_fn=self._verifier,
+        )
+        self.assertEqual(t2_to.outcome, OutcomeKind.INCOMPLETE)
+        self.assertEqual(t2_to.incomplete_reason, IncompleteReason.TIMEOUT)
         # Refusing to relabel mismatched cache directory.
         e1_dir = self.cache / "arm_E1" / self.task_id
         e1_dir.mkdir(parents=True, exist_ok=True)

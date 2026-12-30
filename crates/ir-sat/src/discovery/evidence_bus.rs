@@ -208,10 +208,12 @@ pub struct StepRecord {
 pub enum Evidence {
     Word(Arc<[u8]>),
     SymbolicModel {
+        scope: EvidenceScope,
         model: u64,
         input: Arc<[u8]>,
     },
     SyntheticCut {
+        scope: EvidenceScope,
         snapshot: u64,
     },
     BoundedMiss {
@@ -222,7 +224,10 @@ pub enum Evidence {
         source: Option<EvidenceId>,
     },
     Paired(EvidenceScope<VerifiedPairedMismatch>),
-    Transition(StepRecord),
+    Transition {
+        scope: EvidenceScope,
+        step: StepRecord,
+    },
     Implication {
         step: EvidenceId,
         dfa: DfaIdentity,
@@ -249,7 +254,7 @@ pub enum Evidence {
 }
 
 impl Evidence {
-    fn parent(&self) -> Option<EvidenceId> {
+    pub(super) fn parent(&self) -> Option<EvidenceId> {
         match self {
             Self::Entry { source, .. } => *source,
             Self::BoundedMiss { input } => Some(*input),
@@ -261,7 +266,7 @@ impl Evidence {
             | Self::SymbolicModel { .. }
             | Self::SyntheticCut { .. }
             | Self::Paired(_)
-            | Self::Transition(_)
+            | Self::Transition { .. }
             | Self::Exclusion(_)
             | Self::Failure(_) => None,
         }
@@ -282,7 +287,7 @@ impl Evidence {
             | Self::BoundedMiss { .. }
             | Self::Entry { .. }
             | Self::Paired(_)
-            | Self::Transition(_)
+            | Self::Transition { .. }
             | Self::Failure(_) => true,
         }
     }
@@ -299,7 +304,7 @@ impl Evidence {
             Self::Failure(failure) => failure.retained_bytes(),
             Self::SyntheticCut { .. }
             | Self::BoundedMiss { .. }
-            | Self::Transition(_)
+            | Self::Transition { .. }
             | Self::Implication { .. }
             | Self::Exclusion(_)
             | Self::Classification { .. } => 0,
@@ -408,11 +413,21 @@ impl EvidenceStore {
             .map(|(admission, _)| admission)
     }
 
-    /// The scheduler needs the exact evicted owners, not just the net byte delta.
+    /// The scheduler needs the exact evicted owners, not just the net byte delta,
+    /// and protects parents referenced by later siblings in the same epoch.
     pub(super) fn insert_tracked(
         &mut self,
         evidence: Evidence,
         tier: Retention,
+    ) -> Result<(Admission, Vec<EvidenceId>), EvidenceError> {
+        self.insert_tracked_preserving(evidence, tier, &BTreeMap::new())
+    }
+
+    pub(super) fn insert_tracked_preserving(
+        &mut self,
+        evidence: Evidence,
+        tier: Retention,
+        protected: &BTreeMap<EvidenceId, usize>,
     ) -> Result<(Admission, Vec<EvidenceId>), EvidenceError> {
         let size = evidence.bytes();
         if size > self.max_bytes {
@@ -424,6 +439,9 @@ impl EvidenceStore {
         let bound_scope = match &evidence {
             Evidence::Entry { replay, .. } => replay.scope,
             Evidence::Paired(replay) => replay.scope,
+            Evidence::SymbolicModel { scope, .. }
+            | Evidence::SyntheticCut { scope, .. }
+            | Evidence::Transition { scope, .. } => scope.scope,
             Evidence::Exclusion(proof) => {
                 let key = proof.witness.key();
                 if key.phase_id != self.scope.phase.0 || key.domain_id != self.scope.domain {
@@ -433,10 +451,7 @@ impl EvidenceStore {
             }
             Evidence::Failure(failure) => failure.scope(),
             Evidence::Word(_)
-            | Evidence::SymbolicModel { .. }
-            | Evidence::SyntheticCut { .. }
             | Evidence::BoundedMiss { .. }
-            | Evidence::Transition(_)
             | Evidence::Implication { .. }
             | Evidence::Signature { .. }
             | Evidence::Projection { .. }
@@ -455,7 +470,7 @@ impl EvidenceStore {
                     self.view().replay_input(parent) == Some(replay.witness.word_bytes())
                 }
                 Evidence::BoundedMiss { .. } => self.view().replay_input(parent).is_some(),
-                Evidence::Implication { .. } => matches!(source, Evidence::Transition(_)),
+                Evidence::Implication { .. } => matches!(source, Evidence::Transition { .. }),
                 Evidence::Signature { .. } => matches!(source, Evidence::Word(_)),
                 Evidence::Projection { .. } => matches!(
                     source,
@@ -466,7 +481,7 @@ impl EvidenceStore {
                 | Evidence::SymbolicModel { .. }
                 | Evidence::SyntheticCut { .. }
                 | Evidence::Paired(_)
-                | Evidence::Transition(_)
+                | Evidence::Transition { .. }
                 | Evidence::Exclusion(_)
                 | Evidence::Failure(_) => false,
             };
@@ -497,7 +512,7 @@ impl EvidenceStore {
         let next = self.next.checked_add(1).ok_or(EvidenceError::Records)?;
         let evicted =
             if self.records.len() >= self.max_records || self.bytes > self.max_bytes - size {
-                self.make_room(size, evidence.parent())?
+                self.make_room(size, evidence.parent(), protected)?
             } else {
                 Vec::new()
             };
@@ -509,13 +524,18 @@ impl EvidenceStore {
 
     /// Simulate leaf eviction first. A failed admission cannot evict useful
     /// evidence, sever a dependency, or drop a pinned ancestor. The incoming
-    /// dependency is treated as having an extra live child.
+    /// dependency and any later sibling dependencies in the same epoch are
+    /// treated as extra live children.
     fn make_room(
         &mut self,
         size: usize,
         parent: Option<EvidenceId>,
+        protected: &BTreeMap<EvidenceId, usize>,
     ) -> Result<Vec<EvidenceId>, EvidenceError> {
         let mut children = BTreeMap::<EvidenceId, usize>::new();
+        for (&id, &count) in protected {
+            *children.entry(id).or_default() += count;
+        }
         for id in self
             .records
             .values()
@@ -661,7 +681,7 @@ impl<'a> EvidenceView<'a> {
             Evidence::Paired(replay) => Some(replay.witness.word_bytes()),
             Evidence::BoundedMiss { .. }
             | Evidence::SyntheticCut { .. }
-            | Evidence::Transition(_)
+            | Evidence::Transition { .. }
             | Evidence::Implication { .. }
             | Evidence::Exclusion(_)
             | Evidence::Signature { .. }
@@ -737,7 +757,7 @@ impl<'a> EvidenceView<'a> {
         else {
             return Err(EvidenceError::InvalidDependency);
         };
-        let Some(Evidence::Transition(raw)) = self.get(*step) else {
+        let Some(Evidence::Transition { step: raw, .. }) = self.get(*step) else {
             return Err(EvidenceError::InvalidDependency);
         };
         Ok((

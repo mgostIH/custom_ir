@@ -72,11 +72,12 @@ def _read_cstr(blob: bytes, offset: int) -> str:
 def _elf_snapshot(
     path: Path,
 ) -> tuple[
-    list[tuple[int, int, int, int, int, int, int, str]],
+    tuple[int, int, int, int, int],
+    list[tuple[int, int, int, int, int, int, int, int, str]],
     dict[str, list[int]],
     list[tuple[str, int, int, int, int, int, int, str]],
 ]:
-    """Parse ELF32/ELF64 Phdr and Shdr directly to capture exact mappings and payloads."""
+    """Parse ELF32/ELF64 Ehdr, Phdr, and Shdr directly to capture exact mappings and payloads."""
     data = path.read_bytes()
     if len(data) < 52 or data[:4] != b"\x7fELF":
         raise RuntimeError("invalid ELF header")
@@ -89,24 +90,29 @@ def _elf_snapshot(
     if ei_class == 2:
         if len(data) < 64:
             raise RuntimeError("truncated ELF64 header")
-        e_phoff, e_shoff = struct.unpack_from(f"{endian}QQ", data, 32)
+        e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags = struct.unpack_from(
+            f"{endian}HHIQQQI", data, 16
+        )
         e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
             f"{endian}HHHHH", data, 54
         )
         ehdr_sh_meta = ((40, 48), (60, 64))
     else:
-        e_phoff, e_shoff = struct.unpack_from(f"{endian}II", data, 28)
+        e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags = struct.unpack_from(
+            f"{endian}HHIIIII", data, 16
+        )
         e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
             f"{endian}HHHHH", data, 42
         )
         ehdr_sh_meta = ((32, 36), (48, 52))
+    ehdr_meta = (e_type, e_machine, e_version, e_entry, e_flags)
 
     # Extended numbering (PN_XNUM / SHN_XINDEX) is intentionally rejected rather than truncated.
     # `e_shnum == 0` with `e_shoff == 0` is a valid sectionless ELF.
     if e_phnum == 0xFFFF or (e_shnum == 0 and e_shoff != 0) or (e_shnum > 0 and e_shstrndx == 0xFFFF):
         raise RuntimeError("unsupported extended ELF header numbering")
 
-    ph_records: list[tuple[int, int, int, int, int, int, int, str]] = []
+    ph_records: list[tuple[int, int, int, int, int, int, int, int, str]] = []
     for i in range(e_phnum):
         base = e_phoff + i * e_phentsize
         if ei_class == 2:
@@ -130,6 +136,7 @@ def _elf_snapshot(
             (
                 p_type,
                 p_flags,
+                p_offset,
                 p_vaddr,
                 p_paddr,
                 p_filesz,
@@ -171,7 +178,7 @@ def _elf_snapshot(
         sh_raw.append((sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_addralign, sh_entsize))
 
     if e_shnum == 0:
-        return (ph_records, {}, [])
+        return (ehdr_meta, ph_records, {}, [])
     if e_shstrndx >= len(sh_raw):
         raise RuntimeError("invalid e_shstrndx")
     str_off, str_size = sh_raw[e_shstrndx][4], sh_raw[e_shstrndx][5]
@@ -193,7 +200,7 @@ def _elf_snapshot(
                 (name, sh_type, sh_flags, sh_addr, sh_size, sh_addralign, sh_entsize, digest)
             )
     alloc_secs.sort()
-    return (ph_records, flags_by_name, alloc_secs)
+    return (ehdr_meta, ph_records, flags_by_name, alloc_secs)
 
 
 def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
@@ -216,7 +223,7 @@ def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
     try:
         shutil.copy2(source, tmp_out)
         if _is_elf(tmp_out):
-            before_ph, flags_by_name, before_secs = _elf_snapshot(tmp_out)
+            before_eh, before_ph, flags_by_name, before_secs = _elf_snapshot(tmp_out)
             before_loads = sum(1 for r in before_ph if r[0] == 1)
             # Sectionless ELFs (e_shnum == 0, e_shoff == 0) have no section/symbol/debug
             # table to strip, and GNU strip rejects BFD inputs with zero sections.
@@ -243,8 +250,10 @@ def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
                             capture_output=True,
                         )
                 stripped_ok = True
-            after_ph, _, after_secs = _elf_snapshot(tmp_out)
+            after_eh, after_ph, _, after_secs = _elf_snapshot(tmp_out)
             after_loads = sum(1 for r in after_ph if r[0] == 1)
+            if before_eh != after_eh:
+                raise RuntimeError("stripping altered ELF header execution fields")
             if before_ph != after_ph:
                 raise RuntimeError("stripping altered ELF segment mappings or payloads")
             if before_secs != after_secs:
