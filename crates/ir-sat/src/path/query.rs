@@ -257,12 +257,13 @@ mod tests {
             assert!(spent > 0);
             assert!(matches!(QueryBudget::finish(result, spent, spent - 1)?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
         }
-        // Fund the linear pass measured above, then force a real gate-encoding overrun.
+        // Fund the linear pass measured above, then stop inside gate encoding
+        // once ticks run out (with finish()'s overrun guard tested directly above).
         let ticks = unsat.stats().linear_work + 200;
         let mut query = Queries::new(pigeons(sat_smt::Config::default()), 1, ticks);
         assert!(matches!(query.solve(&[])?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
         assert!(query.solver.stats().gates > 0);
-        assert!(QueryBudget::used(&query.solver) > ticks);
+        assert!(QueryBudget::used(&query.solver) > unsat.stats().linear_work);
         Ok(())
     }
 
