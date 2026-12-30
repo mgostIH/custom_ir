@@ -455,8 +455,17 @@ def adjudicate_submission(
     disc_resolved = discovery_root.resolve(strict=False)
     priv_resolved = tuple(p.resolve(strict=False) for p in private_paths)
     foreign_resolved = tuple(p.resolve(strict=False) for p in foreign_cache_roots)
-    cache_root_resolved = cache_root.resolve(strict=False) if cache_root is not None else None
     arm_cache_resolved = arm_cache_dir.resolve(strict=False) if arm_cache_dir is not None else None
+    if cache_root is not None:
+        cache_root_resolved: Path | None = cache_root.resolve(strict=False)
+    elif arm_cache_dir is not None and arm_cache_resolved is not None:
+        # Derive the enclosing cache root from `prepare_arm_cache`'s
+        # `<cache_root>/arm_<ARM>/<task_id>` layout so sibling-arm isolation
+        # holds even when callers pass only `arm_cache_dir`.
+        parent = arm_cache_resolved.parent
+        cache_root_resolved = parent.parent if parent.name.startswith("arm_") else parent
+    else:
+        cache_root_resolved = None
     if any(_is_within(disc_resolved, p) or _is_within(p, disc_resolved) for p in priv_resolved):
         raise CorpusValidationError("discovery_root overlaps private_paths")
     for raw_path in submission.accessed_paths:

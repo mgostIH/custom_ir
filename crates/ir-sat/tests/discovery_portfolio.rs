@@ -1320,11 +1320,7 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
     let mut db = store();
     let model = db
         .insert(
-            Evidence::SymbolicModel {
-                scope: scope().into(),
-                model: 4,
-                input: Arc::from(&b"ok"[..]),
-            },
+            Evidence::symbolic_model(scope(), 4, Arc::from(&b"ok"[..])),
             Retention::Reusable,
         )
         .expect("model")
@@ -1337,37 +1333,21 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
         .expect("bounded miss")
         .id;
     let cut = db
-        .insert(
-            Evidence::SyntheticCut {
-                scope: scope().into(),
-                snapshot: 3,
-            },
-            Retention::Reusable,
-        )
+        .insert(Evidence::synthetic_cut(scope(), 3), Retention::Reusable)
         .expect("cut")
         .id;
     // Foreign scope records must be rejected on admission.
-    let other_scope = EvidenceScope::from(ExperimentScope {
+    let other_scope = ExperimentScope {
         memory: 99,
         ..scope()
-    });
+    };
     assert_eq!(
-        db.insert(
-            Evidence::SyntheticCut {
-                scope: other_scope.clone(),
-                snapshot: 3,
-            },
-            Retention::Reusable,
-        ),
+        db.insert(Evidence::synthetic_cut(other_scope, 3), Retention::Reusable),
         Err(EvidenceError::WrongScope)
     );
     assert_eq!(
         db.insert(
-            Evidence::SymbolicModel {
-                scope: other_scope,
-                model: 4,
-                input: Arc::from(&b"ok"[..]),
-            },
+            Evidence::symbolic_model(other_scope, 4, Arc::from(&b"ok"[..])),
             Retention::Reusable,
         ),
         Err(EvidenceError::WrongScope)
@@ -1771,23 +1751,20 @@ fn changing_dfa_preserves_raw_guarded_steps_and_rejects_stale_labels() {
         context: ContextKey(3),
         evidence: TransitionEvidence::GuardedOverapprox { guard_id: 4 },
     };
-    let step_ev = Evidence::Transition {
-        scope: scope().into(),
-        step: raw,
-    };
+    let step_ev = Evidence::transition(scope(), raw);
     let step = db
         .insert(step_ev.clone(), Retention::Reusable)
         .expect("raw")
         .id;
     assert_eq!(
         db.insert(
-            Evidence::Transition {
-                scope: EvidenceScope::from(ExperimentScope {
+            Evidence::transition(
+                ExperimentScope {
                     memory: 42,
                     ..scope()
-                }),
-                step: raw,
-            },
+                },
+                raw,
+            ),
             Retention::Reusable,
         ),
         Err(EvidenceError::WrongScope)
@@ -1874,10 +1851,7 @@ fn retired_dfa_cannot_return_even_after_an_unlabeled_epoch() {
         context: ContextKey(4),
         evidence: TransitionEvidence::GuardedOverapprox { guard_id: 5 },
     };
-    let step_ev = Evidence::Transition {
-        scope: scope().into(),
-        step: raw,
-    };
+    let step_ev = Evidence::transition(scope(), raw);
     let step = db
         .insert(step_ev.clone(), Retention::Reusable)
         .expect("step")

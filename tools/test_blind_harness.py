@@ -643,7 +643,6 @@ class BlindHarnessSelfTests(unittest.TestCase):
             self._valid_sub(accessed_paths=(str(e1_cdir / "cache_manifest.json"),)),
             discovery_root=self.disc,
             arm_cache_dir=f1_cdir,
-            cache_root=croot,
             verifier_fn=self._verifier,
         )
         self.assertEqual(cross_read.outcome, OutcomeKind.REJECTED)

@@ -202,20 +202,40 @@ pub struct StepRecord {
     pub evidence: TransitionEvidence,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SymbolicModelRecord {
+    model: u64,
+    input: Arc<[u8]>,
+}
+
+impl SymbolicModelRecord {
+    pub fn model(&self) -> u64 {
+        self.model
+    }
+
+    pub fn input(&self) -> &[u8] {
+        &self.input
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SyntheticCutRecord {
+    snapshot: u64,
+}
+
+impl SyntheticCutRecord {
+    pub fn snapshot(&self) -> u64 {
+        self.snapshot
+    }
+}
+
 /// Dependencies are structural, not an arbitrary caller-supplied list. The raw
 /// step and a class-indexed interpretation of it have different lifetimes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Evidence {
     Word(Arc<[u8]>),
-    SymbolicModel {
-        scope: EvidenceScope,
-        model: u64,
-        input: Arc<[u8]>,
-    },
-    SyntheticCut {
-        scope: EvidenceScope,
-        snapshot: u64,
-    },
+    SymbolicModel(EvidenceScope<SymbolicModelRecord>),
+    SyntheticCut(EvidenceScope<SyntheticCutRecord>),
     BoundedMiss {
         input: EvidenceId,
     },
@@ -224,10 +244,7 @@ pub enum Evidence {
         source: Option<EvidenceId>,
     },
     Paired(EvidenceScope<VerifiedPairedMismatch>),
-    Transition {
-        scope: EvidenceScope,
-        step: StepRecord,
-    },
+    Transition(EvidenceScope<StepRecord>),
     Implication {
         step: EvidenceId,
         dfa: DfaIdentity,
@@ -254,6 +271,27 @@ pub enum Evidence {
 }
 
 impl Evidence {
+    pub fn symbolic_model(scope: ExperimentScope, model: u64, input: Arc<[u8]>) -> Self {
+        Self::SymbolicModel(EvidenceScope {
+            scope,
+            witness: SymbolicModelRecord { model, input },
+        })
+    }
+
+    pub fn synthetic_cut(scope: ExperimentScope, snapshot: u64) -> Self {
+        Self::SyntheticCut(EvidenceScope {
+            scope,
+            witness: SyntheticCutRecord { snapshot },
+        })
+    }
+
+    pub fn transition(scope: ExperimentScope, step: StepRecord) -> Self {
+        Self::Transition(EvidenceScope {
+            scope,
+            witness: step,
+        })
+    }
+
     pub(super) fn parent(&self) -> Option<EvidenceId> {
         match self {
             Self::Entry { source, .. } => *source,
@@ -263,10 +301,10 @@ impl Evidence {
             Self::Projection { visit, .. } => Some(*visit),
             Self::Classification { source, .. } => Some(*source),
             Self::Word(_)
-            | Self::SymbolicModel { .. }
-            | Self::SyntheticCut { .. }
+            | Self::SymbolicModel(_)
+            | Self::SyntheticCut(_)
             | Self::Paired(_)
-            | Self::Transition { .. }
+            | Self::Transition(_)
             | Self::Exclusion(_)
             | Self::Failure(_) => None,
         }
@@ -282,12 +320,12 @@ impl Evidence {
             } => *invariant_epoch == epochs.invariant,
             Self::Exclusion(proof) => proof.witness.invariant_epoch() == epochs.invariant,
             Self::Word(_)
-            | Self::SymbolicModel { .. }
-            | Self::SyntheticCut { .. }
+            | Self::SymbolicModel(_)
+            | Self::SyntheticCut(_)
             | Self::BoundedMiss { .. }
             | Self::Entry { .. }
             | Self::Paired(_)
-            | Self::Transition { .. }
+            | Self::Transition(_)
             | Self::Failure(_) => true,
         }
     }
@@ -296,15 +334,15 @@ impl Evidence {
     pub fn bytes(&self) -> usize {
         let extra = match self {
             Self::Word(bytes)
-            | Self::SymbolicModel { input: bytes, .. }
             | Self::Signature { values: bytes, .. }
             | Self::Projection { values: bytes, .. } => bytes.len(),
+            Self::SymbolicModel(rec) => rec.witness.input.len(),
             Self::Entry { replay, .. } => replay.witness.word_bytes().len(),
             Self::Paired(replay) => replay.witness.word_bytes().len(),
             Self::Failure(failure) => failure.retained_bytes(),
-            Self::SyntheticCut { .. }
+            Self::SyntheticCut(_)
             | Self::BoundedMiss { .. }
-            | Self::Transition { .. }
+            | Self::Transition(_)
             | Self::Implication { .. }
             | Self::Exclusion(_)
             | Self::Classification { .. } => 0,
@@ -439,9 +477,9 @@ impl EvidenceStore {
         let bound_scope = match &evidence {
             Evidence::Entry { replay, .. } => replay.scope,
             Evidence::Paired(replay) => replay.scope,
-            Evidence::SymbolicModel { scope, .. }
-            | Evidence::SyntheticCut { scope, .. }
-            | Evidence::Transition { scope, .. } => scope.scope,
+            Evidence::SymbolicModel(rec) => rec.scope,
+            Evidence::SyntheticCut(rec) => rec.scope,
+            Evidence::Transition(rec) => rec.scope,
             Evidence::Exclusion(proof) => {
                 let key = proof.witness.key();
                 if key.phase_id != self.scope.phase.0 || key.domain_id != self.scope.domain {
@@ -470,18 +508,18 @@ impl EvidenceStore {
                     self.view().replay_input(parent) == Some(replay.witness.word_bytes())
                 }
                 Evidence::BoundedMiss { .. } => self.view().replay_input(parent).is_some(),
-                Evidence::Implication { .. } => matches!(source, Evidence::Transition { .. }),
+                Evidence::Implication { .. } => matches!(source, Evidence::Transition(_)),
                 Evidence::Signature { .. } => matches!(source, Evidence::Word(_)),
                 Evidence::Projection { .. } => matches!(
                     source,
-                    Evidence::Entry { .. } | Evidence::SyntheticCut { .. }
+                    Evidence::Entry { .. } | Evidence::SyntheticCut(_)
                 ),
                 Evidence::Classification { .. } => true,
                 Evidence::Word(_)
-                | Evidence::SymbolicModel { .. }
-                | Evidence::SyntheticCut { .. }
+                | Evidence::SymbolicModel(_)
+                | Evidence::SyntheticCut(_)
                 | Evidence::Paired(_)
-                | Evidence::Transition { .. }
+                | Evidence::Transition(_)
                 | Evidence::Exclusion(_)
                 | Evidence::Failure(_) => false,
             };
@@ -676,12 +714,13 @@ impl<'a> EvidenceView<'a> {
 
     pub fn replay_input(self, id: EvidenceId) -> Option<&'a [u8]> {
         match self.get(id)? {
-            Evidence::Word(bytes) | Evidence::SymbolicModel { input: bytes, .. } => Some(bytes),
+            Evidence::Word(bytes) => Some(bytes),
+            Evidence::SymbolicModel(rec) => Some(&rec.witness.input),
             Evidence::Entry { replay, .. } => Some(replay.witness.word_bytes()),
             Evidence::Paired(replay) => Some(replay.witness.word_bytes()),
             Evidence::BoundedMiss { .. }
-            | Evidence::SyntheticCut { .. }
-            | Evidence::Transition { .. }
+            | Evidence::SyntheticCut(_)
+            | Evidence::Transition(_)
             | Evidence::Implication { .. }
             | Evidence::Exclusion(_)
             | Evidence::Signature { .. }
@@ -757,9 +796,10 @@ impl<'a> EvidenceView<'a> {
         else {
             return Err(EvidenceError::InvalidDependency);
         };
-        let Some(Evidence::Transition { step: raw, .. }) = self.get(*step) else {
+        let Some(Evidence::Transition(raw)) = self.get(*step) else {
             return Err(EvidenceError::InvalidDependency);
         };
+        let raw = &raw.witness;
         Ok((
             *dfa,
             IceEdge {
