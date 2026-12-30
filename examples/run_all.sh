@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Runs the Round 90+ thin-launcher smoke checks and all 14 compiled ir-sdk Rust examples.
+# Runs the Round 90+ thin-launcher smoke checks and all 15 compiled ir-sdk Rust examples.
 # Legacy CLI showcase demos (01..05, 07..09) called retired CLI subcommands removed in R90;
-# their full workflows live in the typed ir-sdk examples (01..14) and `custom-ir self-test`.
-# Pass --require-all (or REQUIRE_ALL=1) to turn skipped optional live/Lean checks into errors.
+# their full workflows live in the typed ir-sdk examples (01..15) and `custom-ir self-test`.
+# Pass --require-all (or REQUIRE_ALL=1) to turn skipped checks into errors.
 set -euo pipefail
 
 REQUIRE_ALL="${REQUIRE_ALL:-0}"
@@ -11,7 +11,7 @@ for arg in "$@"; do
         --require-all) REQUIRE_ALL=1 ;;
         -h|--help)
             echo "Usage: $0 [--require-all]"
-            echo "  --require-all   Fail if any optional Lean/live adapter check is skipped (same as REQUIRE_ALL=1)."
+            echo "  --require-all   Fail if any optional check is skipped (same as REQUIRE_ALL=1)."
             exit 0
             ;;
         *)
@@ -99,7 +99,19 @@ else
     SKIPPED=$((SKIPPED + 1))
 fi
 
-echo "=== ir-sdk Rust Examples (01..14) ==="
+# Probe the cross-target toolchain without compiling or running the fixture.
+has_x86_64_elf_cc() {
+    command -v "${CC:-cc}" >/dev/null 2>&1 && \
+        "${CC:-cc}" -x c -march=x86-64 -mssse3 -nostdlib -static -no-pie \
+        -Wl,--build-id=none,-e,probe -o "$TMP/utf8-probe" - >/dev/null 2>&1 <<'C'
+#if !defined(__x86_64__) || !defined(__ELF__) || !defined(__LP64__)
+#error expected x86-64 ELF
+#endif
+void probe(void) {}
+C
+}
+
+echo "=== ir-sdk Rust Examples (01..15) ==="
 SDK_PASSED=0
 SDK_SKIPPED=0
 SDK_EXAMPLES=(
@@ -117,6 +129,7 @@ SDK_EXAMPLES=(
     12_industrial_crc32_proof
     13_live_dynamic_unpacker
     14_overlapping_memmove
+    15_simd_utf8_equivalence
 )
 if command -v cargo >/dev/null 2>&1; then
     sdk_env=()
@@ -132,6 +145,11 @@ if command -v cargo >/dev/null 2>&1; then
     for ex in "${SDK_EXAMPLES[@]}"; do
         if [[ "$ex" == "13_live_dynamic_unpacker" ]] && { [[ ! -x "$LINUX_ADAPTER" ]] || ! command -v "${CC:-cc}" >/dev/null 2>&1; }; then
             echo "  $ex SKIP (requires ir-linux-adapter and compiler for live RW->RX dynamic unpacker)"
+            SDK_SKIPPED=$((SDK_SKIPPED + 1))
+            continue
+        fi
+        if [[ "$ex" == "15_simd_utf8_equivalence" ]] && ! has_x86_64_elf_cc; then
+            echo "  $ex SKIP (requires an x86-64 ELF compiler with SSSE3 support)"
             SDK_SKIPPED=$((SDK_SKIPPED + 1))
             continue
         fi
@@ -201,6 +219,15 @@ if command -v cargo >/dev/null 2>&1; then
                     exit 1
                 fi
                 ;;
+            15_simd_utf8_equivalence)
+                if ! grep -q '^15_simd_utf8_equivalence OK:' "$out_file"; then
+                    cat "$out_file" >&2
+                    echo "error: $ex did not seal the equivalence and verify traces" >&2
+                    exit 1
+                fi
+                echo "  $ex OK (total scalar/SSSE3 induction, standalone finite cert-v2 traces, ten mutants)"
+                SDK_PASSED=$((SDK_PASSED + 1))
+                ;;
             *)
                 echo "  $ex OK"
                 SDK_PASSED=$((SDK_PASSED + 1))
@@ -216,7 +243,7 @@ SKIPPED=$((SKIPPED + SDK_SKIPPED))
 if [[ "$SKIPPED" -eq 0 ]]; then
     echo "All $PASSED launcher/QEMU checks and $SDK_PASSED ir-sdk examples PASSED."
 else
-    echo "Launcher/QEMU: $PASSED passed; ir-sdk: $SDK_PASSED passed; $SKIPPED skipped (build missing adapters or install lean to run all)."
+    echo "Launcher/QEMU: $PASSED passed; ir-sdk: $SDK_PASSED passed; $SKIPPED skipped (see SKIP messages for prerequisites)."
     if [[ "$REQUIRE_ALL" -eq 1 ]]; then
         echo "error: --require-all / REQUIRE_ALL=1 rejected $SKIPPED skipped check(s)" >&2
         exit 1
