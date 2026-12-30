@@ -6,17 +6,21 @@ use ir_sat::compare::{DisjointIoDomain, IoPlacement};
 
 use crate::blind::{
     arms_abc::{
-        AdmittedPair, AlgebraSummary, StageInput, StageOutcome, StageStats, TransitionSummary,
-        admit_pair, algebra_incomplete_note, analyze_pair_transitions, lift_pair, run_arm_a_core,
-        run_arm_b_core, run_arm_c_probes, verify_and_build_replay_witness,
+        AdmittedPair, AlgebraSummary, ReplayCheck, StageInput, StageOutcome, StageStats,
+        TransitionSummary, admit_pair, algebra_incomplete_note, analyze_pair_transitions,
+        lift_pair, run_arm_a_core, run_arm_b_core, run_arm_c_probes,
+        verify_replay_witness_detailed,
     },
     manifest::{ArmManifest, arm_manifest},
     spec::{
         BlindArm, BlindMilestone, BlindOutcome, BlindSubmission, BlindTaskSpec, BlindWitness,
-        IncompleteReason, TheoremScope, validate_witness_against_spec,
+        CERTIFICATE_FILENAME, IncompleteReason, TheoremScope, validate_witness_against_spec,
         write_certificate_atomic_for_inputs,
     },
 };
+
+/// Upper bound on hook-supplied discrepancy hex length before decoding (matches `corpus.py`).
+const MAX_WITNESS_HEX_LEN: usize = 131_072;
 
 /// Context handed to a Wave 2 engine hook implementing Arms `D..F1`.
 pub struct BlindHookContext<'a> {
@@ -204,6 +208,7 @@ impl DriverState {
                         }
                     };
                 if self.timed_out() {
+                    let _ = std::fs::remove_file(cache_dir.join(CERTIFICATE_FILENAME));
                     return self.finish_incomplete(
                         IncompleteReason::Timeout,
                         "export",
@@ -227,6 +232,13 @@ impl DriverState {
                         IncompleteReason::ReplayInconclusive,
                         "replay",
                         format!("witness rejected by contract validator: {err}"),
+                    );
+                }
+                if self.timed_out() {
+                    return self.finish_incomplete(
+                        IncompleteReason::Timeout,
+                        "replay",
+                        "deadline reached after witness validation",
                     );
                 }
                 self.sub.claimed_outcome = BlindOutcome::ReplayedDifference;
@@ -379,6 +391,13 @@ pub fn run_blind_equiv_with_hook(
             "deadline reached during Arm A",
         );
     }
+    if state.sub.metrics.work_units > state.max_work_units {
+        return state.finish_incomplete(
+            IncompleteReason::SolverBudget,
+            "probe",
+            "work unit budget exceeded during Arm A",
+        );
+    }
     if matches!(
         outcome_a,
         StageOutcome::ReplayedDifference { .. } | StageOutcome::LiveTheorem { .. }
@@ -467,6 +486,13 @@ pub fn run_blind_equiv_with_hook(
             "deadline reached during Arm B",
         );
     }
+    if state.sub.metrics.work_units > state.max_work_units {
+        return state.finish_incomplete(
+            IncompleteReason::SolverBudget,
+            "construct",
+            "work unit budget exceeded during Arm B",
+        );
+    }
     if matches!(
         outcome_b,
         StageOutcome::ReplayedDifference { .. } | StageOutcome::LiveTheorem { .. }
@@ -515,6 +541,13 @@ pub fn run_blind_equiv_with_hook(
             IncompleteReason::Timeout,
             "check",
             "deadline reached during Arm C probes",
+        );
+    }
+    if state.sub.metrics.work_units > state.max_work_units {
+        return state.finish_incomplete(
+            IncompleteReason::AlgebraBudget,
+            "check",
+            "work unit budget exceeded during Arm C probes",
         );
     }
     if let Some(witness) = alg_witness {
@@ -657,6 +690,19 @@ pub fn run_blind_equiv_with_hook(
                 format!("hook exceeded remaining work budget ({used} > {remaining_for_hook})"),
             );
         }
+        Some(0)
+            if (result.extra_membership_queries
+                | result.extra_sat_gates
+                | result.extra_cdcl_ticks
+                | result.extra_checker_work)
+                > 0 =>
+        {
+            return state.finish_incomplete(
+                IncompleteReason::SolverBudget,
+                "verify",
+                "hook reported zero milestone work with non-zero resource counters",
+            );
+        }
         Some(_) => {}
     }
 
@@ -711,6 +757,7 @@ pub fn run_blind_equiv_with_hook(
                 }
             };
             if state.timed_out() {
+                let _ = std::fs::remove_file(cache_dir.join(CERTIFICATE_FILENAME));
                 return state.finish_incomplete(
                     IncompleteReason::Timeout,
                     "export",
@@ -738,6 +785,15 @@ pub fn run_blind_equiv_with_hook(
             },
         ),
         BlindHookOutcome::ReplayedDifference { witness, notes } => {
+            if witness.input_bytes_hex.len() >= MAX_WITNESS_HEX_LEN {
+                state.sub.metrics.budget_exhausted_replays =
+                    state.sub.metrics.budget_exhausted_replays.saturating_add(1);
+                return state.finish_incomplete(
+                    IncompleteReason::ReplayBudget,
+                    "replay",
+                    "hook witness hex exceeds replay size limit",
+                );
+            }
             if let Err(err) = validate_witness_against_spec(spec, &witness) {
                 state.sub.metrics.out_of_domain_models =
                     state.sub.metrics.out_of_domain_models.saturating_add(1);
@@ -748,6 +804,8 @@ pub fn run_blind_equiv_with_hook(
                 );
             }
             if state.remaining_work() < 3 {
+                state.sub.metrics.budget_exhausted_replays =
+                    state.sub.metrics.budget_exhausted_replays.saturating_add(1);
                 return state.finish_incomplete(
                     IncompleteReason::ReplayBudget,
                     "replay",
@@ -763,12 +821,8 @@ pub fn run_blind_equiv_with_hook(
             };
             let replay_t0 = Instant::now();
             let mut replay_stats = StageStats::default();
-            let verified = verify_and_build_replay_witness(
-                &stage_input,
-                &bytes,
-                200_000,
-                &mut replay_stats,
-            );
+            let check =
+                verify_replay_witness_detailed(&stage_input, &bytes, 200_000, &mut replay_stats);
             state.sub.metrics.membership_queries = state
                 .sub
                 .metrics
@@ -796,12 +850,24 @@ pub fn run_blind_equiv_with_hook(
                     "deadline reached while replaying hook witness",
                 );
             }
-            let Some(replayed_witness) = verified else {
-                return state.finish_incomplete(
-                    IncompleteReason::ReplayInconclusive,
-                    "replay",
-                    "hook witness failed independent multi-fill replay",
-                );
+            let replayed_witness = match check {
+                ReplayCheck::Refuted(w) => w,
+                ReplayCheck::BudgetExhausted => {
+                    state.sub.metrics.budget_exhausted_replays =
+                        state.sub.metrics.budget_exhausted_replays.saturating_add(1);
+                    return state.finish_incomplete(
+                        IncompleteReason::ReplayBudget,
+                        "replay",
+                        "hook witness replay hit execution budget",
+                    );
+                }
+                ReplayCheck::Inconclusive => {
+                    return state.finish_incomplete(
+                        IncompleteReason::ReplayInconclusive,
+                        "replay",
+                        "hook witness failed independent multi-fill replay",
+                    );
+                }
             };
             state.finish_stage(
                 spec,

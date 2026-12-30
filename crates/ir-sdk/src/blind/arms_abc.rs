@@ -358,8 +358,71 @@ fn admit_one_elf(subject: &BlindSubject) -> Result<AdmittedElf, AdmitFailure> {
     })
 }
 
+/// Authenticated binding snapshot carried across `admit_pair` -> `lift_pair`.
+struct AdmittedBinding {
+    task_id: String,
+    contract_version: String,
+    track: crate::blind::spec::BlindTrack,
+    subject_paths: [PathBuf; 2],
+    entry_pcs: [Option<u64>; 2],
+    observation_name: String,
+    observation_digest: String,
+    spec_name: String,
+    spec_digest: String,
+    requires_total: bool,
+    environment_policy: String,
+    address_guard_policy: String,
+    lifting_policy: String,
+    supported_fragment: String,
+}
+
+impl AdmittedBinding {
+    fn from_spec(spec: &BlindTaskSpec) -> Self {
+        Self {
+            task_id: spec.task_id.clone(),
+            contract_version: spec.contract_version.clone(),
+            track: spec.track,
+            subject_paths: [spec.subjects[0].path.clone(), spec.subjects[1].path.clone()],
+            entry_pcs: [spec.subjects[0].entry_pc, spec.subjects[1].entry_pc],
+            observation_name: spec.observation_name.clone(),
+            observation_digest: spec.observation_digest.clone(),
+            spec_name: spec.spec_name.clone(),
+            spec_digest: spec.spec_digest.clone(),
+            requires_total: spec.requires_total,
+            environment_policy: spec.environment_policy.clone(),
+            address_guard_policy: spec.address_guard_policy.clone(),
+            lifting_policy: spec.lifting_policy.clone(),
+            supported_fragment: spec.supported_fragment.clone(),
+        }
+    }
+
+    fn matches(&self, spec: &BlindTaskSpec, sha256: &[String; 2], domain: DisjointIoDomain) -> bool {
+        self.task_id == spec.task_id
+            && self.contract_version == spec.contract_version
+            && self.track == spec.track
+            && self.subject_paths[0] == spec.subjects[0].path
+            && self.subject_paths[1] == spec.subjects[1].path
+            && self.entry_pcs[0] == spec.subjects[0].entry_pc
+            && self.entry_pcs[1] == spec.subjects[1].entry_pc
+            && sha256[0] == spec.subjects[0].image_sha256
+            && sha256[1] == spec.subjects[1].image_sha256
+            && self.observation_name == spec.observation_name
+            && self.observation_digest == spec.observation_digest
+            && self.spec_name == spec.spec_name
+            && self.spec_digest == spec.spec_digest
+            && self.requires_total == spec.requires_total
+            && self.environment_policy == spec.environment_policy
+            && self.address_guard_policy == spec.address_guard_policy
+            && self.lifting_policy == spec.lifting_policy
+            && self.supported_fragment == spec.supported_fragment
+            && domain.min_len() == spec.min_len
+            && domain.max_len() == spec.max_len
+    }
+}
+
 /// Authenticated raw ELF64 pair prior to lifting/recovery.
 pub struct RawAdmittedPair {
+    binding: AdmittedBinding,
     raw: [Vec<u8>; 2],
     sha256: [String; 2],
     readonly_ranges: [Vec<(u64, Vec<u8>)>; 2],
@@ -394,6 +457,7 @@ pub fn admit_pair(spec: &BlindTaskSpec) -> Result<(RawAdmittedPair, u64), AdmitF
 
     Ok((
         RawAdmittedPair {
+            binding: AdmittedBinding::from_spec(spec),
             raw: [elf0.raw, elf1.raw],
             sha256: [elf0.sha256, elf1.sha256],
             readonly_ranges: [elf0.readonly_ranges, elf1.readonly_ranges],
@@ -409,6 +473,17 @@ pub fn lift_pair(
     spec: &BlindTaskSpec,
     raw_pair: RawAdmittedPair,
 ) -> Result<(AdmittedPair, u64), AdmitFailure> {
+    if !raw_pair
+        .binding
+        .matches(spec, &raw_pair.sha256, raw_pair.domain)
+    {
+        return Err(AdmitFailure {
+            reason: IncompleteReason::DriverFailed,
+            milestone: "recover",
+            work_units: 1,
+            detail: "task specification disagrees with admitted raw pair binding".to_owned(),
+        });
+    }
     let (Some(pc0), Some(pc1)) = (spec.subjects[0].entry_pc, spec.subjects[1].entry_pc) else {
         return Err(AdmitFailure {
             reason: IncompleteReason::TransitionRecovery,
@@ -537,15 +612,21 @@ fn live_evidence(
     serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-pub(crate) fn verify_and_build_replay_witness(
+pub(crate) enum ReplayCheck {
+    Refuted(BlindWitness),
+    BudgetExhausted,
+    Inconclusive,
+}
+
+pub(crate) fn verify_replay_witness_detailed(
     input: &StageInput<'_>,
     candidate_input: &[u8],
     steps_per_run: usize,
     stats: &mut StageStats,
-) -> Option<BlindWitness> {
+) -> ReplayCheck {
     if !input.domain.admits_length(candidate_input.len() as u64) {
         stats.out_of_domain_models = stats.out_of_domain_models.saturating_add(1);
-        return None;
+        return ReplayCheck::Inconclusive;
     }
     let replay_res = with_contract(input.domain, input.ranges, |contract| {
         let diff = IoDifferential::new(input.functions, contract, input.placement)?;
@@ -554,13 +635,47 @@ pub(crate) fn verify_and_build_replay_witness(
     stats.work_units = stats.work_units.saturating_add(3);
     stats.membership_queries = stats.membership_queries.saturating_add(3);
     match replay_res {
-        Ok(Ok(replay)) if replay.refutes() => {
-            make_witness(input.spec, candidate_input, &replay).ok()
+        Ok(Ok(replay)) => {
+            let trial_errs = replay.trials.iter().filter(|t| t.is_err()).count() as u64;
+            let budget_hit = replay.trials.iter().any(|t| {
+                matches!(t, Err(msg) if {
+                    let lower = msg.to_ascii_lowercase();
+                    lower.contains("step limit") || lower.contains("budget")
+                })
+            });
+            stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(trial_errs);
+            if replay.refutes() {
+                match make_witness(input.spec, candidate_input, &replay) {
+                    Ok(w) => ReplayCheck::Refuted(w),
+                    Err(_) => ReplayCheck::Inconclusive,
+                }
+            } else if budget_hit {
+                ReplayCheck::BudgetExhausted
+            } else {
+                ReplayCheck::Inconclusive
+            }
         }
-        _ => {
+        Ok(Err(msg)) | Err(msg) => {
             stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
-            None
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("step limit") || lower.contains("budget") {
+                ReplayCheck::BudgetExhausted
+            } else {
+                ReplayCheck::Inconclusive
+            }
         }
+    }
+}
+
+pub(crate) fn verify_and_build_replay_witness(
+    input: &StageInput<'_>,
+    candidate_input: &[u8],
+    steps_per_run: usize,
+    stats: &mut StageStats,
+) -> Option<BlindWitness> {
+    match verify_replay_witness_detailed(input, candidate_input, steps_per_run, stats) {
+        ReplayCheck::Refuted(w) => Some(w),
+        ReplayCheck::BudgetExhausted | ReplayCheck::Inconclusive => None,
     }
 }
 
@@ -591,6 +706,19 @@ pub(crate) fn ram_limits_for_budget(remaining_work: u64) -> RamLimits {
     }
 }
 
+pub(crate) fn arm_a_search_bounds(remaining_work: u64) -> (usize, usize) {
+    // In `IoDifferential::falsify`, worst-case `cases + branch_runs + branch_proposals`
+    // is bounded by `max_cases * (max_branch_runs + 1)`.
+    if remaining_work < 8 {
+        (remaining_work.min(DEFAULT_MAX_CASES as u64) as usize, 0)
+    } else {
+        let max_cases = (remaining_work / 2).min(DEFAULT_MAX_CASES as u64).max(1) as usize;
+        let max_branch_runs = ((remaining_work / max_cases as u64).saturating_sub(1))
+            .min(DEFAULT_MAX_BRANCH_RUNS as u64) as usize;
+        (max_cases, max_branch_runs)
+    }
+}
+
 /// Core Arm `A`: multi-fill concrete differential + bounded/acyclic complete symbolic check.
 pub fn run_arm_a_core(
     input: &StageInput<'_>,
@@ -618,16 +746,7 @@ pub fn run_arm_a_core(
             stats,
         );
     }
-    // Partition remaining_work so cases + branch_runs never exceed the allowance.
-    // Proposals are also gated by remaining_work in `IoDifferential::falsify` slots.
-    let (max_cases, max_branch_runs) = if remaining_work < 4 {
-        (remaining_work as usize, 0)
-    } else {
-        (
-            (remaining_work / 2).min(DEFAULT_MAX_CASES as u64) as usize,
-            (remaining_work / 4).min(DEFAULT_MAX_BRANCH_RUNS as u64) as usize,
-        )
-    };
+    let (max_cases, max_branch_runs) = arm_a_search_bounds(remaining_work);
     let limits = IoSearchLimits {
         max_cases,
         max_input_len: DEFAULT_MAX_INPUT_LEN,
@@ -1266,20 +1385,17 @@ pub fn run_arm_c_probes(
                     return None;
                 }
             };
+            let trial_errs = replay.trials.iter().filter(|t| t.is_err()).count() as u64;
+            if trial_errs > 0 {
+                stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(trial_errs);
+            }
             if replay.refutes() {
                 if let Ok(w) = make_witness(input.spec, &probe_bytes, &replay) {
                     *witness_found = Some(w);
                 }
                 return None;
             }
-            let mut trial_errs = 0u64;
-            for trial in &replay.trials {
-                if trial.is_err() {
-                    trial_errs = trial_errs.saturating_add(1);
-                }
-            }
             if trial_errs > 0 {
-                stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(trial_errs);
                 return None;
             }
             let Ok([a, b]) = replay.trials[0].as_ref() else {

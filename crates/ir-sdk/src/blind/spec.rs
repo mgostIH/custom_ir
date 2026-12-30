@@ -546,6 +546,15 @@ fn check_regular_non_symlink(path: &Path, label: &str) -> Result<(), BlindSpecEr
 }
 
 fn check_no_ancestor_symlinks(path: &Path, label: &str) -> Result<(), BlindSpecError> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(BlindSpecError::new(format!(
+            "refusing parent traversal component in {label} {}",
+            path.display()
+        )));
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -669,7 +678,10 @@ pub fn write_certificate_atomic_for_inputs(
     }
     check_cache_dir_safe(cache_dir)?;
     let dest = cache_dir.join(CERTIFICATE_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&dest)
+    let pinned = ir_core::io::PinnedOutput::prepare(&dest, WritePolicy::Replace)
+        .map_err(|e| BlindSpecError::new(format!("cannot pin {}: {e}", dest.display())))?;
+    let pinned_target = pinned.pinned_parent().join(pinned.leaf());
+    if let Ok(meta) = fs::symlink_metadata(&pinned_target)
         && (meta.file_type().is_symlink() || meta.file_type().is_dir())
     {
         return Err(BlindSpecError::new(format!(
@@ -677,16 +689,37 @@ pub fn write_certificate_atomic_for_inputs(
             dest.display()
         )));
     }
+    let dest_id = ir_core::io::path_identity(&dest).ok();
     for input in protected_inputs {
-        if ir_core::io::paths_alias(&dest, input) {
+        if pinned.aliases_path(input) {
             return Err(BlindSpecError::new(format!(
                 "certificate path {} aliases subject input {}",
                 dest.display(),
                 input.display()
             )));
         }
+        if let Ok(meta) = fs::symlink_metadata(input)
+            && meta.file_type().is_symlink()
+            && let Ok(link_target) = fs::read_link(input)
+        {
+            let resolved_link = if link_target.is_absolute() {
+                link_target
+            } else {
+                input.parent().unwrap_or(Path::new(".")).join(link_target)
+            };
+            if let (Some(want), Ok(got)) = (&dest_id, ir_core::io::path_identity(&resolved_link))
+                && want == &got
+            {
+                return Err(BlindSpecError::new(format!(
+                    "certificate path {} aliases symlink input {}",
+                    dest.display(),
+                    input.display()
+                )));
+            }
+        }
     }
-    ir_core::io::write_atomic_bytes(&dest, WritePolicy::Replace, bytes)
+    pinned
+        .write_atomic_bytes(bytes)
         .map_err(|e| BlindSpecError::new(format!("cannot write {}: {e}", dest.display())))?;
     Ok(CERTIFICATE_FILENAME.to_owned())
 }
@@ -1104,9 +1137,9 @@ impl BlindTaskSpec {
                     subj.abi
                 )));
             }
-            if subj.instruction_policy != DEFAULT_LIFTING_POLICY {
+            if subj.instruction_policy != DEFAULT_INSTRUCTION_POLICY {
                 return Err(BlindSpecError::new(format!(
-                    "subject {i} has unsupported instruction_policy {:?}, expected {DEFAULT_LIFTING_POLICY:?}",
+                    "subject {i} has unsupported instruction_policy {:?}, expected {DEFAULT_INSTRUCTION_POLICY:?}",
                     subj.instruction_policy
                 )));
             }
@@ -1290,6 +1323,24 @@ mod tests {
         fs::write(&alias_target, b"original-subject").expect("write alias input");
         assert!(write_certificate_atomic_for_inputs(&dir, b"overwrite", &[&alias_target]).is_err());
         assert_eq!(fs::read(&alias_target).expect("read"), b"original-subject");
+
+        // Parent traversal in cache_dir must be rejected before creating directories.
+        let new_sub = dir.join("should_not_exist");
+        let traversal = new_sub.join("..").join("other");
+        assert!(write_certificate_atomic(&traversal, b"data").is_err());
+        assert!(!new_sub.exists());
+
+        // Dangling symlink protected input pointing to destination must also be rejected.
+        #[cfg(unix)]
+        {
+            let nonexist_dir = dir.join("dangling_cache");
+            let dangling = dir.join("dangling_input");
+            std::os::unix::fs::symlink(nonexist_dir.join(CERTIFICATE_FILENAME), &dangling)
+                .expect("dangling symlink");
+            assert!(
+                write_certificate_atomic_for_inputs(&nonexist_dir, b"data", &[&dangling]).is_err()
+            );
+        }
 
         // Omitted requested_domain_max_len must be rejected (explicit null stays allowed).
         let raw_t1 = fs::read_to_string(&path).expect("read t1");

@@ -254,15 +254,15 @@ mod tests {
         assert!(trap_stats.inconclusive_replays > 0);
         assert!(trap_stats.membership_queries >= 3);
 
-        // Tight budget that completes probes (cache hits keep distinct points bounded)
-        // or aborts during basis collection must never fabricate affine_fit_matched when basis misses.
+        // Tight budget check verifying stats.work_units <= remaining_work and no bogus affine fit.
         let (short_summary, _, short_stats, short_budget_hit) =
             run_arm_c_probes(&input, deadline, 12);
         assert!(short_budget_hit);
         assert!(short_stats.work_units <= 12);
         assert_eq!(short_summary.affine_fit_matched, None);
-        // Probe with enough budget to finish structured probes and enter basis fitting,
-        // still below full GF(2) basis completion on a distinct affine function.
+
+        // Non-vacuous Arm C run completing both GF(2) and Modular structured probes
+        // and basis fitting on an affine XOR-shifted byte function.
         let shift_fn = synth_io_fn(
             "%b:bv8 = read_mem[bv8, le, align=1] %in
              %s:bv8 = xor %b, 0x55:bv8
@@ -276,12 +276,12 @@ mod tests {
             ranges: [&[], &[]],
             placement,
         };
-        let (mid_summary, _, _, _) = run_arm_c_probes(&shift_input, deadline, 60);
-        assert!(mid_summary.probes_run > 0);
+        let (mid_summary, _, _, mid_budget_hit) = run_arm_c_probes(&shift_input, deadline, 1_200);
+        assert!(!mid_budget_hit);
+        assert!(mid_summary.probes_run >= 36);
         assert_eq!(mid_summary.gf2_linear_left, Some(true));
-        if mid_summary.affine_fit_matched.is_some() {
-            assert_eq!(mid_summary.affine_fit_matched, Some(true));
-        }
+        assert_eq!(mid_summary.modular_linear_left, Some(false));
+        assert_eq!(mid_summary.affine_fit_matched, Some(true));
     }
 
     #[test]
@@ -552,10 +552,106 @@ mod tests {
         );
         assert_eq!(sub_bogus.first_failed_milestone.as_deref(), Some("replay"));
 
-        // 6. ram_limits_for_budget stays 1:1 with remaining_work (no 200x inflation).
+        // 6. ram_limits_for_budget stays 1:1 with remaining_work (no 200x inflation),
+        // and Arm A bounds worst-case cases + branch_runs + branch_proposals <= remaining_work.
         let lim = arms_abc::ram_limits_for_budget(17);
         assert!(lim.max_gates <= 17);
         assert!(lim.max_ticks <= 17);
+        for rem in [1u64, 4, 7, 8, 12, 200, 2_000] {
+            let (cases, runs) = arms_abc::arm_a_search_bounds(rem);
+            let worst = (cases as u64) * (runs as u64 + 1);
+            assert!(worst <= rem, "rem={rem} cases={cases} runs={runs} worst={worst}");
+        }
+
+        // 7. Oversized hook witness hex (>= 131_072) is rejected as ReplayBudget before decoding.
+        struct HugeWitnessHook;
+        impl BlindEngineHook for HugeWitnessHook {
+            fn run(&mut self, ctx: &BlindHookContext<'_>) -> BlindHookResult {
+                BlindHookResult {
+                    outcome: BlindHookOutcome::ReplayedDifference {
+                        witness: BlindWitness {
+                            input_bytes_hex: "00".repeat(65_536),
+                            environment_choices: vec![(
+                                "environment_policy".to_owned(),
+                                ctx.spec.environment_policy.clone(),
+                            )],
+                            expected_disagreement: "huge".to_owned(),
+                        },
+                        notes: "huge".to_owned(),
+                    },
+                    extra_milestones: Vec::new(),
+                    extra_membership_queries: 0,
+                    extra_sat_gates: 0,
+                    extra_cdcl_ticks: 0,
+                    extra_checker_work: 0,
+                    extra_inconclusive_replays: 0,
+                    extra_unsupported_replays: 0,
+                    extra_budget_exhausted_replays: 0,
+                    extra_out_of_domain_models: 0,
+                }
+            }
+        }
+        let mut huge = HugeWitnessHook;
+        let sub_huge = run_blind_equiv_with_hook(&cached_spec, BlindArm::D, Some(&mut huge));
+        assert_eq!(sub_huge.claimed_outcome, BlindOutcome::Incomplete);
+        assert_eq!(sub_huge.incomplete_reason, Some(IncompleteReason::ReplayBudget));
+        assert!(sub_huge.metrics.budget_exhausted_replays > 0);
+
+        // 8. lift_pair rejects a spec whose binding disagrees with raw_pair.
+        let (raw_pair, _) = admit_pair(&cached_spec).expect("admit raw pair");
+        let mut altered_spec = cached_spec.clone();
+        altered_spec.task_id = format!("task-{}", "9".repeat(16));
+        assert!(lift_pair(&altered_spec, raw_pair).is_err());
+
+        // 9. Companion positive hook-witness test: diverging stripped ELF64 pair where
+        // driver independently replays witness and rewrites placeholder expected_disagreement.
+        // ref: movzx eax, byte [rdi]; ret   (0f b6 07 c3)
+        // cand: movzx eax, byte [rdi]; xor eax, 1; ret (0f b6 07 83 f0 01 c3)
+        let (div_ref_elf, div_entry) = minimal_stripped_elf64(&[0x0f, 0xb6, 0x07, 0xc3]);
+        let (div_cand_elf, _) = minimal_stripped_elf64(&[0x0f, 0xb6, 0x07, 0x83, 0xf0, 0x01, 0xc3]);
+        let div_ref_path = dir.join("div_ref.elf");
+        let div_cand_path = dir.join("div_cand.elf");
+        fs::write(&div_ref_path, &div_ref_elf).expect("write div_ref");
+        fs::write(&div_cand_path, &div_cand_elf).expect("write div_cand");
+        let div_spec = BlindTaskSpec::from_cli(BlindCliArgs {
+            ref_path: div_ref_path,
+            ref_entry: Some(div_entry),
+            cand_path: div_cand_path,
+            cand_entry: Some(div_entry),
+            min_len: 1,
+            max_len: None,
+            abi: SUPPORTED_ABI.to_owned(),
+            max_wall_s: 15.0,
+            max_work_units: 2_000,
+            cache_dir: Some(dir.join("cache_div")),
+        })
+        .expect("div spec");
+        // Verify hook-witness replay rewriting directly on a valid 1-byte witness.
+        let (div_admitted, _, _) = admit_and_lift(&div_spec).expect("lift div pair");
+        let div_stage = StageInput {
+            spec: &div_spec,
+            functions: [
+                div_admitted.sides[0].program.original().function(),
+                div_admitted.sides[1].program.original().function(),
+            ],
+            domain: div_admitted.domain,
+            ranges: [
+                div_admitted.sides[0].readonly_ranges.as_slice(),
+                div_admitted.sides[1].readonly_ranges.as_slice(),
+            ],
+            placement: div_admitted.placement,
+        };
+        let mut rstats = arms_abc::StageStats::default();
+        match arms_abc::verify_replay_witness_detailed(&div_stage, &[0x42], 10_000, &mut rstats) {
+            arms_abc::ReplayCheck::Refuted(w) => {
+                assert_eq!(w.input_bytes_hex, "42");
+                assert!(w.expected_disagreement.contains("0x42!=0x43"));
+                assert_eq!(w.environment_choices.len(), 3);
+            }
+            arms_abc::ReplayCheck::BudgetExhausted | arms_abc::ReplayCheck::Inconclusive => {
+                panic!("expected refuted witness on diverging pair");
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
