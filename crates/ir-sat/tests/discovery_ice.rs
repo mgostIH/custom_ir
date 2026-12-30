@@ -1372,4 +1372,154 @@ fn deep_predicate_hash_is_iterative_and_widening_respects_horn_work_limit() {
             ..
         })
     ));
+
+    // Empty extra_byte_values must still charge outer max_slots loop.
+    let mut empty_cat = VocabularyCatalog::new(WideningLimits {
+        max_tier: GrammarTier::G0,
+        max_slots: 10,
+        max_import_bits: 0,
+        max_candidates: 100,
+        max_reps_per_signature: 10,
+        max_combinator_atoms: 0,
+    });
+    let mut rem = 5usize;
+    assert!(!empty_cat.populate_with_work(&[], &[], &mut rem));
+    assert!(empty_cat.work_exhausted());
+
+    // Zero points with large max_reps_per_signature must charge bucket scans.
+    let mut dup_cat = VocabularyCatalog::new(WideningLimits {
+        max_tier: GrammarTier::G0,
+        max_slots: 0,
+        max_import_bits: 32,
+        max_candidates: 32,
+        max_reps_per_signature: 64,
+        max_combinator_atoms: 0,
+    });
+    let mut rem2 = 40usize;
+    assert!(!dup_cat.populate_with_work(&[], &[], &mut rem2));
+    assert!(dup_cat.work_exhausted());
+}
+
+#[test]
+fn coordinator_pending_revision_second_witness_and_invalid_non_entry_guard() {
+    let (mut arena, frozen) = make_frozen_utf8(45);
+    let w1 = arena.intern(&[0xc0, 0xaf]).expect("intern");
+    let w2 = arena.intern(&[0xed, 0xa0, 0x80]).expect("intern");
+    let alt_w1_only = {
+        // Accepts w1 ([0xc0, 0xaf]) and rejects w2 ([0xed, 0xa0, 0x80]).
+        let mut trans = vec![[StateId(0); 256]; 4];
+        trans[0][0xc0] = StateId(1);
+        trans[1][0xaf] = StateId(2);
+        trans[0][0xed] = StateId(3);
+        let e = arena.empty();
+        let dfa = CandidateDfa {
+            initial: StateId(0),
+            accepting: vec![false, false, true, false],
+            transitions: trans,
+            access_words: vec![e, arena.intern(&[0xc0]).expect("ok"), w1, arena.intern(&[0xed]).expect("ok")],
+            distinguishing_suffixes: vec![e, e, e, e],
+        };
+        FrozenDfa::freeze_with_certificate(46, dfa, &arena).expect("freeze")
+    };
+    let r1 = VerifiedScalarReplay::from_entry_replay(1, w1, &arena, |_| true).expect("r1");
+    let r2 = VerifiedScalarReplay::from_entry_replay(2, w2, &arena, |_| true).expect("r2");
+    let bad_cut = VerifiedScalarReplay::from_entry_replay(3, w1, &arena, |_| false).expect("agree");
+
+    // Invalid non-entry mismatch at iteration cap must NOT poison sealing.
+    let mut c_invalid = FrozenDfaCoordinator::new(
+        FrozenReference::new(frozen.clone(), 1),
+        CoordinatorBudget {
+            max_iterations: 0,
+            ..CoordinatorBudget::default()
+        },
+    );
+    let _ = c_invalid.handle_request(
+        RefinementRequest::ScalarLanguageMismatch {
+            replay: bad_cut.clone(),
+            dfa_accepts: false,
+            origin: PointOrigin::CutReplay(3),
+        },
+        &arena,
+    );
+    assert!(c_invalid.persistent_blocker().is_none());
+
+    // Invalid non-entry mismatch during normal run must NOT bump invariant epoch.
+    let mut c_norm =
+        FrozenDfaCoordinator::new(FrozenReference::new(frozen.clone(), 1), CoordinatorBudget::default());
+    let _ = c_norm.handle_request(
+        RefinementRequest::ScalarLanguageMismatch {
+            replay: bad_cut,
+            dfa_accepts: false,
+            origin: PointOrigin::CutReplay(3),
+        },
+        &arena,
+    );
+    assert_eq!(c_norm.invariant_epoch(), 0);
+    assert!(c_norm.persistent_blocker().is_none());
+
+    // Second distinct valid mismatch during pending revision blocks sealing even
+    // after installing a replacement that resolves only the first witness.
+    let mut coord =
+        FrozenDfaCoordinator::new(FrozenReference::new(frozen, 1), CoordinatorBudget::default());
+    assert!(matches!(
+        coord.handle_request(
+            RefinementRequest::ScalarLanguageMismatch {
+                replay: r1.clone(),
+                dfa_accepts: false,
+                origin: PointOrigin::EntryReplay(1),
+            },
+            &arena,
+        ),
+        CoordinatorAction::ReviseFrozenDfa { .. }
+    ));
+    // Idempotent retry of w1 does not poison sealing.
+    let _ = coord.handle_request(
+        RefinementRequest::ScalarLanguageMismatch {
+            replay: r1,
+            dfa_accepts: false,
+            origin: PointOrigin::EntryReplay(1),
+        },
+        &arena,
+    );
+    assert!(coord.persistent_blocker().is_none());
+
+    // Distinct valid mismatch w2 MUST persist blocker.
+    assert!(matches!(
+        coord.handle_request(
+            RefinementRequest::ScalarLanguageMismatch {
+                replay: r2,
+                dfa_accepts: false,
+                origin: PointOrigin::EntryReplay(2),
+            },
+            &arena,
+        ),
+        CoordinatorAction::StopWithBlocker { .. }
+    ));
+    coord
+        .install_revised_reference(FrozenReference::new(alt_w1_only, 2))
+        .expect("resolves w1");
+    let rel = CandidateRelation {
+        dfa: coord.reference().identity(),
+        invariant_epoch: coord.invariant_epoch(),
+        suffix_epoch: coord.suffix_epoch(),
+        mode: RelationMode::ConjunctiveFixed {
+            classifier: vec![Some(StateId(0))],
+            feature_evals: vec![BitSet::new(1, true)],
+            kept_predicates: Default::default(),
+            accepted_memberships: 0,
+        },
+        unclassified_is_bottom: true,
+    };
+    let chk = ObligationChecklist {
+        relation_digest: rel.digest(),
+        entry_closed: true,
+        transition_closed: true,
+        exit_closed: true,
+        progress_closed: true,
+        unclassified_reachable: 0,
+    };
+    assert!(matches!(
+        coord.seal_if_closed(rel, chk),
+        Err(SealError::PersistentBlocker { .. })
+    ));
 }

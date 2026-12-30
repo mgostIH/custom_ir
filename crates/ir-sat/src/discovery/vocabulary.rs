@@ -629,6 +629,9 @@ impl VocabularyCatalog {
         // shifts earlier-tier separators past `max_candidates`.
         let mut seen_eq: BTreeSet<(usize, u8)> = BTreeSet::new();
         for slot in 0..slots {
+            if !self.charge_work(remaining_work, 1) {
+                return false;
+            }
             for &value in extra_byte_values {
                 if !self.charge_work(remaining_work, 1) {
                     return false;
@@ -817,6 +820,9 @@ impl VocabularyCatalog {
 
         // Trailing observed-byte equalities in chronological `(point_idx, slot)` order.
         for pt in points {
+            if !self.charge_work(remaining_work, 1) {
+                return false;
+            }
             for (slot, &value) in pt.machine.iter().take(slots).enumerate() {
                 if !self.charge_work(remaining_work, 1) {
                     return false;
@@ -881,8 +887,29 @@ impl VocabularyCatalog {
         self.candidates_seen += 1;
         let sig = expr.eval_all(points);
         let bucket = self.buckets.entry((sig, cost)).or_default();
-        if bucket.len() < self.limits.max_reps_per_signature && !bucket.contains(&expr) {
-            bucket.push(expr);
+        if bucket.len() < self.limits.max_reps_per_signature {
+            let mut duplicate = false;
+            let mut exhausted = false;
+            for existing in bucket.iter() {
+                if *remaining_work < cost {
+                    *remaining_work = 0;
+                    exhausted = true;
+                    break;
+                }
+                *remaining_work -= cost;
+                if existing == &expr {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if exhausted {
+                self.truncated = true;
+                self.work_exhausted = true;
+                return false;
+            }
+            if !duplicate {
+                bucket.push(expr);
+            }
         }
         true
     }

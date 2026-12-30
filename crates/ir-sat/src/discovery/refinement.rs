@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use super::dfa::StateId;
 use super::horn::{
     FeatureKey, HornConfig, HornConflict, HornOutcome, HornPartition, HornStep,
-    select_separating_feature, solve_horn_partition,
+    select_separating_feature_with_work, solve_horn_partition,
 };
 use super::ice::{
     BitSet, DerivationStep, DfaIdentity, FeatureId, IceConstraintId, IceConstraintStore, IceError,
@@ -308,8 +308,22 @@ pub fn refine_with_horn_and_widening(
         if feature_exprs.len() >= store.limits().max_features {
             break;
         }
-        if !feature_exprs.contains(&expr) {
-            feature_costs.push(expr.node_cost());
+        let expr_cost = expr.node_cost();
+        let mut duplicate = false;
+        for existing in &feature_exprs {
+            if !charge_work(&mut remaining_work, expr_cost) {
+                return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                    component: "ice_vocabulary",
+                    reason: "vocabulary merge work exhausted",
+                }));
+            }
+            if existing == &expr {
+                duplicate = true;
+                break;
+            }
+        }
+        if !duplicate {
+            feature_costs.push(expr_cost);
             feature_exprs.push(expr);
         }
     }
@@ -346,7 +360,11 @@ pub fn refine_with_horn_and_widening(
                 let per_state_cost = active
                     .iter()
                     .fold(1usize, |acc, fid| acc.saturating_add(feature_costs[fid.0 as usize]));
-                let cov_work = reachable_states.len().saturating_mul(per_state_cost);
+                let cov_work = reachable_states.iter().fold(0usize, |acc, (_, m, imp)| {
+                    acc.saturating_add(per_state_cost)
+                        .saturating_add(m.len())
+                        .saturating_add(imp.len())
+                });
                 if !charge_work(&mut remaining_work, cov_work) {
                     return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                         component: "ice_horn",
@@ -397,9 +415,18 @@ pub fn refine_with_horn_and_widening(
             }
             HornOutcome::Conflict { conflict, work } => {
                 remaining_work = remaining_work.saturating_sub(work);
-                let Some(next_fid) =
-                    select_separating_feature(&conflict, &active, &feature_evals)
-                else {
+                let Some(next_opt) = select_separating_feature_with_work(
+                    &conflict,
+                    &active,
+                    &feature_evals,
+                    &mut remaining_work,
+                ) else {
+                    return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                        component: "ice_widening",
+                        reason: "separator selection work exhausted",
+                    }));
+                };
+                let Some(next_fid) = next_opt else {
                     return Ok(Err(blocker_from_conflict(
                         conflict,
                         attempted,
@@ -421,9 +448,35 @@ pub fn refine_with_horn_and_widening(
                 point,
                 class,
                 phase,
+                recoverable,
                 work,
             } => {
-                let _ = work;
+                remaining_work = remaining_work.saturating_sub(work);
+                if let Some(conflict) = recoverable {
+                    let Some(next_opt) = select_separating_feature_with_work(
+                        &conflict,
+                        &active,
+                        &feature_evals,
+                        &mut remaining_work,
+                    ) else {
+                        return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                            component: "ice_widening",
+                            reason: "separator selection work exhausted",
+                        }));
+                    };
+                    if let Some(next_fid) = next_opt {
+                        if step >= config.max_feature_additions {
+                            return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                                component: "ice_widening",
+                                reason:
+                                    "feature addition limit exhausted with unused separator remaining",
+                            }));
+                        }
+                        active.push(next_fid);
+                        attempted.push(next_fid);
+                        continue;
+                    }
+                }
                 return Ok(Err(DiscoveryBlocker::ExcludedConflict {
                     constraint,
                     exclusion,
@@ -456,7 +509,8 @@ fn blocker_from_conflict(
         super::horn::HornConflictKind::NonFunctionalCollision { existing_chain, .. } => {
             existing_chain
         }
-        super::horn::HornConflictKind::Forbidden { .. } => Vec::new(),
+        super::horn::HornConflictKind::Forbidden { .. }
+        | super::horn::HornConflictKind::ExcludedDestination { .. } => Vec::new(),
     };
     DiscoveryBlocker::InsufficientVocabulary {
         phase: conflict.phase,

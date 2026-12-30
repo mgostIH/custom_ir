@@ -366,7 +366,8 @@ impl FrozenDfaCoordinator {
                         self.validate_scalar_mismatch(replay, *dfa_accepts, *origin, arena)
                             .is_ok()
                     } else {
-                        true
+                        self.validate_scalar_witness(replay, *dfa_accepts, arena)
+                            .is_ok()
                     }
                 }
                 RefinementRequest::ImplementationMismatch { mismatch } => {
@@ -413,6 +414,11 @@ impl FrozenDfaCoordinator {
                 let replay_trace_id = replay.trace_id();
                 let scalar_accepts = replay.scalar_accepts();
                 if !origin.is_entry_replay() {
+                    if let Err((component, reason)) =
+                        self.validate_scalar_witness(&replay, dfa_accepts, arena)
+                    {
+                        return CoordinatorAction::StopWithBlocker { component, reason };
+                    }
                     return self.bump_invariant(
                         "non-entry replay cannot revise frozen DFA; refine invariant instead",
                         None,
@@ -423,11 +429,25 @@ impl FrozenDfaCoordinator {
                 {
                     return CoordinatorAction::StopWithBlocker { component, reason };
                 }
-                if self.pending_dfa_revision.is_some() {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::Coordinator,
-                        reason: "prior DFA revision has not been installed yet",
-                    };
+                if let Some((_, ref pending_bytes, _, pending_scalar)) = self.pending_dfa_revision {
+                    if pending_bytes.as_ref() == replay.word_bytes()
+                        && pending_scalar == scalar_accepts
+                    {
+                        return CoordinatorAction::StopWithBlocker {
+                            component: CoordinatorComponent::Coordinator,
+                            reason: "prior DFA revision has not been installed yet",
+                        };
+                    }
+                    if self.dfa_revisions >= self.budget.max_dfa_revisions {
+                        return self.block(
+                            CoordinatorComponent::DfaLearner,
+                            "DFA revision budget exhausted",
+                        );
+                    }
+                    return self.block(
+                        CoordinatorComponent::Coordinator,
+                        "additional validated mismatch arrived while prior DFA revision is pending",
+                    );
                 }
                 if self.dfa_revisions >= self.budget.max_dfa_revisions {
                     return self.block(
@@ -656,19 +676,12 @@ impl FrozenDfaCoordinator {
         })
     }
 
-    fn validate_scalar_mismatch(
+    fn validate_scalar_witness(
         &self,
         replay: &VerifiedScalarReplay,
         dfa_accepts: bool,
-        origin: PointOrigin,
         arena: &WordArena,
     ) -> Result<(), (CoordinatorComponent, &'static str)> {
-        if origin != PointOrigin::EntryReplay(replay.trace_id()) {
-            return Err((
-                CoordinatorComponent::DfaLearner,
-                "entry replay trace ID does not match mismatch origin",
-            ));
-        }
         let Some(word_bytes) = arena.get(replay.word()) else {
             return Err((CoordinatorComponent::DfaLearner, "unknown witness word ID"));
         };
@@ -691,6 +704,22 @@ impl FrozenDfaCoordinator {
             ));
         }
         Ok(())
+    }
+
+    fn validate_scalar_mismatch(
+        &self,
+        replay: &VerifiedScalarReplay,
+        dfa_accepts: bool,
+        origin: PointOrigin,
+        arena: &WordArena,
+    ) -> Result<(), (CoordinatorComponent, &'static str)> {
+        if origin != PointOrigin::EntryReplay(replay.trace_id()) {
+            return Err((
+                CoordinatorComponent::DfaLearner,
+                "entry replay trace ID does not match mismatch origin",
+            ));
+        }
+        self.validate_scalar_witness(replay, dfa_accepts, arena)
     }
 
     fn validate_implementation_mismatch(

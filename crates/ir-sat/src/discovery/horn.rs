@@ -70,6 +70,12 @@ pub enum HornConflictKind {
         point: PointId,
         class: StateId,
     },
+    ExcludedDestination {
+        constraint: IceConstraintId,
+        exclusion: IceConstraintId,
+        point: PointId,
+        class: StateId,
+    },
     NonFunctionalCollision {
         existing_class: StateId,
         new_class: StateId,
@@ -185,6 +191,9 @@ pub enum HornOutcome {
         point: PointId,
         class: StateId,
         phase: PhaseKey,
+        /// Populated when the excluded destination was reached through a
+        /// recoverable cell collision so widening can try separating the cell.
+        recoverable: Option<HornConflict>,
         work: usize,
     },
     Conflict {
@@ -384,6 +393,7 @@ pub fn solve_horn_partition(
                     point,
                     class,
                     phase,
+                    recoverable: None,
                     work,
                 });
             }
@@ -556,7 +566,7 @@ pub fn solve_horn_partition(
         cell_witness_points
             .entry((step.phase, step.cell, step.class))
             .or_default()
-            .extend(cur_points);
+            .extend(cur_points.iter().copied());
 
         if let Some(outs) = edges_by_src.get(&(step.phase, step.cell, step.class)) {
             for out in outs {
@@ -567,12 +577,61 @@ pub fn solve_horn_partition(
                     });
                 }
                 if let Some(&excl_id) = excluded.get(&out.dst_point) {
+                    let derivation = reconstruct_horn_chain(&nodes, node_idx);
+                    let Some(same_cell_groups) = collect_same_cell_groups(
+                        &derivation,
+                        &[],
+                        Some((step.phase, step.cell, out.src_point)),
+                        &point_cell,
+                        &mut work,
+                        config.max_work,
+                    ) else {
+                        return Ok(HornOutcome::BudgetExhausted {
+                            reason: "horn exclusion conflict witness group work exhausted",
+                            work,
+                        });
+                    };
+                    let recoverable = if same_cell_groups.is_empty() {
+                        None
+                    } else {
+                        let mut points_set = cur_points;
+                        points_set.insert(out.src_point);
+                        points_set.insert(out.dst_point);
+                        for s in &derivation {
+                            if !collect_horn_step_points(
+                                s,
+                                &cell_points,
+                                &mut points_set,
+                                &mut work,
+                                config.max_work,
+                            ) {
+                                return Ok(HornOutcome::BudgetExhausted {
+                                    reason: "horn exclusion witness collection work exhausted",
+                                    work,
+                                });
+                            }
+                        }
+                        Some(HornConflict {
+                            phase: step.phase,
+                            cell: step.cell,
+                            kind: HornConflictKind::ExcludedDestination {
+                                constraint: out.constraint,
+                                exclusion: excl_id,
+                                point: out.dst_point,
+                                class: out.dst_class,
+                            },
+                            derivation,
+                            conflicting_points: points_set.into_iter().collect(),
+                            same_cell_groups,
+                        })
+                    };
                     return Ok(HornOutcome::ExcludedConflict {
                         constraint: out.constraint,
                         exclusion: excl_id,
                         point: out.dst_point,
                         class: out.dst_class,
                         phase: out.dst_phase,
+                        recoverable,
                         work,
                     });
                 }
@@ -618,33 +677,73 @@ pub fn select_separating_feature(
     active_features: &[FeatureId],
     feature_evals: &[BitSet],
 ) -> Option<FeatureId> {
-    let used: BTreeSet<FeatureId> = active_features.iter().copied().collect();
-    if conflict.same_cell_groups.is_empty() {
+    let mut unlimited = usize::MAX;
+    select_separating_feature_with_work(conflict, active_features, feature_evals, &mut unlimited)
+        .flatten()
+}
+
+/// Budgeted variant of [`select_separating_feature`]. Returns `None` if
+/// `remaining_work` was exhausted while scanning features or witness groups.
+pub fn select_separating_feature_with_work(
+    conflict: &HornConflict,
+    active_features: &[FeatureId],
+    feature_evals: &[BitSet],
+    remaining_work: &mut usize,
+) -> Option<Option<FeatureId>> {
+    let charge = |rem: &mut usize, cost: usize| -> bool {
+        if *rem < cost {
+            *rem = 0;
+            false
+        } else {
+            *rem -= cost;
+            true
+        }
+    };
+    if !charge(remaining_work, active_features.len().saturating_add(1)) {
         return None;
     }
+    let used: BTreeSet<FeatureId> = active_features.iter().copied().collect();
+    if conflict.same_cell_groups.is_empty() {
+        return Some(None);
+    }
     for (idx, eval) in feature_evals.iter().enumerate() {
-        let Ok(raw_id) = u32::try_from(idx) else {
+        if !charge(remaining_work, 1) {
             return None;
+        }
+        let Ok(raw_id) = u32::try_from(idx) else {
+            return Some(None);
         };
         let fid = FeatureId(raw_id);
         if used.contains(&fid) {
             continue;
         }
-        let splits_group = conflict.same_cell_groups.iter().any(|group| {
+        let mut splits_group = false;
+        for group in &conflict.same_cell_groups {
+            if !charge(remaining_work, 1) {
+                return None;
+            }
             let Some(&first_pt) = group.first() else {
-                return false;
+                continue;
             };
             let first = eval.get(first_pt.0 as usize);
-            group
-                .iter()
-                .skip(1)
-                .any(|&p| eval.get(p.0 as usize) != first)
-        });
+            for &p in group.iter().skip(1) {
+                if !charge(remaining_work, 1) {
+                    return None;
+                }
+                if eval.get(p.0 as usize) != first {
+                    splits_group = true;
+                    break;
+                }
+            }
+            if splits_group {
+                break;
+            }
+        }
         if splits_group {
-            return Some(fid);
+            return Some(Some(fid));
         }
     }
-    None
+    Some(None)
 }
 
 fn collect_same_cell_groups(
@@ -992,8 +1091,100 @@ mod tests {
                 constraint,
                 point,
                 class,
+                recoverable: None,
                 ..
             } if constraint == imp_id && point == b && class == StateId(1)
         ));
+    }
+
+    #[test]
+    fn excluded_destination_via_source_cell_collision_is_recoverable_by_widening() {
+        use crate::discovery::refinement::{RefinementConfig, refine_with_horn_and_widening};
+        use crate::discovery::vocabulary::{GrammarTier, WideningLimits};
+
+        let phase = PhaseKey(21);
+        let dfa = DfaIdentity {
+            spec_id: 1,
+            content_hash: 22,
+        };
+        let mut store = IceConstraintStore::new(dfa, 5, 2, IceLimits::default()).expect("ok");
+        let st = store.current_stamp();
+        let seed = store
+            .add_point(phase, None, &[0, 0], &[], Some(true), PointOrigin::EntryReplay(1))
+            .expect("ok");
+        let src = store
+            .add_point(phase, None, &[0, 1], &[], None, PointOrigin::CutReplay(2))
+            .expect("ok");
+        let dst = store
+            .add_point(phase, Some(7), &[1, 0], &[], None, PointOrigin::CutReplay(3))
+            .expect("ok");
+        let excl = ExclusionProof::from_checked_digest_at_epoch(
+            PhaseDomainKey {
+                phase_id: phase.0,
+                domain_id: 5,
+                predicate_id: 7,
+            },
+            [4; 32],
+            store.invariant_epoch(),
+        );
+        store
+            .add_constraint(
+                st,
+                IceConstraint::MustContain {
+                    point: seed,
+                    class: StateId(0),
+                    evidence_id: 1,
+                },
+            )
+            .expect("ok");
+        store
+            .add_constraint(
+                st,
+                IceConstraint::Implies(IceEdge {
+                    source: src,
+                    destination: dst,
+                    input: InputBlockId(1),
+                    source_class: StateId(0),
+                    destination_class: StateId(1),
+                    guard_context: ContextKey(0),
+                    transition_evidence: TransitionEvidence::Established { step_id: 1 },
+                }),
+            )
+            .expect("ok");
+        store
+            .add_constraint(
+                st,
+                IceConstraint::MayExclude {
+                    point: dst,
+                    exclusion: excl,
+                },
+            )
+            .expect("ok");
+
+        // Without features, seed and src collide so Horn emits recoverable ExcludedConflict.
+        assert!(matches!(
+            solve_horn_partition(&store, &[], &[], HornConfig::default()).expect("ok"),
+            HornOutcome::ExcludedConflict {
+                recoverable: Some(_),
+                ..
+            }
+        ));
+        let cfg = RefinementConfig {
+            horn: HornConfig::default(),
+            widening: WideningLimits {
+                max_tier: GrammarTier::G0,
+                max_slots: 2,
+                max_import_bits: 0,
+                max_candidates: 8,
+                max_reps_per_signature: 1,
+                max_combinator_atoms: 4,
+            },
+            max_feature_additions: 1,
+        };
+        assert!(
+            refine_with_horn_and_widening(&store, &[], &[], &[], cfg)
+                .expect("ok")
+                .is_ok()
+        );
     }
 }

@@ -105,10 +105,17 @@ fn instruction(
                     args[0].width()
                 ));
             }
-            *state
+            let slot = state
                 .registers
                 .get_mut(&r)
-                .ok_or_else(|| format!("absent {r:?}"))? = args[0].clone()
+                .ok_or_else(|| format!("absent {r:?}"))?;
+            if slot.width() != w {
+                return Err(format!(
+                    "register {r:?} destination width mismatch: expected {:?}, got {w:?}",
+                    slot.width()
+                ));
+            }
+            *slot = args[0].clone();
         }
         Op::ReadMem(a) | Op::WriteMem(a) => {
             let base = args[0].low_u64();

@@ -398,6 +398,18 @@ fn supplied_original_and_multiple_ranked_loops() -> Test {
     map(&mut store.entry, 0x2000, &[0; 8], true);
     store.entry.parameters = vec![bv(0x2000), Bits::from_u64(Width::B8, 7)];
     assert!(export_v2::prepare(&store).is_err());
+
+    let mut wr = supplied(
+        "fn @wr(%0:bv64) -> bv64 {
+        entry:
+          write_reg[0, bv64] %0
+          ret %0 }",
+    )?;
+    wr.entry
+        .registers
+        .insert(RegId(0), Bits::from_u64(Width::B8, 0));
+    wr.entry.parameters = vec![bv(1)];
+    assert!(export_v2::prepare(&wr).is_err());
     Ok(())
 }
 

@@ -133,26 +133,46 @@ fn compiled_originals_and_shared_finishes() -> Result<(), Box<dyn std::error::Er
                 continue;
             };
             let rest = &line[pos + "\"filenames\":[".len()..];
-            let Some(end) = rest.find(']') else {
-                continue;
-            };
-            let mut chars = rest[..end].chars().peekable();
+            let mut chars = rest.chars();
+            let mut in_string = false;
+            let mut current = String::new();
+            let mut items = Vec::new();
             while let Some(ch) = chars.next() {
-                if ch != '"' {
-                    continue;
-                }
-                let mut item = String::new();
-                while let Some(c) = chars.next() {
-                    if c == '\\' {
-                        if let Some(esc) = chars.next() {
-                            item.push(esc);
+                if in_string {
+                    match ch {
+                        '\\' => match chars.next() {
+                            Some('u') => {
+                                let hex: String = chars.by_ref().take(4).collect();
+                                if let Ok(code) = u32::from_str_radix(&hex, 16)
+                                    && let Some(decoded) = char::from_u32(code)
+                                {
+                                    current.push(decoded);
+                                }
+                            }
+                            Some('"') => current.push('"'),
+                            Some('\\') => current.push('\\'),
+                            Some('/') => current.push('/'),
+                            Some('n') => current.push('\n'),
+                            Some('r') => current.push('\r'),
+                            Some('t') => current.push('\t'),
+                            Some(other) => current.push(other),
+                            None => break,
+                        },
+                        '"' => {
+                            in_string = false;
+                            items.push(std::mem::take(&mut current));
                         }
-                    } else if c == '"' {
-                        break;
-                    } else {
-                        item.push(c);
+                        other => current.push(other),
+                    }
+                } else {
+                    match ch {
+                        '"' => in_string = true,
+                        ']' => break,
+                        _ => {}
                     }
                 }
+            }
+            for item in items {
                 let artifact = Path::new(&item);
                 if artifact
                     .extension()
