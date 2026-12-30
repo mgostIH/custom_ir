@@ -112,7 +112,7 @@ pub fn fixed(
     let mut output_regs = vec![];
     for (&r, &w) in &machine.registers {
         let value = if let Some(&v) = request.registers.get(&r) {
-            dag.word(w.bits(), v)
+            dag.checked_word(w.bits(), v)?
         } else {
             dag.var(bv(w.bits()), Ownership::ImmutableFormal, "register")
         };

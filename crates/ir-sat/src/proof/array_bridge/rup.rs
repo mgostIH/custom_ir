@@ -49,26 +49,64 @@ pub(super) fn prove(query: &ProofQuery, limits: ElaborationLimits) -> Result<Out
     {
         return Err(failure("original size"));
     }
+    let profile = query.profile();
+    let nodes = query.expressions();
+    let word_bits = nodes
+        .iter()
+        .try_fold(0usize, |acc, n| acc.checked_add(n.sort.width() as usize))
+        .ok_or_else(|| failure("evidence bytes"))?;
+    // CanonicalCnf keeps its exact remaining counters crate-private in sat-smt;
+    // deduct every observable CNF, node, word and declaration charge here
+    // (plus DRAT capture below) before solving and before serializing SLR1.
+    let canonical_bytes = query
+        .declarations()
+        .len()
+        .checked_mul(size_of::<Option<sat_types::Var>>())
+        .and_then(|b| b.checked_add(nodes.len().checked_mul(size_of::<Vec<Lit>>())?))
+        .and_then(|b| b.checked_add(word_bits.checked_mul(size_of::<Lit>())?))
+        .and_then(|b| b.checked_add(cnf.num_clauses().checked_mul(size_of::<usize>())?))
+        .and_then(|b| b.checked_add(cnf.num_lits().checked_mul(size_of::<Lit>())?))
+        .ok_or_else(|| failure("evidence bytes"))?;
+    let remaining_bytes = profile
+        .max_evidence_bytes
+        .checked_sub(canonical_bytes)
+        .ok_or_else(|| failure("evidence bytes"))?;
+    let canonical_ticks = (nodes.len() as u64)
+        .checked_add(word_bits as u64)
+        .and_then(|t| t.checked_add(cnf.num_clauses() as u64))
+        .and_then(|t| t.checked_add(cnf.num_lits() as u64))
+        .ok_or_else(|| failure("proof tick limit"))?;
+    let ticks = profile
+        .max_proof_ticks
+        .checked_sub(canonical_ticks)
+        .ok_or_else(|| failure("proof tick limit"))?;
+    if ticks == 0 {
+        return Err(failure("proof tick limit"));
+    }
+    let capture_limit = remaining_bytes.min(limits.max_input_bytes);
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let mut solver = Solver::new(Config {
         factor: false,
         ..Config::default()
     });
-    solver.set_tick_limit(Some(query.profile().max_proof_ticks));
+    solver.set_tick_limit(Some(ticks));
     solver.set_proof(
-        Box::new(Capture(bytes.clone(), limits.max_input_bytes)),
+        Box::new(Capture(bytes.clone(), capture_limit)),
         ProofFormat::Binary,
     );
     let mut solver = solver.load_cnf_bounded(cnf).map_err(failure)?;
     let status = solver.solve();
     solver.finish_proof().map_err(failure)?;
+    if status == Status::Unknown || solver.stats().work_ticks() > ticks {
+        return Err(failure("proof tick limit"));
+    }
     match status {
         Status::Sat => {
             let model = solver.model().ok_or(Error::InvalidTerm)?;
             sat_types::check_model(cnf, &model).map_err(failure)?;
             return Ok(Outcome::Sat(model));
         }
-        Status::Unknown => return Err(failure("proof tick limit")),
+        Status::Unknown => unreachable!("handled above"),
         Status::Unsat => (),
     }
     drop(solver);
@@ -76,15 +114,26 @@ pub(super) fn prove(query: &ProofQuery, limits: ElaborationLimits) -> Result<Out
         .ok_or(Error::InvalidTerm)?
         .into_inner()
         .map_err(failure)?;
+    let max_output_bytes = remaining_bytes
+        .checked_sub(bytes.len())
+        .ok_or_else(|| failure("evidence bytes"))?
+        .min(limits.max_output_bytes);
     let mut db = Database::new(cnf, limits);
     db.elaborate(cnf, &bytes)?;
-    // Serialize the final cone under the original limits, not the
-    // unspent portion of the search's occurrence and hint counters.
+    // Serialize the final cone under the remaining aggregate byte budget and
+    // the original structural limits (not the depleted search counters).
     let proof = LratArtifact {
         original: canonical.original(),
         steps: db.finish(cnf.num_clauses())?,
     };
-    Ok(Outcome::Unsat(proof.to_bytes(limits).map_err(failure)?))
+    if proof.original != canonical.original() {
+        return Err(failure("original mismatch"));
+    }
+    let out_limits = ElaborationLimits {
+        max_output_bytes,
+        ..limits
+    };
+    Ok(Outcome::Unsat(proof.to_bytes(out_limits).map_err(failure)?))
 }
 
 struct Database {
@@ -112,6 +161,14 @@ impl Database {
             marked: vec![false; n],
             budget,
         }
+    }
+    fn visit(&mut self, count: usize) -> Result<()> {
+        self.budget.max_literal_visits = self
+            .budget
+            .max_literal_visits
+            .checked_sub(count)
+            .ok_or_else(|| failure("literal visits"))?;
+        Ok(())
     }
     fn assign(&mut self, lit: Lit, reason: usize) {
         let i = lit.var().index();
@@ -187,12 +244,14 @@ impl Database {
     /// Assumptions (including root assignments repeated by the clause) are
     /// already on the checker's trail, so *never* emit reasons for those.
     fn chain(&mut self, conflict: usize, clause: &[Lit]) -> Result<Vec<usize>> {
+        self.visit(clause.len())?;
         for lit in clause {
             self.marked[lit.var().index()] = true
         }
         let mut pending = vec![conflict];
         let mut positions = vec![];
         while let Some(id) = pending.pop() {
+            self.visit(self.clauses[id].len())?;
             for p in &self.clauses[id] {
                 let i = p.var().index();
                 if self.marked[i] {
@@ -207,11 +266,13 @@ impl Database {
             }
         }
         positions.sort_unstable();
+        self.visit(positions.len())?;
         for entry in &mut positions {
             let i = self.trail[*entry].var().index();
             self.marked[i] = false;
             *entry = self.cause[i];
         }
+        self.visit(clause.len())?;
         for p in clause {
             self.marked[p.var().index()] = false
         }
@@ -233,6 +294,7 @@ impl Database {
             .max_active_occurrences
             .checked_sub(clause.len())
             .ok_or_else(|| failure("occurrences"))?;
+        self.visit(clause.len())?;
         self.clauses.push(clause);
         let c = &mut self.clauses[id];
         let mut free = 0;
@@ -262,6 +324,7 @@ impl Database {
     fn learned(&mut self, clause: Vec<Lit>) -> Result<Option<usize>> {
         let root = self.trail.len();
         let mut satisfied = false;
+        self.visit(clause.len())?;
         for &p in &clause {
             match self.value[p.var().index()] {
                 Some(v) if v == p => {
@@ -311,6 +374,7 @@ impl Database {
             bytes = rest;
             let mut clause = vec![];
             while let Some(lit) = decode(&mut bytes)? {
+                self.visit(1)?;
                 if lit.var().index() >= self.value.len() {
                     return Err(failure("extension in RUP-only proof"));
                 }
@@ -457,11 +521,13 @@ mod tests {
     #[test]
     fn limits_include_satisfied_watches_and_final_empty_clause() {
         let c = cnf(&[&[1, 2], &[1], &[-2], &[-1]]);
+        // Original indexing (5) + satisfied root watch (1) + chain scans
+        // of conflict/reason (2) + mark clear (1) = 9 literal visits.
         let full = ElaborationLimits {
             max_clauses: 5,
             max_active_occurrences: 5,
             max_propagation_steps: 1,
-            max_literal_visits: 1,
+            max_literal_visits: 9,
             max_emitted_hints: 2,
             ..ElaborationLimits::default()
         };
@@ -477,7 +543,7 @@ mod tests {
                 ..full
             },
             ElaborationLimits {
-                max_literal_visits: 0,
+                max_literal_visits: 8,
                 ..full
             },
             ElaborationLimits {
@@ -491,5 +557,49 @@ mod tests {
         ] {
             assert!(run(&c, &[], limits).is_err());
         }
+        // DRAT decoding and assumption scans charge literal visits too.
+        let drat = [b'a', 2, 0];
+        let c2 = cnf(&[&[1, 2], &[-1, 2], &[1, -2], &[-1, -2]]);
+        let tight = ElaborationLimits {
+            max_literal_visits: 9,
+            ..ElaborationLimits::default()
+        };
+        assert!(run(&c2, &drat, tight).is_err());
+    }
+    #[test]
+    fn prove_enforces_aggregate_query_profile_limits() {
+        use sat_smt::proof::{ProofProfile, RawNode, RawOp};
+        use sat_smt::{Kind, Sort};
+        let node = RawNode {
+            sort: Sort::Bool,
+            op: RawOp::Builtin(Kind::Bool(false)),
+            args: Box::default(),
+        };
+        let exhausted_ticks = ProofQuery::from_raw(
+            vec![],
+            vec![node.clone()],
+            &[0],
+            &[],
+            &[],
+            ProofProfile {
+                max_proof_ticks: 0,
+                ..ProofProfile::default()
+            },
+        )
+        .expect("query");
+        assert!(prove(&exhausted_ticks, ElaborationLimits::default()).is_err());
+        let exhausted_bytes = ProofQuery::from_raw(
+            vec![],
+            vec![node],
+            &[0],
+            &[],
+            &[],
+            ProofProfile {
+                max_evidence_bytes: 0,
+                ..ProofProfile::default()
+            },
+        )
+        .expect("query");
+        assert!(prove(&exhausted_bytes, ElaborationLimits::default()).is_err());
     }
 }

@@ -304,9 +304,12 @@ fn output_word(s: &mut Terms, ram: Term, index: usize) -> Term {
     value
 }
 
-/// Lift the same external sequence specification into a symbolic theorem.
-/// The symbolic image is reconstructed from the original SSA, not `Frame`,
-/// the live miter or any satisfying assignment.
+/// Export the final memory and register postcondition of a sequence check as a
+/// symbolic theorem reconstructed from the original SSA (not `Frame`, the live
+/// miter, or any satisfying assignment). This does not install a stream monitor:
+/// ordered `Prefix` consumption/writes, live `EAX` at each store, and exact
+/// `B64` return-slot checks remain enforced by `Check::new` (live) rather than
+/// by the exported theorem, which uses an ordinary 8-byte return-slot read.
 pub fn export(
     program: &Program,
     file: &[u8],

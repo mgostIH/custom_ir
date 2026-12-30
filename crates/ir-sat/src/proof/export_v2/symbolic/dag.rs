@@ -118,9 +118,15 @@ impl Dag {
         Ok(self.app(bv(w), Op::Bits(bits), &[]))
     }
     pub(super) fn word(&mut self, w: u16, v: u64) -> X {
+        self.checked_word(w, v).expect("bounded literal")
+    }
+    pub(super) fn checked_word(&mut self, w: u16, v: u64) -> Result<X> {
+        if w == 0 || (w < 64 && (v >> w) != 0) {
+            return Err(Error::InvalidTerm);
+        }
         let mut bytes = v.to_le_bytes().to_vec();
         bytes.resize(usize::from(w).div_ceil(8), 0);
-        self.literal(w, bytes).expect("bounded literal")
+        self.literal(w, bytes)
     }
     pub(super) fn extend(&mut self, x: X, width: u16) -> X {
         let k = width - self.width(x);
