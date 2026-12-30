@@ -1424,8 +1424,8 @@ mod stripped_elf_tests {
         }
         // Multiple PT_GNU_EH_FRAME headers are ambiguous and must fail closed.
         let mut raw = sectionless_frames();
-        raw[56] = 3;
         second_header(&mut raw, 0x6474_e550, 4, FILE as u64, TEXT, 20);
+        raw[56] = 3;
         let third = 64 + 2 * 56;
         raw[third..third + 4].copy_from_slice(&0x6474_e550u32.to_le_bytes());
         raw[third + 4] = 4;
@@ -1435,10 +1435,11 @@ mod stripped_elf_tests {
         put(&mut raw, third + 32, 20);
         put(&mut raw, third + 40, 20);
         put(&mut raw, third + 48, 8);
-        raw[FILE..FILE + 4].copy_from_slice(&[1, 0xff, 0xff, 0xff]);
         raw[FILE + 0x20] = 0xc3;
         put(&mut raw, 24, TEXT + 0x20);
         let image = elf::Executable::load(&raw, None).expect("duplicate eh_frame ELF");
+        assert!(image.structural_spans().is_none());
+        assert!(image.unwind.is_empty());
         assert!(matches!(lift(&image, &raw, at(0x20)), Err(Refusal::MappingMismatch)));
     }
 
