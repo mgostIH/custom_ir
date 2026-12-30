@@ -271,6 +271,14 @@ pub struct HankelCache<'a> {
     remaining: usize,
 }
 
+fn hankel_buffer<T>(capacity: usize) -> Result<Vec<T>, HankelError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(|_| HankelError::Work)?;
+    Ok(buffer)
+}
+
 impl<'a> HankelCache<'a> {
     pub fn new(cache: &'a mut MembershipCache, work: usize) -> Self {
         Self {
@@ -295,8 +303,7 @@ impl<'a> HankelCache<'a> {
             .checked_add(suffix.len())
             .ok_or(HankelError::Work)?;
         self.charge(len.checked_add(1).ok_or(HankelError::Work)?)?;
-        let mut word = Vec::new();
-        word.try_reserve_exact(len).map_err(|_| HankelError::Work)?;
+        let mut word = hankel_buffer(len)?;
         word.extend_from_slice(prefix);
         word.extend_from_slice(suffix);
         let answer = match self.cache.get(&word) {
@@ -329,12 +336,15 @@ impl<'a> HankelCache<'a> {
                 .and_then(|v| v.checked_add(n))
                 .ok_or(HankelError::Work)?,
         )?;
-        let mut columns = vec![0; n];
-        let mut rows = Vec::with_capacity(m);
+        let mut columns = hankel_buffer(n)?;
+        columns.resize(n, 0);
+        let mut rows = hankel_buffer(m)?;
+        let words = n.div_ceil(64);
         let mut row_ids = BTreeMap::new();
         let mut pivots = BTreeMap::<usize, Vec<u64>>::new();
         for &prefix in prefixes {
-            let mut row = vec![0u64; n.div_ceil(64)];
+            let mut row = hankel_buffer(words)?;
+            row.resize(words, 0u64);
             let mut split = BTreeMap::new();
             for (i, &suffix) in suffixes.iter().enumerate() {
                 let bit = self.cell(prefix, suffix, &mut oracle)?;
@@ -347,7 +357,9 @@ impl<'a> HankelCache<'a> {
                 continue;
             }
             rows.push(row_ids.len());
-            row_ids.insert(row.clone(), row_ids.len());
+            let mut original = hankel_buffer(words)?;
+            original.extend_from_slice(&row);
+            row_ids.insert(original, row_ids.len());
             // Incremental GF(2) elimination. This statistic is not a DFA size.
             for i in 0..n {
                 if row[i / 64] & (1 << (i % 64)) == 0 {
@@ -429,5 +441,15 @@ impl<'a> HankelCache<'a> {
             }
         }
         Ok(best)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HankelError, hankel_buffer};
+
+    #[test]
+    fn impossible_hankel_capacity_is_a_work_limit() {
+        assert_eq!(hankel_buffer::<usize>(usize::MAX), Err(HankelError::Work));
     }
 }

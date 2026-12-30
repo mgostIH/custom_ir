@@ -89,8 +89,18 @@ impl DiagnosticFeature {
     }
 }
 
-/// Derived from the *relationship* between the original operands, not a
-/// possibly unrelated status flag recorded at the end of one execution.
+/// Recover the two perturbations in the probe's own group, not the absolute
+/// coordinates reached by applying them at a nonzero base.
+fn perturbations(probe: DifferentialProbe) -> [u128; 2] {
+    let [base, x, y, _] = probe.points();
+    [x, y].map(|p| match probe.algebra() {
+        Algebra::Gf2 => p ^ base,
+        Algebra::Modular => p.wrapping_sub(base) & probe.width().mask(),
+    })
+}
+
+/// Derived from the *relationship* between perturbations, not a possibly
+/// unrelated status flag at the end of one execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FailureSignature {
     pub residual: u128,
@@ -105,12 +115,14 @@ impl FailureSignature {
         let sample = failure.sample();
         let probe = sample.probe();
         let mask = probe.width().mask();
-        let [_, x, y, _] = probe.points();
+        let [x, y] = perturbations(probe);
+        let points = probe.points();
         Self {
             residual: sample.residual(),
             carry_into: (x ^ y ^ x.wrapping_add(y)) & mask,
             borrow_into: (x ^ y ^ x.wrapping_sub(y)) & mask,
-            touches_extreme: probe.points()[1..].iter().any(|&v| v == mask || v == 0),
+            // Zero is the fixed anchor of every untranslated law, not signal.
+            touches_extreme: points[0] == mask || points[1..].iter().any(|&v| v == mask || v == 0),
             modular_prefix: sample.modular_prefix(),
         }
     }
@@ -181,7 +193,8 @@ impl FeatureScore {
     }
 }
 
-/// Count cross-partition pairs minus same-category pairs. With two categories
+/// Gain is `left * right - same`: all known cross-partition pairs minus
+/// same-category pairs that also cross the partition. With two categories
 /// this takes O(features * ceil(samples / 64)) packed intersections after setup.
 /// The common denominator `samples` in the coverage fraction cancels.
 pub fn rank_features(
@@ -247,7 +260,7 @@ pub fn rank_features(
     Ok(scores)
 }
 
-/// Intervene only below `bit`, preserving both upper payloads. Validate both
+/// Intervene only below `bit` in the two perturbations. Validate both
 /// tuples before evaluating either so a missing control cannot look positive.
 pub fn toggle_carry(
     probe: DifferentialProbe,
@@ -259,15 +272,20 @@ pub fn toggle_carry(
         return None;
     }
     let low = (1u128 << bit) - 1;
-    let [base, x, y, _] = probe.points();
+    let base = probe.points()[0];
+    let [x, y] = perturbations(probe);
     let controls = [0, 1].map(|v| {
-        DifferentialProbe::translated(
-            probe.algebra(),
-            probe.width(),
-            base,
-            x | low,
-            (y & !low) | v,
-        )
+        let (a, b) = (x | low, (y & !low) | v);
+        match probe.algebra() {
+            Algebra::Gf2 => DifferentialProbe::second_difference(probe.width(), base, a, b),
+            Algebra::Modular => DifferentialProbe::translated(
+                Algebra::Modular,
+                probe.width(),
+                base,
+                base.wrapping_add(a),
+                base.wrapping_add(b),
+            ),
+        }
     });
     if !controls.iter().flat_map(|p| p.points()).all(region) {
         return None;

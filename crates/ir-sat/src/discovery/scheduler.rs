@@ -202,9 +202,21 @@ impl Ledger {
         for r in Resource::ALL {
             let idx = r as usize;
             self.reserved[pool].0[idx] -= unit.allowance.get(r);
-            self.held[pool].0[idx] = self.held[pool].get(r).saturating_sub(spent.get(r));
+            if r != Resource::RetainedStateBytes {
+                self.held[pool].0[idx] = self.held[pool].get(r).saturating_sub(spent.get(r));
+            }
             self.cumulative.0[idx] = self.cumulative.get(r).saturating_add(spent.get(r));
         }
+    }
+
+    /// Scratch contributes to the peak and cumulative work, not the protected
+    /// floor. Only the publishing pool's net increase in occupancy consumes it.
+    fn retain(&mut self, pool: Pool, bytes: usize) {
+        let live = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let growth = live.saturating_sub(self.live_bytes);
+        let held = &mut self.held[pool as usize].0[Resource::RetainedStateBytes as usize];
+        *held = held.saturating_sub(growth);
+        self.live_bytes = live;
     }
 }
 
@@ -378,7 +390,7 @@ impl FamilyProgress {
     }
 
     /// Integer numerator and denominator of the complexity-penalized utility.
-    /// 32 quanta, at most 31 reward and 13*1024 normalized cost apiece bound
+    /// 32 quanta, at most 27 reward and 13*1024 normalized cost apiece bound
     /// both cross-products far below i128::MAX even at u32::MAX complexity.
     pub fn utility(&self, complexity: u32) -> (i128, i128) {
         let reward: i128 = self.window.iter().map(|&(r, _)| i128::from(r)).sum();
@@ -567,6 +579,8 @@ impl Scheduler {
                     Stop::Error(ScheduleError::InvalidEvidence(e))
                 }
             })?;
+            self.ledger
+                .retain(unit.stage.pool(), store.retained_bytes());
             duplicate = !admission.inserted;
             if let Some((key, candidate)) = failure {
                 fresh = self.failures.insert(key) && admission.inserted;
@@ -620,7 +634,7 @@ impl Scheduler {
     ) -> DiscoveryReport {
         let mut epochs = Vec::new();
         let memory = Resource::RetainedStateBytes;
-        self.ledger.live_bytes = store.retained_bytes() as u64;
+        self.ledger.live_bytes = u64::try_from(store.retained_bytes()).unwrap_or(u64::MAX);
         self.ledger.high_water_bytes = self.ledger.live_bytes;
         if workers != 0
             && !self.pending.is_empty()
@@ -662,24 +676,27 @@ impl Scheduler {
             let mut results = execute_batch(&batch, store.view(), workers, &execute);
             results.sort_unstable_by_key(|(unit, _)| unit.id);
             let mut peak = self.ledger.live_bytes;
-            let mut failure = None;
-            for (unit, mut result) in results {
+            // All siblings have left pending. Make every completion visible
+            // before admitting a continuation, regardless of sibling ID order.
+            for (unit, result) in &mut results {
                 if let Some((evidence, _)) = &result.evidence {
-                    result.spent = result.spent.with(
-                        memory,
-                        result.spent.get(memory).max(evidence.bytes() as u64),
-                    );
+                    let bytes = u64::try_from(evidence.bytes()).unwrap_or(u64::MAX);
+                    result.spent = result
+                        .spent
+                        .with(memory, result.spent.get(memory).max(bytes));
                 }
                 peak = peak.saturating_add(result.spent.get(memory));
                 self.ledger.settle(unit, result.spent);
                 self.completed.insert(unit.id, result.disposition);
                 epoch.committed.push((unit.id, result.disposition));
+            }
+            self.ledger.high_water_bytes = self.ledger.high_water_bytes.max(peak);
+            let mut failure = None;
+            for (unit, result) in results {
                 if let Err(stop) = self.publish(store, unit, result) {
                     failure.get_or_insert(stop);
                 }
             }
-            self.ledger.high_water_bytes = self.ledger.high_water_bytes.max(peak);
-            self.ledger.live_bytes = store.retained_bytes() as u64;
             epochs.push(epoch);
             if let Some(stop) = failure {
                 break stop;

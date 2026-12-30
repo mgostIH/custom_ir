@@ -211,6 +211,7 @@ struct Record {
 pub struct EvidenceStore {
     scope: ExperimentScope,
     epochs: Epochs,
+    retired_dfas: BTreeSet<DfaIdentity>,
     records: BTreeMap<EvidenceId, Record>,
     next: u64,
     bytes: usize,
@@ -228,6 +229,7 @@ impl EvidenceStore {
         Self {
             scope,
             epochs,
+            retired_dfas: BTreeSet::new(),
             records: BTreeMap::new(),
             next: 0,
             bytes: 0,
@@ -399,8 +401,21 @@ impl EvidenceStore {
         if epochs.invariant < self.epochs.invariant
             || epochs.suffix < self.epochs.suffix
             || epochs.coordinates < self.epochs.coordinates
+            || epochs
+                .dfa
+                .is_some_and(|dfa| self.retired_dfas.contains(&dfa))
         {
             return Err(EvidenceError::Stale);
+        }
+        if self.epochs.dfa != epochs.dfa
+            && let Some(previous) = self.epochs.dfa
+        {
+            // Bound history separately from live records. Never drop a retired
+            // identity to make room: doing so would re-enable stale labels.
+            if self.retired_dfas.len() >= self.max_records {
+                return Err(EvidenceError::Records);
+            }
+            self.retired_dfas.insert(previous);
         }
         self.epochs = epochs;
         let mut stale = BTreeSet::new();

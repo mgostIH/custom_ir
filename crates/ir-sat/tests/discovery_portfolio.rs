@@ -1,8 +1,10 @@
 //! W2-D1 adversarial acceptance controls (§5.13).
 use std::{cell::Cell, sync::Arc};
 
-use ir_analysis::transition::{CutSet, EffectSummary, RecurrentRegion, TransitionCandidate};
-use ir_core::ast::BlockId;
+use ir_analysis::transition::{
+    CutSet, EffectSummary, RecurrentRegion, SiteOrigin, TransitionCandidate,
+};
+use ir_core::{ast::BlockId, provenance::Site};
 use ir_sat::discovery::{
     correlation::{CorrelationError, rank_features, regional_sample, slide_boundary, toggle_carry},
     evidence_bus::{Epochs, EvidenceError, StepRecord},
@@ -724,6 +726,53 @@ fn gate_12_epochs_are_worker_independent_ordered_adaptive_and_quarter_reserved()
 }
 
 #[test]
+fn continuation_can_depend_on_a_higher_id_sibling_in_the_same_epoch() {
+    for batch_size in [1, 2, 4] {
+        for sibling in [Disposition::Finished, Disposition::Unsupported] {
+            let profile = BatchProfile {
+                batch_size,
+                ..Default::default()
+            };
+            let mut scheduler = Scheduler::new(Work::all(100_000), profile).expect("profile");
+            scheduler.enqueue(unit(1, 1)).expect("producer");
+            scheduler.enqueue(unit(2, 1)).expect("sibling");
+            let report = scheduler.run(&mut store(), 2, |u, _| {
+                let mut result = WorkResult::finished(Work::ZERO);
+                if u.id == WorkId(1) {
+                    result.continuation = Some(WorkUnit {
+                        dependencies: Box::from([WorkId(2)]),
+                        ..unit(3, 1)
+                    });
+                } else if u.id == WorkId(2) {
+                    result.disposition = sibling;
+                }
+                result
+            });
+            let expected = if sibling == Disposition::Finished {
+                Stop::Drained
+            } else {
+                Stop::Blocked(WorkId(3))
+            };
+            assert_eq!(report.stop, expected);
+            let dispatched: Vec<_> = report
+                .epochs
+                .iter()
+                .map(|e| e.dispatched.as_slice())
+                .collect();
+            let mut batches: Vec<&[WorkId]> = if batch_size == 1 {
+                vec![&[WorkId(1)], &[WorkId(2)]]
+            } else {
+                vec![&[WorkId(1), WorkId(2)]]
+            };
+            if sibling == Disposition::Finished {
+                batches.push(&[WorkId(3)]);
+            }
+            assert_eq!(dispatched, batches);
+        }
+    }
+}
+
+#[test]
 fn gate_13_every_hard_resource_names_the_responsible_dimension_before_dispatch() {
     for r in Resource::ALL {
         let mut engine = Scheduler::new(Work::all(u64::MAX).with(r, 2), BatchProfile::default())
@@ -885,6 +934,55 @@ fn fits_reserve_before_evaluation_and_decline_unsupported_transitions() {
 }
 
 #[test]
+fn mismatched_replay_probes_are_declined_before_charging_the_batch() {
+    let family = AffineFamily {
+        key: CandidateKey(7),
+        width: width(),
+        algebra: Algebra::Gf2,
+        evaluate: plus_one,
+    };
+    let mut budget = ProbeBudget { remaining: 100 };
+    let mut proposal = family
+        .propose(&transition(), &store().view(), &mut budget)
+        .0
+        .expect("compatible")
+        .pop()
+        .expect("proposal");
+    let available = budget.remaining;
+    for (algebra, bits) in [(Algebra::Modular, 8), (Algebra::Gf2, 16)] {
+        proposal.replay = Some(DifferentialProbe::superposition(
+            algebra,
+            WordWidth::new(bits).expect("width"),
+            1,
+            2,
+        ));
+        let batch = family.falsifiers(&proposal, &mut budget);
+        assert!(batch.truncated && batch.probes.is_empty());
+        assert_eq!(budget.remaining, available);
+    }
+}
+
+#[test]
+fn scalar_compatibility_checks_the_region_and_full_effect_inventory() {
+    let family = AffineFamily {
+        key: CandidateKey(8),
+        width: width(),
+        algebra: Algebra::Gf2,
+        evaluate: plus_one,
+    };
+    let mut t = transition();
+    let site = SiteOrigin::from_maps(Site::Inst(t.header, 0), None, None);
+    t.effects.input_reads.push(site);
+    assert_eq!(family.compatible(&t), Compatibility::OpaqueEffects);
+    t.effects.input_reads.clear();
+    t.effects.indirect_jumps.push(site);
+    assert_eq!(family.compatible(&t), Compatibility::OpaqueEffects);
+    t.effects.indirect_jumps.clear();
+    t.region.irreducible = true;
+    assert_eq!(family.compatible(&t), Compatibility::IncompleteCut);
+}
+
+#[test]
 fn packed_conflict_reduction_penalizes_complexity_and_preserves_unknowns() {
     let outcomes: Vec<_> = (0..130).map(|i| i % 2).collect();
     let truth: Vec<_> = outcomes.iter().map(|&v| Some(v == 1)).collect();
@@ -943,6 +1041,28 @@ fn packed_conflict_reduction_penalizes_complexity_and_preserves_unknowns() {
     let three = rank_features(&[0, 1, 1, 2, 0], &[ternary], 100).expect("three outcomes");
     assert_eq!(three[0].gain, 3);
     assert_eq!(rank_features(&[], &[], 0), Ok(vec![]));
+}
+
+#[test]
+fn translated_diagnostics_use_group_relative_operands_and_include_the_base() {
+    // Both probes start at 255 with perturbations 3 and 5. No other point
+    // touches either endpoint, and the absolute operands differ by algebra.
+    for (algebra, x, y) in [(Algebra::Gf2, 252, 250), (Algebra::Modular, 2, 4)] {
+        let p = DifferentialProbe::translated(algebra, width(), 255, x, y);
+        let evaluate = |v| u128::from(v == 255);
+        let signature = |s| {
+            FailureSignature::of(
+                &LawFailure::new(scope(), CandidateKey(7), s).expect("base-only failure"),
+            )
+        };
+        let diagnostic = signature(p.sample(|_| true, evaluate).expect("sample"));
+        assert!(diagnostic.touches_extreme);
+        assert_eq!((diagnostic.carry_into, diagnostic.borrow_into), (14, 248));
+        let [off, on] = toggle_carry(p, 2, |_| true, evaluate).expect("control pair");
+        assert_eq!(signature(off).carry_into & 4, 0);
+        assert_eq!(signature(on).carry_into & 4, 4);
+    }
+    assert!(!FailureSignature::of(&failure(3, 5, 1)).touches_extreme);
 }
 
 #[test]
@@ -1242,6 +1362,61 @@ fn changing_dfa_preserves_raw_guarded_steps_and_rejects_stale_labels() {
 }
 
 #[test]
+fn retired_dfa_cannot_return_even_after_an_unlabeled_epoch() {
+    let a = DfaIdentity {
+        spec_id: 1,
+        content_hash: 2,
+    };
+    let b = DfaIdentity {
+        spec_id: 1,
+        content_hash: 3,
+    };
+    let epoch = |dfa| Epochs {
+        dfa,
+        ..Default::default()
+    };
+    let mut db = EvidenceStore::new(scope(), epoch(Some(a)), 8, 4096);
+    assert_eq!(db.advance(epoch(Some(b))), Ok(vec![]));
+    assert_eq!(db.advance(epoch(Some(b))), Ok(vec![]));
+    let raw = StepRecord {
+        source: PointId(0),
+        input: InputBlockId(1),
+        destination: PointId(2),
+        choices: 3,
+        context: ContextKey(4),
+        evidence: TransitionEvidence::GuardedOverapprox { guard_id: 5 },
+    };
+    let step = db
+        .insert(Evidence::Transition(raw), Retention::Reusable)
+        .expect("step")
+        .id;
+    let label = db
+        .insert(
+            Evidence::Implication {
+                step,
+                dfa: b,
+                source: StateId(0),
+                destination: StateId(1),
+            },
+            Retention::Pinned,
+        )
+        .expect("current DFA")
+        .id;
+    assert_eq!(db.advance(epoch(Some(a))), Err(EvidenceError::Stale));
+    assert!(db.view().ice_edge(label).is_some());
+    assert_eq!(db.advance(epoch(None)), Ok(vec![label]));
+    for retired in [a, b] {
+        assert_eq!(db.advance(epoch(Some(retired))), Err(EvidenceError::Stale));
+    }
+    assert_eq!(db.view().get(step), Some(&Evidence::Transition(raw)));
+
+    let mut bounded = EvidenceStore::new(scope(), epoch(Some(a)), 1, 4096);
+    assert_eq!(bounded.advance(epoch(Some(b))), Ok(vec![]));
+    assert_eq!(bounded.advance(epoch(None)), Err(EvidenceError::Records));
+    assert_eq!(bounded.advance(epoch(Some(a))), Err(EvidenceError::Stale));
+}
+
+#[test]
 fn reservations_consume_failed_work_refund_unused_and_release_scratch_memory() {
     let limit = Work::ZERO
         .with(Resource::ConcreteSteps, 11)
@@ -1293,6 +1468,96 @@ fn reservations_consume_failed_work_refund_unused_and_release_scratch_memory() {
         Stop::Error(ScheduleError::Overrun(WorkId(1), Resource::SatGates))
     );
     assert_eq!(over.ledger.cumulative.get(Resource::SatGates), 1);
+}
+
+#[test]
+fn certification_floor_consumes_only_net_growth_not_scratch_duplicates_or_eviction() {
+    let memory = Resource::RetainedStateBytes;
+    let floor = 4096;
+    let free = 32;
+    for output in [
+        None,
+        Some(word(b"old")),
+        Some(word(b"new")),
+        Some(word(b"larger")),
+    ] {
+        for requested in [free, free + 1] {
+            let mut db = EvidenceStore::new(scope(), Epochs::default(), 1, 4096);
+            db.insert(word(b"old"), Retention::Reusable)
+                .expect("initial");
+            let initial = u64::try_from(db.retained_bytes()).expect("store size");
+            let mut profile = BatchProfile::default();
+            profile.reserves[Pool::Certification as usize] = Work::ZERO.with(memory, floor);
+            let limit = Work::all(100_000).with(memory, initial + floor + free);
+            let mut scheduler = Scheduler::new(limit, profile).expect("protected floor");
+            scheduler
+                .enqueue(WorkUnit {
+                    stage: Stage::CheckCertificate,
+                    allowance: Work::ZERO.with(memory, floor),
+                    ..unit(1, 1)
+                })
+                .expect("certification");
+            scheduler
+                .enqueue(WorkUnit {
+                    dependencies: Box::from([WorkId(1)]),
+                    allowance: Work::ZERO.with(memory, requested),
+                    ..unit(2, 2)
+                })
+                .expect("speculation");
+            let report = scheduler.run(&mut db, 1, |u, _| {
+                if u.id == WorkId(1) {
+                    WorkResult {
+                        evidence: output.clone().map(|e| (e, Retention::Reusable)),
+                        ..WorkResult::finished(Work::ZERO.with(memory, floor))
+                    }
+                } else {
+                    WorkResult::finished(Work::ZERO)
+                }
+            });
+            let expected = if requested == free {
+                Stop::Drained
+            } else {
+                Stop::Exhausted {
+                    unit: Some(WorkId(2)),
+                    limit: Limit::Resource(memory),
+                }
+            };
+            assert_eq!(report.stop, expected);
+            assert_eq!(report.ledger.cumulative.get(memory), floor);
+            assert_eq!(report.ledger.high_water_bytes, initial + floor);
+            let retained = output
+                .as_ref()
+                .map_or(initial, |e| u64::try_from(e.bytes()).expect("size"));
+            assert_eq!(report.ledger.live_bytes, retained);
+        }
+    }
+}
+
+#[test]
+fn oversized_evidence_is_charged_but_not_published() {
+    let memory = Resource::RetainedStateBytes;
+    let evidence = word(b"record");
+    let size = u64::try_from(evidence.bytes()).expect("record bytes");
+    let mut db = store();
+    let mut scheduler =
+        Scheduler::new(Work::all(10_000), BatchProfile::default()).expect("profile");
+    scheduler
+        .enqueue(WorkUnit {
+            allowance: Work::ZERO.with(memory, size - 1),
+            ..unit(1, 1)
+        })
+        .expect("producer");
+    let report = scheduler.run(&mut db, 1, |_, _| WorkResult {
+        evidence: Some((evidence.clone(), Retention::Reusable)),
+        ..WorkResult::finished(Work::ZERO)
+    });
+    assert_eq!(
+        report.stop,
+        Stop::Error(ScheduleError::Overrun(WorkId(1), memory))
+    );
+    assert_eq!(report.ledger.cumulative.get(memory), size);
+    assert_eq!(report.ledger.live_bytes, 0);
+    assert!(db.view().is_empty());
 }
 
 #[test]

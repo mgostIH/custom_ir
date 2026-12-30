@@ -180,12 +180,14 @@ pub struct AffineFamily<F> {
 impl<F: Fn(u128) -> u128> HypothesisFamily for AffineFamily<F> {
     fn compatible(&self, transition: &TransitionCandidate) -> Compatibility {
         let effects = &transition.effects;
-        if !transition.cuts.complete || transition.irreducible {
+        if !transition.cuts.complete || transition.irreducible || transition.region.irreducible {
             Compatibility::IncompleteCut
         } else if transition.has_unresolved_call
             || transition.has_opaque_effect
             || effects.has_opaque_effect
             || !effects.calls.is_empty()
+            || !effects.input_reads.is_empty()
+            || !effects.indirect_jumps.is_empty()
         {
             Compatibility::OpaqueEffects
         } else if !effects.fp_ops.is_empty()
@@ -256,6 +258,9 @@ impl<F: Fn(u128) -> u128> HypothesisFamily for AffineFamily<F> {
         if proposal.key != self.key
             || proposal.fit.algebra() != self.algebra
             || proposal.fit.width() != self.width
+            || proposal
+                .replay
+                .is_some_and(|probe| probe.algebra() != self.algebra || probe.width() != self.width)
         {
             return ProbeBatch {
                 probes,
