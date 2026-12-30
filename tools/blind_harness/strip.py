@@ -30,6 +30,7 @@ _PRESERVED_PT_TYPES = frozenset(
         6,  # PT_PHDR
         7,  # PT_TLS
         0x6474E550,  # PT_GNU_EH_FRAME
+        0x6474E551,  # PT_GNU_STACK
         0x6474E552,  # PT_GNU_RELRO
         0x6474E553,  # PT_GNU_PROPERTY
     }
@@ -101,7 +102,8 @@ def _elf_snapshot(
         ehdr_sh_meta = ((32, 36), (48, 52))
 
     # Extended numbering (PN_XNUM / SHN_XINDEX) is intentionally rejected rather than truncated.
-    if e_phnum == 0xFFFF or e_shnum == 0 or e_shstrndx == 0xFFFF:
+    # `e_shnum == 0` with `e_shoff == 0` is a valid sectionless ELF.
+    if e_phnum == 0xFFFF or (e_shnum == 0 and e_shoff != 0) or (e_shnum > 0 and e_shstrndx == 0xFFFF):
         raise RuntimeError("unsupported extended ELF header numbering")
 
     ph_records: list[tuple[int, int, int, int, int, int, int, str]] = []
@@ -168,6 +170,8 @@ def _elf_snapshot(
             ) = struct.unpack_from(f"{endian}IIIIIIIIII", data, base)
         sh_raw.append((sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_addralign, sh_entsize))
 
+    if e_shnum == 0:
+        return (ph_records, {}, [])
     if e_shstrndx >= len(sh_raw):
         raise RuntimeError("invalid e_shstrndx")
     str_off, str_size = sh_raw[e_shstrndx][4], sh_raw[e_shstrndx][5]

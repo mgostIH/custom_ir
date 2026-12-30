@@ -362,13 +362,19 @@ def adjudicate_submission(
     binding = task.binding
     if truth.task_id != task.task_id:
         raise SchemaError("GroundTruth task_id does not match PublicTask")
-    if runner_wall_seconds is not None and (
-        isinstance(runner_wall_seconds, bool)
-        or not isinstance(runner_wall_seconds, (int, float))
-        or not math.isfinite(runner_wall_seconds)
-        or runner_wall_seconds < 0
-    ):
-        raise SchemaError("runner_wall_seconds must be finite and non-negative")
+    if runner_wall_seconds is not None:
+        if isinstance(runner_wall_seconds, bool) or not isinstance(
+            runner_wall_seconds, (int, float)
+        ):
+            raise SchemaError("runner_wall_seconds must be finite and non-negative")
+        try:
+            wall_val = float(runner_wall_seconds)
+        except OverflowError as exc:
+            raise SchemaError("runner_wall_seconds overflows float") from exc
+        if not math.isfinite(wall_val) or wall_val < 0:
+            raise SchemaError("runner_wall_seconds must be finite and non-negative")
+    else:
+        wall_val = None
     if runner_work_units is not None and (
         isinstance(runner_work_units, bool)
         or not isinstance(runner_work_units, int)
@@ -377,8 +383,8 @@ def adjudicate_submission(
         raise SchemaError("runner_work_units must be an int >= 0")
 
     eff_wall = (
-        max(submission.metrics.wall_seconds, float(runner_wall_seconds))
-        if runner_wall_seconds is not None
+        max(submission.metrics.wall_seconds, wall_val)
+        if wall_val is not None
         else submission.metrics.wall_seconds
     )
     eff_work = (

@@ -585,9 +585,11 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.assertEqual(measured.outcome, OutcomeKind.PORTABLE_THEOREM)
         self.assertEqual(measured.metrics.wall_seconds, 2.5)
         self.assertEqual(measured.metrics.work_units, 500)
-        # NaN runner measurement raises SchemaError.
+        # NaN and overflowing int runner measurements raise SchemaError.
         with self.assertRaises(SchemaError):
             self._adj(self._valid_sub(), runner_wall_seconds=float("nan"))
+        with self.assertRaises(SchemaError):
+            self._adj(self._valid_sub(), runner_wall_seconds=10**400)
         # Malformed witness environment_choices=None rejects cleanly instead of crashing.
         none_env = PrivateWitness(
             input_bytes_hex="c0af",
