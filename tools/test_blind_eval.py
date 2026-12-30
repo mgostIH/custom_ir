@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,12 +17,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools.blind_eval import FAMILIES, build_corpus, run_blind_eval
 from tools.blind_eval.__main__ import main as cli_main
-from tools.blind_eval.corpus import CorpusValidationError
-from tools.blind_harness.schema import Arm, ExpectedOutcome, OutcomeKind, Partition
+from tools.blind_eval.corpus import (
+    CONTRACT_VERSION, OBSERVATION_DIGEST, OUT_FILLS,
+    CorpusValidationError, _build_stripped_elf_loader, _replay_input, _spec_digest,
+)
+from tools.blind_eval.runner import ArmDriver, _run_isolated
+from tools.blind_harness.files import ancestors_safe
+from tools.blind_harness.schema import (
+    Arm, ExpectedOutcome, IncompleteReason, OutcomeKind, Partition, PrivateWitness, SubmittedResult,
+    Track, VerificationResult,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CUSTOM_IR_BIN = REPO_ROOT / "target" / "release" / "custom-ir"
+CUSTOM_IR_BIN = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target")) / "release" / "custom-ir"
 
 
 class BlindEvalTests(unittest.TestCase):
@@ -45,11 +57,20 @@ class BlindEvalTests(unittest.TestCase):
             self.assertEqual({t.truth.compiler for t in corpus.tasks}, {"gcc", "clang"})
             self.assertEqual({t.truth.opt_level for t in corpus.tasks}, {"-O2", "-O3"})
             self.assertEqual({t.truth.stratum for t in corpus.tasks}, {"controlled"})
-            # Ensure public_task.json uses opaque spec_name and observation_name.
+            # Only the specification remains opaque. Projection and initial state
+            # are identical, executable public commitments in all 96 cells.
+            self.assertEqual(len({t.task.task_id for t in corpus.tasks}), 96)
+            self.assertEqual(len({t.task.binding.spec_digest for t in corpus.tasks}), 12)
             for ct in corpus.tasks:
                 pj = json.loads((ct.public_dir / "public_task.json").read_text(encoding="utf-8"))
                 self.assertTrue(pj["binding"]["spec_name"].startswith("spec-"))
-                self.assertTrue(pj["binding"]["observation_name"].startswith("obs-"))
+                self.assertEqual(pj["schema"], "w7_public_task_v2")
+                self.assertEqual(pj["binding"]["contract_version"], "w7_disjoint_io_v2")
+                self.assertEqual(pj["binding"]["observation_name"], "RAX,out[0..64];initial_out=shared_arbitrary:v2")
+                self.assertEqual(pj["binding"]["observation_digest"], OBSERVATION_DIGEST)
+                self.assertEqual(ct.public_dir.stat().st_mode & 0o777, 0o700)
+                for subject in ct.task.subjects:
+                    self.assertEqual((ct.public_dir / subject.image_filename).stat().st_mode & 0o777, 0o400)
                 self.assertNotIn("entry_pc", pj)
 
             self.assertTrue(CUSTOM_IR_BIN.is_file(), f"missing {CUSTOM_IR_BIN}")
@@ -72,6 +93,231 @@ class BlindEvalTests(unittest.TestCase):
                 self.assertEqual(m["false_discrepancy_rate"], 0.0)
                 self.assertEqual(m["outcome_counts"], {OutcomeKind.INCOMPLETE.value: 16})
 
+    def test_frozen_v2_digests_and_three_fill_masking(self) -> None:
+        copy = next(f for f in FAMILIES if f.family_id == "memory_copy")
+        self.assertEqual(OBSERVATION_DIGEST, "260991766fcdd6073a9e0c22905c6c874443f63d3b90e79a6799644f51fe492d")
+        self.assertEqual(_spec_digest(copy, "frozen", "0" * 64),
+                         "6fc830b06aa179606aca6e9b04cebed997ede721f3ec29dbaea642585847afe5")
+        self.assertNotEqual(_spec_digest(copy, "frozen", "0" * 64),
+                            _spec_digest(replace(copy, max_len=63), "frozen", "0" * 64))
+        self.assertTrue(all(len(set(column)) == 3 for column in zip(*OUT_FILLS, strict=True)))
+        with tempfile.TemporaryDirectory() as td:
+            corpus = build_corpus(
+                Path(td) / "corpus", families=(replace(copy, negative_witness_hex="0102a5"),),
+                configs=(("gcc", "-O2", "controlled", "neg"),), salt="frozen",
+            )
+            ct, = corpus.tasks
+            manifest = json.loads((corpus.private_root / "ground_truth_manifest.json").read_bytes())
+            self.assertEqual(manifest["schema"], "w7_ground_truth_v2")
+            row, = manifest["tasks"]
+            self.assertEqual(row["spec_digest"], ct.task.binding.spec_digest)
+            self.assertNotEqual(row["spec_digest"], hashlib.sha256(b"frozen:spec:byte_copy_cap64_v1:0:64").hexdigest())
+            self.assertNotEqual(OBSERVATION_DIGEST, hashlib.sha256(b"frozen:obs:ret_and_out_len").hexdigest())
+            witness, = row["known_differences"]
+            self.assertEqual(witness["diverged_by_fill"], [False, True, True])
+            self.assertTrue(witness["logical_difference"])
+            self.assertTrue(witness["robust_difference"])
+            paths = tuple(ct.public_dir / s.image_filename for s in ct.task.subjects)
+            loader = _build_stripped_elf_loader(Path(td))
+            binding = ct.task.binding
+            for bad in (replace(binding, entry_pcs=(0, 0)),
+                        replace(binding, observation_name="ret_and_out_len"),
+                        replace(binding, observation_digest="0" * 64)):
+                failed = _replay_input(loader, paths, bad, "0102a5")
+                self.assertIsNotNone(failed.failure)
+                self.assertFalse(failed.logical_difference)
+
+    def test_difference_only_at_out_63_is_observed_even_on_empty_input(self) -> None:
+        copy = next(f for f in FAMILIES if f.family_id == "memory_copy")
+        # No returned-value difference and no differing bytes in the old projection.
+        extra = copy.ref_c.replace("return n;", "out[63] = 0xff; return n;")
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(CorpusValidationError, "stripped positive pair"):
+                build_corpus(
+                    Path(td) / "corpus", families=(replace(copy, pos_c=extra, positive_inputs_hex=("",)),),
+                    configs=(("gcc", "-O2", "controlled", "pos"),),
+                )
+
+    def test_recovered_entry_is_not_seeded_in_arm_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            corpus = build_corpus(root / "corpus", families=FAMILIES[:1],
+                                  configs=(("gcc", "-O2", "controlled", "neg"),))
+            ct, = corpus.tasks
+            # Deliberately impossible roots: the real indexer would reject --entry
+            # for either, independently of any roots it discovers from the ELF.
+            hidden = (0x1234ABCDFE01, 0x1234ABCDFE02)
+            subjects = []
+            for subj, pc, name in zip(ct.task.subjects, hidden, ("--help", "--entry"), strict=True):
+                (ct.public_dir / subj.image_filename).rename(ct.public_dir / name)
+                subjects.append(replace(subj, image_filename=name, entry_pc=pc))
+            binding = replace(ct.task.binding, track=Track.RECOVERED_ENTRY, entry_pcs=hidden)
+            task = replace(ct.task, subjects=tuple(subjects), track=binding.track, binding=binding)
+            cache = root / "caches"
+            report = run_blind_eval(corpus, CUSTOM_IR_BIN, cache, tasks=(replace(ct, task=task),), arms=(Arm.A,))
+            self.assertEqual(report.index_failures, [])
+            self.assertEqual(report.index_summary["subjects_indexed_ok"], 2)
+            self.assertEqual(report.records_by_arm["A"][0].outcome, OutcomeKind.INCOMPLETE)
+            for path in (cache / "arm_A" / task.task_id).iterdir():
+                data = path.read_bytes()
+                for pc in hidden:
+                    for encoded in (str(pc).encode(), hex(pc).encode(), pc.to_bytes(8, "little")):
+                        self.assertNotIn(encoded, data, path.name)
+
+    def test_isolated_stream_boundaries_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            view, cache, probe = root / "view", root / "cache", root / "probe"
+            view.mkdir(mode=0o700)
+            (view / "cache").mkdir(mode=0o700)
+            cache.mkdir(mode=0o700)
+            subprocess.run(["gcc", "-x", "c", "-", "-o", str(probe)], check=True, input=b"""
+#include <unistd.h>
+int main(int argc, char **argv) {
+    write(1, "abcd", 4);
+    write(2, "efgh", 4);
+    if (argc == 1) return 0;
+    if (*argv[1] == 'c') { close(1); close(2); }
+    pause();
+}
+""")
+            result = _run_isolated(probe, [], view, cache, 5, max_output_bytes=4)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"abcd", b"efgh"))
+            for mode in ("open", "closed"):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    _run_isolated(probe, [mode], view, cache, 0.1, max_output_bytes=4)
+
+    def test_isolated_arm_and_snapshot_bound_replay_and_verifiers(self) -> None:
+        copy = next(f for f in FAMILIES if f.family_id == "memory_copy")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            corpus = build_corpus(root / "corpus", families=(copy,),
+                                  configs=(("gcc", "-O2", "controlled", "neg"),))
+            ct, = corpus.tasks
+            binding = ct.task.binding
+            caches = root / "caches"
+            # Check actual OS visibility, not an arm's self-reported accesses.
+            private = corpus.private_root / "ground_truth_manifest.json"
+            sibling = caches / "arm_A" / ct.task.task_id / "probe"
+            (ct.public_dir / "not_public").write_text("extra", encoding="utf-8")
+            probe = root / "probe"
+            source = r"""
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char cwd[256];
+    if (argc != 3 || !getcwd(cwd, sizeof cwd) || strcmp(cwd, "/task") ||
+        getenv("HOME") || !access("/proc/self/root", F_OK) ||
+        !access(PRIVATE, F_OK) || !access(SIBLING, F_OK) || !access("not_public", F_OK) ||
+        !access("../private", F_OK) || !access("cache/probe", F_OK)) return 1;
+    DIR *dir = opendir(".");
+    if (!dir) return 2;
+    unsigned images = 0;
+    struct dirent *e;
+    while ((e = readdir(dir))) {
+        const char *name = e->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, "cache")) continue;
+        struct stat st;
+        if (stat(name, &st) || (st.st_mode & 0777) != 0400 || !chmod(name, 0600)) return 3;
+        if (!strcmp(name, "public_task.json")) continue;
+        if (!strstr(name, ".bin")) return 4;
+        ++images;
+    }
+    closedir(dir);
+    if (images != 2 || access("public_task.json", R_OK) || access("cache/cache_manifest.json", R_OK)) return 5;
+    if (!strcmp(argv[2], "D")) return 37;
+    if (!strcmp(argv[2], "E") || !strcmp(argv[2], "F")) {
+        char noise[8192] = {0};
+        int fd = argv[2][0] == 'E' ? 1 : 2;
+        while (write(fd, noise, sizeof noise) > 0) {}
+        return 38;
+    }
+    FILE *f = fopen("cache/probe", "wx");
+    if (!f) return 6;
+    fputs(argv[2], f);
+    fclose(f);
+    printf("%s 0102a5", argv[2]);
+    return 0;
+}
+"""
+            subprocess.run(
+                ["gcc", "-x", "c", "-", "-o", str(probe), f'-DPRIVATE="{private}"', f'-DSIBLING="{sibling}"'],
+                input=source, text=True, check=True,
+            )
+
+            def decode(raw: bytes) -> SubmittedResult:
+                name, seed = raw.decode("ascii").split()
+                arm = Arm(name)
+                outcome, origin = {
+                    Arm.A: (OutcomeKind.REPLAYED_DIFFERENCE, "none"),
+                    Arm.E0: (OutcomeKind.REPLAYED_DIFFERENCE, "none"),
+                    Arm.B: (OutcomeKind.PORTABLE_THEOREM, "independent_checker"),
+                    Arm.C: (OutcomeKind.LIVE_THEOREM_ONLY, "live_kernel"),
+                }[arm]
+                return SubmittedResult(
+                    task_id=ct.task.task_id, contract_version=binding.contract_version, arm=arm,
+                    claimed_outcome=outcome, subject_sha256s=binding.subject_sha256s,
+                    entry_pcs=binding.entry_pcs, domain_min_len=0, domain_max_len=64,
+                    observation_name=binding.observation_name, observation_digest=binding.observation_digest,
+                    spec_name=binding.spec_name, spec_digest=binding.spec_digest, is_total=True,
+                    environment_policy=binding.environment_policy, address_guard_policy=binding.address_guard_policy,
+                    lifting_policy=binding.lifting_policy, cache_arm_owner=arm, cache_task_id=ct.task.task_id,
+                    proof_origin=origin, certificate_bytes=raw,
+                    witness=PrivateWitness(seed, (("environment_policy", binding.environment_policy),), "out"),
+                )
+
+            verified = []
+
+            def reject(paths, supplied, certificate):
+                self.assertIs(supplied, binding)
+                self.assertEqual(tuple(hashlib.sha256(p.read_bytes()).hexdigest() for p in paths),
+                                 binding.subject_sha256s)
+                self.assertTrue(all(p.parent != ct.public_dir and p.stat().st_mode & 0o777 == 0o400 for p in paths))
+                verified.append(certificate)
+                return VerificationResult(False, None, "not a proof", 8)
+
+            report = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, caches, arms=(Arm.A, Arm.B, Arm.C, Arm.D, Arm.E, Arm.F, Arm.E0),
+                driver=ArmDriver(probe, decode),
+                verifier_fn=reject, live_verifier_fn=reject,
+            )
+            self.assertEqual(report.index_failures, [])
+            self.assertEqual(verified, [b"B 0102a5", b"C 0102a5"])
+            self.assertEqual(report.rejected_count, 2)
+            result, = report.records_by_arm["A"]
+            self.assertEqual(result.outcome, OutcomeKind.REPLAYED_DIFFERENCE)
+            self.assertEqual(result.replay.diverged, (False, True, True))
+            self.assertEqual(result.metrics.checker_work, 6)
+            self.assertEqual(report.records_by_arm["E0"][0].replay, result.replay)
+            for arm, failure in (("D", "driver_exit_37"), ("E", "driver_output_limit"), ("F", "driver_output_limit")):
+                failed, = report.records_by_arm[arm]
+                self.assertEqual(failed.outcome, OutcomeKind.INCOMPLETE)
+                self.assertEqual(failed.incomplete_reason, IncompleteReason.DRIVER_FAILED)
+                self.assertEqual(failed.first_failed_milestone, failure)
+            self.assertEqual(report.arm_metrics["A"]["robust_replayed_discrepancy_rate"], 1.0)
+            self.assertEqual(sibling.read_text(), "A")
+            self.assertTrue(private.is_file())
+
+            # The probe emits non-JSON. A failed Track 2 decode has no PCs
+            # and must not be misreported as an incorrect recovery.
+            recovered = replace(binding, track=Track.RECOVERED_ENTRY)
+            task = replace(ct.task, track=recovered.track, binding=recovered)
+            malformed = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "malformed", tasks=(replace(ct, task=task),),
+                arms=(Arm.A,), driver=ArmDriver(probe, json.loads),
+            )
+            rejected, = malformed.records_by_arm["A"]
+            self.assertEqual(rejected.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rejected.rejection_reason, "malformed_submission")
+
+    def test_unverifiable_overflow_owner_fails_closed(self) -> None:
+        for overflow in (None, 0, os.geteuid()):
+            self.assertFalse(ancestors_safe(Path.cwd(), os.geteuid(), overflow))
+
     def test_refuses_unmarked_nonempty_output_root(self) -> None:
         with tempfile.TemporaryDirectory(prefix="r101c-guard-") as td:
             unowned = Path(td) / "existing"
@@ -91,6 +337,11 @@ class BlindEvalTests(unittest.TestCase):
                 text,
                 parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-RFC8259 constant: {c}")),
             )
+            self.assertEqual(parsed["schema"], "w7_report_v2")
+            self.assertEqual(parsed["contract_version"], CONTRACT_VERSION)
+            self.assertEqual(parsed["replay_policy"]["logical_min_divergences"], 1)
+            self.assertEqual(parsed["replay_policy"]["robust_min_divergences"], 2)
+            self.assertEqual(parsed["replay_policy"]["initial_out_hex"], [p.hex() for p in OUT_FILLS])
             self.assertEqual(parsed["corpus_tasks"], 96)
             self.assertEqual(parsed["index_summary"]["subjects_indexed_ok"], 1920)
             self.assertEqual(parsed["index_summary"]["subjects_indexed_fail"], 0)

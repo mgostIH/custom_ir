@@ -140,6 +140,9 @@ pub struct Executable {
 /// Bytes of one `Elf64_Rela` and one `Elf64_Sym`.
 const RELA_SIZE: u64 = 24;
 const SYM_SIZE: u64 = 24;
+const HASH_REGION: &str = "ELF DT_HASH table";
+const GNU_HASH_REGION: &str = "ELF DT_GNU_HASH table";
+const SYMTAB_REGION: &str = "ELF DT_SYMTAB table";
 
 struct FdeInfo {
     len: Option<u64>,
@@ -777,6 +780,62 @@ impl Executable {
         }
     }
 
+    /// End of contiguous file-backed guest bytes, including adjacent loads
+    /// but never a gap or zero-fill suffix.
+    fn table_limit(&self, at: u64) -> Option<u64> {
+        let i = self.file_backed.partition_point(|(s, _)| s.start().get() <= at).checked_sub(1)?;
+        let mut end = self.file_backed[i].0.end_raw();
+        if at >= end { return None; }
+        for (span, _) in &self.file_backed[i + 1..] {
+            if span.start().get() != end { break; }
+            end = span.end_raw();
+        }
+        Some(end)
+    }
+
+    /// Return the exclusive hash-table end and the symbol count it establishes.
+    fn hash_bounds(&self, at: u64, gnu: bool) -> Option<(u64, u64)> {
+        const MAX_HASH_WORK: u64 = 1 << 20;
+        let available = self.table_limit(at)? - at;
+        let word = |off: u64| -> Option<u64> {
+            if off + 4 > available { return None; }
+            let addr = at + off;
+            let i = self.memory.partition_point(|(start, _)| start.0 <= addr).checked_sub(1)?;
+            let (VAddr(start), data) = &self.memory[i];
+            let bytes = data.get(usize::try_from(addr - start).ok()?..)?.first_chunk()?;
+            Some(u64::from(u32::from_le_bytes(*bytes)))
+        };
+        let buckets = word(0)?;
+        let first = word(4)?; // SysV nchain or GNU symoffset
+        if buckets == 0 || first == 0 { return None; }
+        if !gnu {
+            let size = (2 + buckets + first) * 4;
+            return (size <= available).then(|| (at + size, first));
+        }
+        let bloom = word(8)?;
+        let bucket_off = 16 + bloom * 8;
+        let chain_off = bucket_off + buckets * 4;
+        if bloom == 0 || bloom > MAX_HASH_WORK || buckets > MAX_HASH_WORK || chain_off > available {
+            return None;
+        }
+        // Chains are contiguous; only the highest nonempty bucket's chain
+        // needs walking. Its terminating word must itself be backed.
+        let mut highest = 0;
+        for i in 0..buckets {
+            let index = word(bucket_off + i * 4)?;
+            if index != 0 && index < first { return None; }
+            highest = highest.max(index);
+        }
+        if highest == 0 { return Some((at + chain_off, first)); }
+        for index in highest..highest + MAX_HASH_WORK {
+            let off = chain_off + (index - first) * 4;
+            if word(off)? & 1 != 0 {
+                return Some((at + off + 4, index + 1));
+            }
+        }
+        None
+    }
+
     /// Apply the dynamic relocations the loader applies: the tables
     /// `PT_DYNAMIC` names (`DT_RELA`, `DT_JMPREL`, packed `DT_RELR`), not the
     /// section headers. Return the byte spans left without one value, and
@@ -857,107 +916,51 @@ impl Executable {
             }
         }
         if let Some(at) = symtab {
-            let has_dynsym_section = self.structural_spans.iter().any(|&(_, _, r)| r == "ELF dynamic symbol table");
             let mut extra_spans = Vec::new();
             let mut sym_count: Option<u64> = None;
-            let read_u32 = |memory: &[(VAddr, Vec<u8>)], addr: u64| -> Option<u32> {
-                let idx = memory.partition_point(|(start, _)| start.0 <= addr).checked_sub(1)?;
-                let (VAddr(start), data) = &memory[idx];
-                let rest = data.get(usize::try_from(addr - start).ok()?..)?;
-                Some(u32::from_le_bytes(rest.get(..4)?.try_into().ok()?))
-            };
             let seg_end_at = |memory: &[(VAddr, Vec<u8>)], addr: u64| -> Option<u64> {
                 let idx = memory.partition_point(|(start, _)| start.0 <= addr).checked_sub(1)?;
                 let (VAddr(start), data) = &memory[idx];
                 (addr < start.saturating_add(data.len() as u64))
                     .then(|| start.saturating_add(data.len() as u64))
             };
-            if let Some(hash_at) = dynamic_address(base, tag(elf::DT_HASH))? {
-                if let (Some(nbucket), Some(nchain)) = (
-                    read_u32(&self.memory, hash_at),
-                    hash_at.checked_add(4).and_then(|at| read_u32(&self.memory, at)),
-                ) {
-                    let bytes = (2u64)
-                        .saturating_add(u64::from(nbucket))
-                        .saturating_add(u64::from(nchain))
-                        .saturating_mul(4);
-                    extra_spans.push((hash_at, hash_at.saturating_add(bytes), "ELF DT_HASH table"));
-                    sym_count = Some(sym_count.unwrap_or(0).max(u64::from(nchain)));
-                } else {
+            for (kind, region) in [(elf::DT_HASH, HASH_REGION), (elf::DT_GNU_HASH, GNU_HASH_REGION)] {
+                let Some(hash_at) = dynamic_address(base, tag(kind))? else { continue };
+                let Some((end, count)) = self.hash_bounds(hash_at, kind == elf::DT_GNU_HASH) else {
+                    // Neither another hash nor a section can bound a failed walk.
+                    // It may already have crossed into a different PT_LOAD.
+                    self.unbounded_patch_metadata = Some(region);
                     sym_count = None;
-                }
-            }
-            if let Some(gnu_at) = dynamic_address(base, tag(elf::DT_GNU_HASH))?
-                && let (Some(nbuckets), Some(symoffset), Some(bloom_size)) = (
-                    read_u32(&self.memory, gnu_at),
-                    gnu_at.checked_add(4).and_then(|at| read_u32(&self.memory, at)),
-                    gnu_at.checked_add(8).and_then(|at| read_u32(&self.memory, at)),
-                )
-            {
-                const MAX_HASH_WORK: u64 = 1 << 20;
-                let mut bounded = u64::from(nbuckets) <= MAX_HASH_WORK && u64::from(bloom_size) <= MAX_HASH_WORK;
-                let buckets_at = gnu_at.saturating_add(16).saturating_add(u64::from(bloom_size).saturating_mul(8));
-                let chains_at = buckets_at.saturating_add(u64::from(nbuckets).saturating_mul(4));
-                let mut max_sym = u64::from(symoffset);
-                let mut max_bucket = 0u32;
-                if bounded {
-                    // Single O(nbuckets) pass to find highest referenced bucket; chains are contiguous.
-                    for b in 0..u64::from(nbuckets) {
-                        let Some(idx) = read_u32(&self.memory, buckets_at.saturating_add(b.saturating_mul(4))) else {
-                            bounded = false;
-                            break;
-                        };
-                        max_bucket = max_bucket.max(idx);
-                    }
-                }
-                if bounded && max_bucket >= symoffset {
-                    let mut cur = u64::from(max_bucket);
-                    let mut steps = 0u64;
-                    loop {
-                        if steps >= MAX_HASH_WORK {
-                            bounded = false;
-                            break;
-                        }
-                        steps += 1;
-                        let chain_off = cur.saturating_sub(u64::from(symoffset));
-                        let Some(val) = read_u32(&self.memory, chains_at.saturating_add(chain_off.saturating_mul(4))) else {
-                            bounded = false;
-                            break;
-                        };
-                        max_sym = max_sym.max(cur.saturating_add(1));
-                        if val & 1 != 0 {
-                            break;
-                        }
-                        cur = cur.saturating_add(1);
-                    }
-                }
-                if bounded {
-                    let chain_len = max_sym.saturating_sub(u64::from(symoffset)).saturating_mul(4);
-                    extra_spans.push((gnu_at, chains_at.saturating_add(chain_len), "ELF DT_GNU_HASH table"));
-                    sym_count = Some(sym_count.unwrap_or(0).max(max_sym));
-                } else {
-                    if let Some(seg_end) = seg_end_at(&self.memory, gnu_at) {
-                        extra_spans.push((gnu_at, seg_end, "ELF DT_GNU_HASH table"));
-                    }
-                    // Unbounded GNU hash cannot establish DT_SYMTAB's upper bound.
-                    sym_count = None;
-                }
+                    break;
+                };
+                extra_spans.push((hash_at, end, region));
+                sym_count = Some(sym_count.unwrap_or(0).max(count));
             }
             let req_sym_end = at.saturating_add(max_sym_index.saturating_add(1).saturating_mul(SYM_SIZE));
-            let dynsym_covers_req = self.structural_spans.iter().any(|&(s, e, r)| {
-                r == "ELF dynamic symbol table" && s <= at && e >= req_sym_end
-            });
             if let Some(count) = sym_count {
                 let count = count.max(max_sym_index.saturating_add(1));
-                extra_spans.push((at, at.saturating_add(count.saturating_mul(SYM_SIZE)), "ELF dynamic symbol table"));
+                if let Some(end) = at.checked_add(count * SYM_SIZE)
+                    && self.table_limit(at).is_some_and(|limit| end <= limit)
+                {
+                    extra_spans.push((at, end, SYMTAB_REGION));
+                } else {
+                    self.unbounded_patch_metadata = Some(SYMTAB_REGION);
+                }
                 if let Some(versym) = dynamic_address(base, tag(elf::DT_VERSYM))? {
                     extra_spans.push((versym, versym.saturating_add(count.saturating_mul(2)), "ELF DT_VERSYM table"));
                 }
-            } else if !has_dynsym_section || !dynsym_covers_req {
+            } else if self.unbounded_patch_metadata.is_none()
+                && let Some(&(_, end, _)) = self.structural_spans.iter().find(|&&(s, e, r)| {
+                    r == "ELF dynamic symbol table" && s == at && e >= req_sym_end
+                })
+                && self.table_limit(at).is_some_and(|limit| end <= limit)
+            {
+                extra_spans.push((at, end, SYMTAB_REGION));
+            } else {
                 if let Some((VAddr(seg_start), seg)) = self.memory.iter().rev().find(|(start, _)| start.0 <= at) {
                     extra_spans.push((at, seg_start.saturating_add(seg.len() as u64).max(req_sym_end), "ELF unbounded dynamic symbol table"));
                 } else {
-                    extra_spans.push((at, req_sym_end, "ELF dynamic symbol table"));
+                    extra_spans.push((at, req_sym_end, "ELF unbounded dynamic symbol table"));
                 }
                 if let Some(versym) = dynamic_address(base, tag(elf::DT_VERSYM))?
                     && let Some((VAddr(seg_start), seg)) = self.memory.iter().rev().find(|(start, _)| start.0 <= versym)
@@ -1052,6 +1055,8 @@ impl Executable {
                 }
             }
             self.structural_spans.extend(extra_spans);
+        } else if tag(elf::DT_HASH).is_some() || tag(elf::DT_GNU_HASH).is_some() {
+            self.unbounded_patch_metadata = Some("ELF hash without DT_SYMTAB");
         }
         // Strong imports, each at an address of its own above the image, by name.
         let names: BTreeSet<&str> = relocations.iter().filter_map(|r| r.symbol.as_ref())
@@ -1224,6 +1229,25 @@ impl Executable {
                 len: span.len(),
             })
             .collect()
+    }
+
+    /// Half-open, unordered loader ranges, or None if metadata has no safe bound.
+    pub fn structural_spans(&self) -> Option<impl Iterator<Item = (u64, u64)> + '_> {
+        self.unbounded_patch_metadata.is_none()
+            .then(|| self.structural_spans.iter().map(|&(lo, hi, _)| (lo, hi)))
+    }
+
+    /// An unsized dynamic pointer needs its own loader-derived bound, not
+    /// merely an address inside some other structural range.
+    pub fn has_bounded_dynamic_table(&self, tag: u64, address: u64) -> bool {
+        let region = match elf::DynamicTag(tag as i64) {
+            elf::DT_HASH => HASH_REGION,
+            elf::DT_GNU_HASH => GNU_HASH_REGION,
+            elf::DT_SYMTAB => SYMTAB_REGION,
+            _ => return false,
+        };
+        self.unbounded_patch_metadata.is_none()
+            && self.structural_spans.iter().any(|&(lo, hi, r)| lo == address && lo < hi && r == region)
     }
 
     pub(crate) fn structural_region(&self, addr: u64, len: u64) -> Option<&'static str> {
@@ -1740,9 +1764,9 @@ impl Executable {
         let mut table = BTreeMap::new();
         let has_eh_section = self.structural_spans.iter().any(|&(_, _, r)| r == "ELF unwind frame table");
         let guard_fallback = |this: &mut Self, ptr: u64| {
-            if !has_eh_section
-                && let Some((VAddr(seg_start), seg)) = this.memory.iter().rev().find(|(start, _)| start.0 <= ptr)
-            {
+            if has_eh_section { return; }
+            this.unbounded_patch_metadata = Some("ELF unwind frame table");
+            if let Some((VAddr(seg_start), seg)) = this.memory.iter().rev().find(|(start, _)| start.0 <= ptr) {
                 let seg_end = seg_start.saturating_add(seg.len() as u64);
                 this.structural_spans.push((ptr, seg_end, "ELF unwind frame table"));
             }
@@ -1765,28 +1789,30 @@ impl Executable {
             guard_fallback(self, eh_frame_ptr.unwrap_or(at));
             return table;
         };
-        let mut parsed = Vec::new();
+        let mut spans = Vec::new();
         let mut complete = count <= (1 << 20);
         for _ in 0..count.min(1 << 20) {
             let (Some(start), Some(entry)) = (reader.read(entries), reader.read(entries)) else {
                 complete = false;
                 break;
             };
-            if self.code_end(start).is_none() { continue; }
-            parsed.push((start, entry));
-        }
-        let mut spans = Vec::new();
-        for (start, entry) in parsed {
+            // A non-code function start cannot seed a root, but its frame
+            // records still occupy bytes. A partial length prefix is not a bound.
             let fde = self.fde_length_and_spans(entry);
+            complete &= fde.len.is_some();
             if let Some(s) = fde.fde_span { spans.push(s); }
             if let Some(s) = fde.cie_span { spans.push(s); }
-            table.insert(start, fde.len.unwrap_or(0));
+            if self.code_end(start).is_some() {
+                table.insert(start, fde.len.unwrap_or(0));
+            }
         }
         for (lo, hi) in spans {
             self.structural_spans.push((lo, hi, "ELF unwind FDE/CIE record"));
         }
-        if !complete {
-            guard_fallback(self, eh_frame_ptr.unwrap_or(at));
+        if !complete && !has_eh_section {
+            // A malformed or extended record can point outside the segment
+            // containing eh_frame_ptr. A segment-tail fence is insufficient.
+            self.unbounded_patch_metadata = Some("ELF unwind frame table");
         }
         table
     }
@@ -2103,6 +2129,36 @@ pub(crate) mod tests {
         assert!(contains(image.static_dispatch().spans(), 0x320));
         assert!(!contains(image.numeric().spans(), 0x320));
         assert!(contains(image.numeric().spans(), 0x338));
+        Ok(())
+    }
+
+    #[test]
+    fn either_bad_hash_invalidates_the_symbol_bound() -> Result<(), String> {
+        for (hash, gnu, bloom) in [
+            (0x200, 0x280, 1), // two bounded tables
+            (0xffc, 0x280, 1), // missing SysV nchain, valid GNU table
+            (0x200, 0xff8, 1), // missing GNU bloom size
+            (0x200, 0xff4, 1), // missing GNU bloom shift
+            (0x200, 0x280, 0), // invalid zero-word bloom filter
+        ] {
+            let mut words = tags(&[(elf::DT_SYMTAB, 0x400), (elf::DT_HASH, hash), (elf::DT_GNU_HASH, gnu)]);
+            words.extend([
+                (0x200, 1 | (2 << 32)), (0x208, 1),
+                (0x280, 1 | (1 << 32)), (0x288, bloom | (5 << 32)), (0x298, 1 | (1 << 32)),
+            ]);
+            let mut raw = relro_elf(false, &words);
+            raw[0x728..0x730].copy_from_slice(&0x1000u64.to_le_bytes()); // no zero-fill tail
+            for off in [0xff4, 0xff8, 0xffc] { raw[off] = 1; }
+            let loaded = Executable::load(&raw, Some(BASE))?;
+            let bounded = hash == 0x200 && gnu == 0x280 && bloom == 1;
+            // Bytes just past two symbols must not become patchable when
+            // only one hash can establish that count, in either order.
+            assert_eq!(loaded.structural_region(BASE + 0x430, 1).is_none(), bounded);
+            assert_eq!(loaded.has_bounded_dynamic_table(6, BASE + 0x400), bounded);
+            assert_eq!(loaded.has_bounded_dynamic_table(4, BASE + hash), bounded);
+            assert!(!loaded.has_bounded_dynamic_table(4, BASE + gnu));
+            assert!(!loaded.has_bounded_dynamic_table(6, BASE + 0x408));
+        }
         Ok(())
     }
 

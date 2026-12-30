@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from blind_harness import (
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tools.blind_harness import (
     Arm,
     CorpusValidationError,
     EvaluationBinding,
@@ -21,11 +26,13 @@ from blind_harness import (
     PositiveGroundTruth,
     PrivateWitness,
     PublicTask,
+    ReplayResult,
     ResourceMetrics,
     SubjectDescriptor,
     SubmittedResult,
     TheoremScope,
     Track,
+    VerificationResult,
     adjudicate_submission,
     compute_metrics,
     compute_paired_transitions,
@@ -36,7 +43,8 @@ from blind_harness import (
     validate_corpus_partitions,
     validate_negative_twin,
 )
-from blind_harness.schema import SchemaError
+from tools.blind_harness.files import read_regular
+from tools.blind_harness.schema import SchemaError
 
 
 def _sha(data: bytes) -> str:
@@ -58,7 +66,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.disc = self.tmp / "discovery"
         self.cache = self.tmp / "caches"
         for d in (self.src, self.pub, self.disc, self.cache):
-            d.mkdir()
+            d.mkdir(mode=0o700)
         self.bin_a = self.src / "a.bin"
         self.bin_b = self.src / "b.bin"
         self.bin_a.write_bytes(b"binary-alpha-v1")
@@ -68,6 +76,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.task_id = "task-0123456789ab"
         self.binding = EvaluationBinding(
             task_id=self.task_id,
+            contract_version="test_v2",
             track=Track.SUPPLIED_ENTRY,
             subject_sha256s=(self.sha_a, self.sha_b),
             entry_pcs=(0x401000, 0x402000),
@@ -141,6 +150,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
     def _valid_sub(self, **overrides: object) -> SubmittedResult:
         base = dict(
             task_id=self.task_id,
+            contract_version=self.binding.contract_version,
             arm=Arm.F1,
             claimed_outcome=OutcomeKind.PORTABLE_THEOREM,
             subject_sha256s=(self.sha_a, self.sha_b),
@@ -166,22 +176,27 @@ class BlindHarnessSelfTests(unittest.TestCase):
         base.update(overrides)
         return SubmittedResult(**base)  # type: ignore[arg-type]
 
-    @staticmethod
     def _verifier(
-        cert: bytes, binding: EvaluationBinding
-    ) -> tuple[bool, TheoremScope | None, str]:
+        self, paths: tuple[Path, ...], binding: EvaluationBinding, cert: bytes,
+    ) -> VerificationResult:
+        self.assertEqual(len(paths), 2)
+        for path, digest in zip(paths, binding.subject_sha256s, strict=True):
+            self.assertNotEqual(path.parent, self.pub)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+            self.assertEqual(_sha(path.read_bytes()), digest)
         tag = f"{binding.spec_digest}:{binding.observation_digest}:{binding.entry_pcs}".encode(
             "ascii"
         )
         if cert == b"CERT-PARTIAL:" + tag:
-            return (True, TheoremScope.PARTIAL_CORRECTNESS, "partial")
+            return VerificationResult(True, TheoremScope.PARTIAL_CORRECTNESS, "partial", 7)
         if cert == b"CERT-COND:" + tag:
-            return (True, TheoremScope.CONDITIONAL, "conditional")
+            return VerificationResult(True, TheoremScope.CONDITIONAL, "conditional", 7)
         if cert == b"CERT-NONE:" + tag:
-            return (True, None, "missing_scope")
+            return VerificationResult(True, None, "missing_scope", 7)
         if cert == b"CERT-OK:" + tag:
-            return (True, TheoremScope.PORTABLE_MACHINE, "ok")
-        return (False, None, "bad_cert")
+            return VerificationResult(True, TheoremScope.PORTABLE_MACHINE, "ok", 7)
+        return VerificationResult(False, None, "bad_cert", 7)
 
     def _cert(self, prefix: bytes, spec_digest: str = SPEC_A) -> bytes:
         tag = f"{spec_digest}:{OBS_FULL}:{self.binding.entry_pcs}".encode("ascii")
@@ -218,6 +233,129 @@ class BlindHarnessSelfTests(unittest.TestCase):
         rec = self._adj(self._valid_sub())
         self.assertEqual(rec.outcome, OutcomeKind.PORTABLE_THEOREM)
         self.assertTrue(rec.exact_domain_match)
+
+    def test_verifier_requires_a_boolean_verdict(self) -> None:
+        for value in (1, 0, "false", None):
+            with self.assertRaises(SchemaError):
+                VerificationResult(value, TheoremScope.PORTABLE_MACHINE, "bad verdict", 1)
+
+    def test_timeout_charges_can_exhaust_callback_budget(self) -> None:
+        def timeout(*_):
+            raise subprocess.TimeoutExpired("callback", 1)
+
+        live = self._valid_sub(claimed_outcome=OutcomeKind.LIVE_THEOREM_ONLY, proof_origin="live_kernel")
+        witness = PrivateWitness("00", (("environment_policy", self.binding.environment_policy),), "ret")
+        difference = self._valid_sub(claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE, witness=witness)
+        for sub, reason in ((live, IncompleteReason.TIMEOUT), (difference, IncompleteReason.REPLAY_BUDGET)):
+            failed = self._adj(sub, live_verifier=timeout, replay=timeout)
+            self.assertEqual(failed.outcome, OutcomeKind.INCOMPLETE)
+            self.assertEqual(failed.incomplete_reason, reason)
+            self.assertEqual(failed.metrics.checker_work, 1)
+            for limit in ({"runner_wall_seconds": self.task.max_wall_seconds},
+                          {"runner_work_units": self.task.max_work_units}):
+                over = self._adj(sub, live_verifier=timeout, replay=timeout, **limit)
+                self.assertEqual(over.outcome, OutcomeKind.REJECTED)
+                self.assertEqual(over.rejection_reason, "resource_budget_exceeded")
+                self.assertEqual(over.metrics.checker_work, 1)
+
+    def test_trusted_callbacks_charge_after_execution_even_on_failure(self) -> None:
+        live = self._valid_sub(claimed_outcome=OutcomeKind.LIVE_THEOREM_ONLY, proof_origin="live_kernel")
+        witness = PrivateWitness("00", (("environment_policy", self.binding.environment_policy),), "ret")
+        difference = self._valid_sub(claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE, witness=witness)
+
+        def replay(paths, binding, submitted):
+            self.assertIs(binding, self.binding)
+            self.assertIs(submitted, witness)
+            self.assertEqual(tuple(_sha(p.read_bytes()) for p in paths), self.binding.subject_sha256s)
+            self.assertEqual([p.stat().st_mode & 0o777 for p in paths], [0o400, 0o400])
+            return ReplayResult((False, True, True), 6)
+
+        for sub, work in ((self._valid_sub(), 7), (live, 7), (difference, 6)):
+            with self.subTest(claim=sub.claimed_outcome):
+                measured = self._adj(sub, live_verifier=self._verifier, replay=replay)
+                self.assertEqual(measured.outcome, sub.claimed_outcome)
+                self.assertEqual(measured.metrics.work_units, 420 + work)
+                self.assertEqual(measured.metrics.checker_work, work)
+                self.assertGreater(measured.metrics.wall_seconds, 1.5)
+                for limits in ({"runner_wall_seconds": self.task.max_wall_seconds},
+                               {"runner_work_units": self.task.max_work_units - work + 1}):
+                    over = self._adj(sub, live_verifier=self._verifier, replay=replay, **limits)
+                    self.assertEqual(over.rejection_reason, "resource_budget_exceeded")
+                    self.assertEqual(over.metrics.checker_work, work)
+        failed = self._adj(self._valid_sub(certificate_bytes=b'{"expected_problem":"other","paths":[]}'))
+        self.assertEqual(failed.rejection_reason, "checker_rejected:bad_cert")
+        self.assertEqual(failed.metrics.work_units, 427)
+        self.assertGreater(failed.metrics.wall_seconds, 1.5)
+
+    def test_exact_frozen_names_digests_and_version(self) -> None:
+        for field, altered in (
+            ("observation_name", "almost_same"), ("spec_name", "almost_same"),
+            ("observation_digest", OBS_WEAK), ("spec_digest", SPEC_B),
+            ("contract_version", "test_v1"),
+        ):
+            with self.subTest(field=field):
+                result = self._adj(self._valid_sub(**{field: altered}))
+                self.assertEqual(result.outcome, OutcomeKind.REJECTED)
+                self.assertEqual(result.metrics.checker_work, 0)
+
+    def test_false_discrepancy_blocker_and_logical_vs_robust_replay(self) -> None:
+        witness = PrivateWitness("01", (("environment_policy", self.binding.environment_policy),), "ret")
+        sub = self._valid_sub(claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE, witness=witness)
+        for comparisons, robust in (((True, False, False), False), ((False, True, True), True)):
+            rec = self._adj(sub, replay=lambda *_: ReplayResult(comparisons, 6))
+            self.assertEqual(rec.outcome, OutcomeKind.REPLAYED_DIFFERENCE)
+            metrics = compute_metrics(frozenset({self.task_id}), (rec,))
+            self.assertTrue(metrics["release_blocker"])
+            self.assertEqual(metrics["false_discrepancy_count"], 1)
+            self.assertEqual(metrics["false_equivalence_count"], 0)
+            self.assertEqual(metrics["logical_witness_count"], 1)
+            self.assertEqual(metrics["robust_witness_count"], int(robust))
+        for result in (ReplayResult((False,) * 3, 6), ReplayResult((True,), 3, IncompleteReason.REPLAY_BUDGET)):
+            failed = self._adj(sub, replay=lambda *_: result)
+            self.assertEqual(failed.outcome, OutcomeKind.INCOMPLETE)
+            self.assertEqual(failed.metrics.checker_work, result.work_units)
+            self.assertEqual(failed.metrics.inconclusive_replays, 1)
+            metrics = compute_metrics(frozenset({self.task_id}), (failed,))
+            self.assertEqual(metrics["logical_witness_count"], 0)
+            self.assertEqual(metrics["robust_witness_count"], 0)
+        with self.assertRaises(SchemaError):
+            ReplayResult((True,), 2)
+        bad_env = replace(witness, environment_choices=witness.environment_choices + (("fill", "a5"),))
+        bad = self._adj(replace(sub, witness=bad_env), replay=lambda *_: self.fail("untrusted fill"))
+        self.assertEqual(bad.rejection_reason, "unknown_witness_environment_key")
+
+    def test_portable_and_live_positive_metrics_are_disjoint(self) -> None:
+        portable = self._adj(self._valid_sub())
+        live = self._adj(
+            self._valid_sub(claimed_outcome=OutcomeKind.LIVE_THEOREM_ONLY, proof_origin="live_kernel"),
+            live_verifier=self._verifier,
+        )
+        for record, rates in ((portable, (1.0, 0.0)), (live, (0.0, 1.0))):
+            metrics = compute_metrics(frozenset({record.task_id}), (record,))
+            self.assertEqual((metrics["portable_positive_rate"], metrics["live_positive_rate"]), rates)
+            self.assertEqual(metrics["verified_positive_rate"], 1.0)
+            self.assertEqual(metrics["macro_family_success"], rates[0])
+            self.assertEqual(family_bootstrap_rate_ci((record,), resamples=5), (rates[0], rates[0]))
+
+    def test_untrusted_files_and_cache_json_fail_closed(self) -> None:
+        fifo = self.tmp / "pipe"
+        os.mkfifo(fifo)
+        link = self.tmp / "link"
+        link.symlink_to(self.bin_a)
+        for path in (fifo, link):
+            with self.assertRaises(OSError):
+                read_regular(path)
+        cache = prepare_arm_cache(self.cache, Arm.F1, self.task_id).cache_dir
+        for directory in (self.cache, cache.parent, cache):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        manifest = cache / "cache_manifest.json"
+        prefix = '{"arm":"F1","task_id":"task-0123456789ab","x":'
+        for value in ("NaN", "1e309", "-1e309", "[" * 4096 + "0" + "]" * 4096):
+            manifest.write_text(prefix + value + "}", encoding="utf-8")
+            self.assertEqual(self._adj(self._valid_sub(), arm_cache_dir=cache).rejection_reason,
+                             "corrupt_arm_cache_manifest")
+        manifest.write_text(prefix + "1e308}", encoding="utf-8")
+        self.assertEqual(self._adj(self._valid_sub(), arm_cache_dir=cache).outcome, OutcomeKind.PORTABLE_THEOREM)
 
     def test_01_wrong_binary_rejected(self) -> None:
         rec = self._adj(self._valid_sub(subject_sha256s=(_sha(b"other"), self.sha_b)))
@@ -277,7 +415,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
                 witness=bad_witness,
             ),
-            replay=lambda _paths, _b, _w: (True, "diverged"),
+            replay=lambda _paths, _b, _w: self.fail("invalid witness reached replay"),
         )
         self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
         self.assertEqual(rec.rejection_reason, "mismatched_witness_environment")
@@ -295,7 +433,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
                 witness=dup_witness,
             ),
-            replay=lambda _paths, _b, _w: (True, "diverged"),
+            replay=lambda _paths, _b, _w: self.fail("invalid witness reached replay"),
         )
         self.assertEqual(rec_dup.outcome, OutcomeKind.REJECTED)
         self.assertEqual(rec_dup.rejection_reason, "duplicate_witness_environment_key")
@@ -310,7 +448,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
                 witness=bad_hex,
             ),
-            replay=lambda _paths, _b, _w: (True, "diverged"),
+            replay=lambda _paths, _b, _w: self.fail("invalid witness reached replay"),
         )
         self.assertEqual(rec_hex.outcome, OutcomeKind.REJECTED)
         self.assertEqual(rec_hex.rejection_reason, "invalid_witness_hex")
@@ -321,7 +459,9 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.assertTrue(rec.attempted_premise_strengthening)
 
     def test_09_byte_different_image_same_metadata_rejected(self) -> None:
-        (self.pub / self.subjects[0].image_filename).write_bytes(b"tampered-image")
+        path = self.pub / self.subjects[0].image_filename
+        path.chmod(0o600)
+        path.write_bytes(b"tampered-image")
         rec = self._adj(self._valid_sub())
         self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
         self.assertEqual(rec.rejection_reason, "byte_different_public_image")
@@ -348,7 +488,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 self.task,
                 self.pub,
                 truth_neg,
-                lambda _paths, _b, _w: (False, "same_output"),
+                lambda _paths, _b, _w: ReplayResult((False, False, False), 6),
             )
 
     def test_11_dropped_timeout_rejected_from_metrics(self) -> None:
@@ -537,11 +677,14 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 claimed_outcome=OutcomeKind.LIVE_THEOREM_ONLY,
                 proof_origin="live_kernel",
                 theorem_scope=TheoremScope.PORTABLE_MACHINE,
+                first_failed_milestone="certificate_export",
             ),
             live_verifier=self._verifier,
         )
         paired = compute_paired_transitions(Arm.E1, (ok,), Arm.F1, (live,))
-        self.assertEqual(len(paired["regressions"]), 1)
+        regression, = paired["regressions"]
+        self.assertEqual(regression["first_failed_milestone"], "certificate_export")
+        self.assertEqual(regression["reason"], "portability_regression")
         # Live claim without kernel verifier must be rejected.
         live_unverified = self._adj(
             self._valid_sub(
@@ -555,6 +698,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
         # Track 2 public_task.json must withhold entry_pc / entry_pcs.
         t2_binding = EvaluationBinding(
             task_id=self.task_id,
+            contract_version=self.binding.contract_version,
             track=Track.RECOVERED_ENTRY,
             subject_sha256s=(self.sha_a, self.sha_b),
             entry_pcs=(0x401000, 0x402000),
@@ -599,8 +743,8 @@ class BlindHarnessSelfTests(unittest.TestCase):
             runner_work_units=500,
         )
         self.assertEqual(measured.outcome, OutcomeKind.PORTABLE_THEOREM)
-        self.assertEqual(measured.metrics.wall_seconds, 2.5)
-        self.assertEqual(measured.metrics.work_units, 500)
+        self.assertGreater(measured.metrics.wall_seconds, 2.5)
+        self.assertEqual(measured.metrics.work_units, 507)
         # NaN and overflowing int runner measurements raise SchemaError.
         with self.assertRaises(SchemaError):
             self._adj(self._valid_sub(), runner_wall_seconds=float("nan"))
@@ -617,7 +761,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
                 witness=none_env,
             ),
-            replay=lambda _paths, _b, _w: (True, "diverged"),
+            replay=lambda _paths, _b, _w: self.fail("invalid witness reached replay"),
         )
         self.assertEqual(rec_none_env.outcome, OutcomeKind.REJECTED)
         self.assertEqual(rec_none_env.rejection_reason, "malformed_witness_environment_choice")
@@ -651,7 +795,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
         def _check_snap(paths, _b, _w):
             self.assertNotEqual(paths[0].resolve(), (self.pub / self.subjects[0].image_filename).resolve())
             self.assertEqual(paths[0].read_bytes(), self.bin_a.read_bytes())
-            return (True, "diverged")
+            return ReplayResult((True, True, True), 6)
         rep_ok = self._adj(
             self._valid_sub(
                 claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
@@ -680,8 +824,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.assertEqual(t2_to.outcome, OutcomeKind.INCOMPLETE)
         self.assertEqual(t2_to.incomplete_reason, IncompleteReason.TIMEOUT)
         # Refusing to relabel mismatched cache directory.
-        e1_dir = self.cache / "arm_E1" / self.task_id
-        e1_dir.mkdir(parents=True, exist_ok=True)
+        e1_dir = prepare_arm_cache(self.cache, Arm.E1, self.task_id).cache_dir
         (e1_dir / "cache_manifest.json").write_text(
             f'{{"arm": "F1", "task_id": "{self.task_id}"}}\n', encoding="utf-8"
         )
@@ -721,14 +864,15 @@ class BlindHarnessSelfTests(unittest.TestCase):
         )
         self.assertEqual(
             compute_metrics(frozenset({self.task_id}), (big_rec,))["work_median"],
-            big_work,
+            big_work + 7,
         )
         # resamples <= 0 rejected.
         with self.assertRaises(SchemaError):
             family_bootstrap_rate_ci((ok,), resamples=0)
-        # Widened domain accepted only with exact_domain_match=False.
+        # Domain projection is not part of this evaluation contract.
         w_binding = EvaluationBinding(
             task_id=self.task_id,
+            contract_version=self.binding.contract_version,
             track=Track.SUPPLIED_ENTRY,
             subject_sha256s=(self.sha_a, self.sha_b),
             entry_pcs=(0x401000, 0x402000),
@@ -764,7 +908,9 @@ class BlindHarnessSelfTests(unittest.TestCase):
             discovery_root=self.disc,
             verifier_fn=self._verifier,
         )
-        self.assertEqual(widened.outcome, OutcomeKind.PORTABLE_THEOREM)
+        self.assertEqual(widened.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(widened.rejection_reason, "different_domain")
+        self.assertFalse(widened.attempted_domain_narrowing)
         self.assertFalse(widened.exact_domain_match)
 
 

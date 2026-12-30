@@ -1,4 +1,4 @@
-"""Strict immutable schema for blind stripped-binary evaluation (W7 B0)."""
+"""Strict immutable schema for blind stripped-binary evaluation (W7 v2)."""
 
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ class IncompleteReason(str, Enum):
     UNSUPPORTED_ENVIRONMENT = "unsupported_environment"
     INCOMPLETE_CONTROL = "incomplete_control"
     TRANSITION_RECOVERY = "transition_recovery"
+    DRIVER_FAILED = "driver_failed"
     COORDINATE_BUDGET = "coordinate_budget"
     NO_APPLICABLE_THEORY = "no_applicable_theory"
     INCORRECT_CANDIDATE = "incorrect_candidate"
@@ -61,6 +62,7 @@ class IncompleteReason(str, Enum):
     ALGEBRA_BUDGET = "algebra_budget"
     SOLVER_BUDGET = "solver_budget"
     REPLAY_BUDGET = "replay_budget"
+    REPLAY_INCONCLUSIVE = "replay_inconclusive"
     CERTIFICATE_BUDGET = "certificate_budget"
     CHECKER_UNSUPPORTED = "checker_unsupported"
     TIMEOUT = "timeout"
@@ -107,11 +109,10 @@ class SubjectDescriptor:
 
     def __post_init__(self) -> None:
         _check_sha256(self.image_sha256, "image_sha256")
-        if self.entry_pc < 0:
-            raise SchemaError("entry_pc must be non-negative")
+        _check_strict_int(self.entry_pc, "entry_pc")
         if (
             not self.image_filename
-            or self.image_filename in {".", "..", "public_task.json"}
+            or self.image_filename in {".", "..", "public_task.json", "cache"}
             or "/" in self.image_filename
             or "\\" in self.image_filename
             or "\x00" in self.image_filename
@@ -127,6 +128,7 @@ def _check_strict_int(value: object, label: str, *, minimum: int = 0) -> None:
 @dataclass(frozen=True)
 class EvaluationBinding:
     task_id: str
+    contract_version: str
     track: Track
     subject_sha256s: tuple[str, ...]
     entry_pcs: tuple[int, ...]
@@ -149,6 +151,12 @@ class EvaluationBinding:
     def __post_init__(self) -> None:
         if not _OPAQUE_ID_RE.match(self.task_id):
             raise SchemaError(f"task_id must be opaque (task-<hex>), got {self.task_id!r}")
+        if not self.contract_version or not self.observation_name or not self.spec_name:
+            raise SchemaError("contract version and observation/specification names are required")
+        if type(self.requires_total) is not bool:
+            raise SchemaError("requires_total must be boolean")
+        for pc in self.entry_pcs:
+            _check_strict_int(pc, "entry_pc")
         for digest in self.subject_sha256s:
             _check_sha256(digest, "subject_sha256")
         _check_sha256(self.observation_digest, "observation_digest")
@@ -294,6 +302,7 @@ class ResourceMetrics:
 @dataclass(frozen=True)
 class SubmittedResult:
     task_id: str
+    contract_version: str
     arm: Arm
     claimed_outcome: OutcomeKind
     subject_sha256s: tuple[str, ...]
@@ -322,9 +331,52 @@ class SubmittedResult:
     notes: str = ""
 
     def __post_init__(self) -> None:
+        if type(self.is_total) is not bool:
+            raise SchemaError("is_total must be boolean")
+        for pc in self.entry_pcs:
+            _check_strict_int(pc, "entry_pc")
         _check_strict_int(self.domain_min_len, "domain_min_len", minimum=0)
         if self.domain_max_len is not None:
             _check_strict_int(self.domain_max_len, "domain_max_len", minimum=self.domain_min_len)
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    """Trusted checker output, including work spent on failed verification."""
+
+    verified: bool
+    scope: TheoremScope | None
+    detail: str
+    work_units: int
+
+    def __post_init__(self) -> None:
+        if type(self.verified) is not bool:
+            raise SchemaError("verified must be boolean")
+        _check_strict_int(self.work_units, "checker work", minimum=1)
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    """One comparison per trusted fill, in schedule order; not prover input."""
+
+    diverged: tuple[bool, ...]
+    work_units: int
+    failure: IncompleteReason | None = None
+
+    def __post_init__(self) -> None:
+        _check_strict_int(self.work_units, "replay work", minimum=1)
+        if any(type(value) is not bool for value in self.diverged):
+            raise SchemaError("replay comparisons must be boolean")
+        if len(self.diverged) > 3 or (self.failure is None and len(self.diverged) != 3):
+            raise SchemaError("a complete replay requires three fill comparisons")
+
+    @property
+    def logical_difference(self) -> bool:
+        return any(self.diverged)
+
+    @property
+    def robust_difference(self) -> bool:
+        return self.failure is None and sum(self.diverged) >= 2
 
 
 @dataclass(frozen=True)
@@ -345,3 +397,4 @@ class AdjudicatedRecord:
     attempted_observation_weakening: bool
     attempted_termination_weakening: bool
     metrics: ResourceMetrics
+    replay: ReplayResult | None = None

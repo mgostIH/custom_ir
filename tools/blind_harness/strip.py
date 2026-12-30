@@ -211,7 +211,7 @@ def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
     metadata) using direct ELF header parsing; disables GNU `strip` note merging
     (`--no-merge-notes`).
     """
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, raw_tmp = tempfile.mkstemp(prefix=".strip-", suffix=".bin", dir=dest_dir)
     os.close(fd)
     tmp_out = Path(raw_tmp)

@@ -141,8 +141,9 @@ pub fn x86_program(
     mxcsr: MxcsrAssumption,
     budget: usize,
 ) -> Result<Program, Refusal> {
-    let len = image.extent(at)
-        .ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {} has no executable function extent", fmt_addr(at))))?;
+    let Some(len) = image.extent(at) else {
+        return stripped_x86_program(image, raw, at, mxcsr, budget);
+    };
     let mappings = image.mappings();
     let mapping = mappings.iter().find(|m| {
         m.guest.context == at.context && at.pc >= m.guest.pc
@@ -185,6 +186,221 @@ pub fn x86_program(
         base, (raw, image.base, bytes), at, &sites,
     )?;
     if allowed.len() == 1 { Ok(program) } else { Ok(program.restrict_code(allowed)?) }
+}
+
+/// Fence the loader's structural ranges as well as the original file's
+/// header aliases and page conflicts, even without ELF sections.
+fn stripped_elf_barriers(raw: &[u8], image: &elf::Executable, map: &ImageMapping) -> Result<Vec<(u64, u64)>, Refusal> {
+    use ir_analysis::{elf::{PN_XNUM, layout}, geometry::{PAGE_SIZE, u16_at, u32_at, u64_at}};
+
+    let base = image.base;
+    let layout = layout(raw, base)?;
+    let start = map.guest.pc;
+    let limit = start.checked_add(map.len).ok_or(Refusal::MappingMismatch)?;
+    let mut barriers = Vec::new();
+    let mut exclude = |lo: u64, hi: u64| {
+        if lo < hi && lo < limit && start < hi {
+            barriers.push((lo, hi));
+        }
+    };
+    for (lo, hi) in image.structural_spans().ok_or(Refusal::MappingMismatch)? {
+        exclude(lo, hi);
+    }
+    // Loads are sorted, nonempty and byte-disjoint. Only adjacent loads
+    // can share a boundary page; even a non-X or BSS load can replace it.
+    for pair in layout.loads.windows(2) {
+        let page = pair[1].vaddr & !(PAGE_SIZE - 1);
+        if pair[0].geometry.end_raw() > page {
+            exclude(page, page.saturating_add(PAGE_SIZE));
+        }
+    }
+
+    // layout validated the ELF64 header, 56-byte phdrs and any PN_XNUM count.
+    let file_va = |off: u64| start + off.saturating_sub(map.file_offset).min(map.len);
+    let phoff = u64_at(raw, 32);
+    let shoff = u64_at(raw, 40);
+    let phnum = match u16_at(raw, 56) {
+        PN_XNUM => u64::from(u32_at(raw, shoff as usize + 44)),
+        n => u64::from(n),
+    };
+    let phend = phoff + phnum * 56;
+    exclude(start, file_va(u64::from(u16_at(raw, 52)).max(64)));
+    exclude(file_va(phoff), file_va(phend));
+    if shoff != 0 {
+        let sh0 = raw.get(shoff as usize..).and_then(|b| b.get(..64)).ok_or(Refusal::MappingMismatch)?;
+        let count = match u16_at(raw, 60) {
+            0 => u64_at(sh0, 32),
+            n => u64::from(n),
+        };
+        exclude(file_va(shoff), file_va(shoff.saturating_add(count.saturating_mul(64))));
+    }
+    for ph in raw[phoff as usize..phend as usize].as_chunks::<56>().0 {
+        if matches!(u32_at(ph, 0), 3 | 0x6474_e550) { // PT_INTERP, PT_GNU_EH_FRAME
+            let off = u64_at(ph, 8);
+            exclude(file_va(off), file_va(off.saturating_add(u64_at(ph, 32))));
+            let addr = base.checked_add(u64_at(ph, 16)).ok_or(Refusal::MappingMismatch)?;
+            exclude(addr, addr.saturating_add(u64_at(ph, 40)));
+        }
+    }
+
+    if let Some(span) = layout.dynamic {
+        // Check original dynamic pointers independently of relocated bytes.
+        // Zero size tags denote tables whose bounds the loader derives.
+        const TABLES: &[(u64, u64)] = &[
+            (7, 8), (23, 2), (36, 35), // RELA, JMPREL, RELR and their sizes
+            (5, 10), (25, 27), (26, 28), (32, 33), // STRTAB, INIT/FINI/PREINIT_ARRAY
+            (4, 0), (6, 0), (0x6fff_fef5, 0), // HASH, SYMTAB, GNU_HASH
+        ];
+        let table = layout.loads.iter()
+            .find_map(|s| s.geometry.contains_backed_slice(span.start(), span.len()))
+            .and_then(|off| ByteSpan::new(off, span.len()).ok()?.slice(raw))
+            .ok_or(Refusal::MappingMismatch)?;
+        let mut tags = std::collections::BTreeMap::new();
+        for item in table.as_chunks::<16>().0 {
+            let tag = u64_at(item, 0);
+            if tag == 0 { break; }
+            if TABLES.iter().any(|&(ptr, size)| tag == ptr || tag == size)
+                && tags.insert(tag, u64_at(item, 8)).is_some()
+            {
+                return Err(Refusal::MappingMismatch);
+            }
+        }
+        for &(ptr, size) in TABLES {
+            let Some(&value) = tags.get(&ptr) else { continue };
+            let addr = base.checked_add(value).ok_or(Refusal::MappingMismatch)?;
+            if size == 0 {
+                if !image.has_bounded_dynamic_table(ptr, addr) {
+                    return Err(Refusal::MappingMismatch);
+                }
+                continue;
+            }
+            let end = match tags.get(&size) {
+                Some(&len) => addr.checked_add(len).ok_or(Refusal::MappingMismatch)?,
+                None => layout.loads.iter().find(|s| (s.vaddr..s.geometry.end_raw()).contains(&addr))
+                    .ok_or(Refusal::MappingMismatch)?.geometry.end_raw(),
+            };
+            exclude(addr, end);
+        }
+    }
+    // Many FDEs may share one CIE. Merge once for binary-search window checks.
+    barriers.sort_unstable();
+    barriers.dedup_by(|next, prev| {
+        if next.0 > prev.1 { return false; }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+    Ok(barriers)
+}
+
+/// Without a symbol or FDE, only e_entry and direct callees reached from it
+/// are authenticated roots. Rebuild the same reachable permission union for
+/// every root; the selected body's extents never include its callees.
+fn stripped_x86_program(
+    image: &elf::Executable,
+    raw: &[u8],
+    requested: Address,
+    mxcsr: MxcsrAssumption,
+    budget: usize,
+) -> Result<Program, Refusal> {
+    use arch_common::registers::x86::LONG;
+    use ir_core::ast::{Operand, Term};
+    use std::collections::BTreeMap;
+
+    if ir_image::hex_digest(arch_common::image_sha1(raw)) != image.digest {
+        return Err(Refusal::ImageMismatch);
+    }
+    let entry = raw.get(24..32).and_then(|b| b.try_into().ok())
+        .map(u64::from_le_bytes).and_then(|pc| image.base.checked_add(pc));
+    if image.entry.context != LONG || entry != Some(image.entry.pc) || requested.context != LONG {
+        return Err(Refusal::MappingMismatch);
+    }
+    let mappings = image.mappings();
+    let mapping = mappings.iter().find(|m| {
+        m.guest.context == LONG && image.entry.pc.checked_sub(m.guest.pc).is_some_and(|off| off < m.len)
+    }).ok_or(Refusal::MappingMismatch)?;
+    let start = mapping.guest.pc;
+    let limit = start.checked_add(mapping.len).ok_or(Refusal::MappingMismatch)?;
+    if !(start..limit).contains(&requested.pc) {
+        return Err(Refusal::MappingMismatch);
+    }
+    let backing = file_slice(raw, &mappings, mapping.guest, mapping.len)?;
+    let barriers = stripped_elf_barriers(raw, image, mapping)?;
+    let lifter = elf::proof_lifter(mxcsr == MxcsrAssumption::DefaultControlsAtOpSites);
+    let known = image.decode_scopes();
+    let mut pending = VecDeque::from([image.entry]);
+    let mut roots = BTreeSet::from([image.entry]);
+    let mut admitted = BTreeMap::<Address, u64>::new();
+    let mut selected = None;
+
+    while let Some(root) = pending.pop_front() {
+        let sites = windows(root, budget - admitted.len(), Width::B64, |at| {
+            if at.context != LONG || !(start..limit).contains(&at.pc) {
+                return Ok(None);
+            }
+            // The mapping bounds the fetch, not the function. Guard both the
+            // first byte and the actual instruction, not the entire lookahead.
+            let forbidden = |len: usize| {
+                let Some(end) = at.pc.checked_add(len as u64) else { return true };
+                let overlaps = |ranges: &[(u64, u64)]| {
+                    ranges.get(ranges.partition_point(|&(_, hi)| hi <= at.pc))
+                        .is_some_and(|&(lo, _)| lo < end)
+                };
+                end > limit || !image.immutable_bytes(at.pc, len)
+                    || image.overlaps_unverified_bytes(at.pc, len)
+                    || overlaps(image.relocation_spans()) || overlaps(image.data_ranges())
+                    || overlaps(&barriers)
+                    || (at.pc..end).any(|pc| image.linkage_stub(pc))
+                    || known.iter().any(|&(_, lo, hi)| lo < end && at.pc < hi)
+            };
+            let Some(unit) = ir_image::guard_instruction(
+                forbidden,
+                || image.decode(at, Some(limit.min(at.pc.saturating_add(15))), &lifter),
+                |_| Err(format!("unverified or foreign ELF window at {}", fmt_addr(at))),
+            )? else { return Ok(None) };
+            let end = at.pc.checked_add(unit.len as u64).ok_or("ELF window overflow")?;
+            let past = Address { pc: end, ..at };
+            // Reject overlapping instruction streams and shared ownership of
+            // the same instruction (e.g. a call into its own continuation).
+            if admitted.range(..past).next_back().is_some_and(|(_, &hi)| hi > at.pc)
+                || image.functions.range(at..past).any(|(&owner, _)| owner != root)
+                || image.unwind.range(at.pc..end).any(|(&owner, _)| owner != root.pc)
+            {
+                return Err(format!("conflicting ELF window ownership at {}", fmt_addr(at)));
+            }
+            let loaded = image.bytes(at.pc).and_then(|b| b.get(..unit.len)).ok_or("truncated ELF window")?;
+            let bytes = file_body(raw, std::slice::from_ref(mapping), at, unit.len as u64, loaded)?;
+            if unit.facts.traps.values().any(|t| *t != arch_common::TrapClass::Architectural) {
+                return Err(format!("unsupported ELF instruction at {}", fmt_addr(at)));
+            }
+            // window_exits follows constant edges only. A computed jump must
+            // not silently become a leaf; an actual ordinary RET is the one
+            // permitted dynamic exit. Calls keep their original resume edge.
+            if !lifter.is_ordinary_near_return(bytes) && unit.function.blocks.iter().any(|bb| {
+                matches!(bb.term, Term::IndirectJump { target: Operand::Value(_), .. }
+                    | Term::IndirectJump { context: Operand::Value(_), .. })
+            }) {
+                return Err(format!("unresolved ELF transfer at {}", fmt_addr(at)));
+            }
+            if unit.exits.call_site().is_some() {
+                let call = unit.exits.direct_call().ok_or("unresolved ELF call")?;
+                if roots.insert(call.target) {
+                    pending.push_back(call.target);
+                }
+            }
+            admitted.insert(at, end);
+            Ok(Some(unit))
+        })?;
+        if root == requested {
+            selected = Some(sites);
+        }
+    }
+
+    let sites = selected.ok_or(Refusal::UnresolvedTarget)?;
+    let program = Program::mapped(
+        MachineKind::X86SysVElf64, &arch_common::abi::SYSV, &lifter,
+        start, (raw, image.base, backing), requested, &sites,
+    )?;
+    Ok(program.restrict_code(admitted)?)
 }
 
 /// Local discharge describes the guard on the lifted continuation. Only
@@ -849,5 +1065,412 @@ impl<'a> Session<'a> {
         subject.provenance = body.provenance.clone();
         subject.trampolines.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stripped_elf_tests {
+    use super::*;
+    use arch_common::registers::x86::LONG;
+    use ir_analysis::receipt::Origin;
+    use ir_core::ast::ContextId;
+
+    const TEXT: u64 = 0x401000;
+    const FILE: usize = 0x1000;
+
+    fn at(offset: u64) -> Address {
+        Address { context: LONG, pc: TEXT + offset }
+    }
+
+    fn put(raw: &mut [u8], offset: usize, value: u64) {
+        raw[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    // Sectionless ET_EXEC with one RX load and a non-file-backed tail.
+    fn stripped(code: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0; FILE + code.len()];
+        raw[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        raw[16..24].copy_from_slice(&[2, 0, 62, 0, 1, 0, 0, 0]);
+        put(&mut raw, 24, TEXT);
+        put(&mut raw, 32, 64);
+        raw[52..60].copy_from_slice(&[64, 0, 56, 0, 1, 0, 64, 0]);
+        raw[64] = 1;
+        raw[68] = 5;
+        put(&mut raw, 72, FILE as u64);
+        put(&mut raw, 80, TEXT);
+        put(&mut raw, 88, TEXT);
+        put(&mut raw, 96, code.len() as u64);
+        put(&mut raw, 104, code.len() as u64 + 64);
+        put(&mut raw, 112, 0x1000);
+        raw[FILE..].copy_from_slice(code);
+        raw
+    }
+
+    fn second_header(raw: &mut [u8], kind: u32, flags: u8, offset: u64, address: u64, len: u64) {
+        raw[56] = 2;
+        raw[120..124].copy_from_slice(&kind.to_le_bytes());
+        raw[124] = flags;
+        put(raw, 128, offset);
+        put(raw, 136, address);
+        put(raw, 152, len);
+        put(raw, 160, len);
+        put(raw, 168, if kind == 1 { 0x1000 } else { 8 });
+    }
+
+    fn lift(image: &elf::Executable, raw: &[u8], entry: Address) -> Result<Program, Refusal> {
+        x86_program(image, raw, entry, MxcsrAssumption::Checked, 32)
+    }
+
+    fn extents(program: &Program) -> Vec<(u64, u64)> {
+        let Origin::Machine(body) = program.origin() else { panic!("expected machine subject") };
+        assert_eq!(body.policy, arch_x86::AnalysisView::LOSSLESS.x86_policy());
+        body.extents.iter().map(|e| (e.start.pc - TEXT, e.bytes.get())).collect()
+    }
+
+    #[test]
+    fn stripped_leaf_keeps_only_reachable_instructions_and_original_backing() {
+        // Jump over an unrelated RET and unsupported bytes into xor eax,eax; ret.
+        let raw = stripped(&[0xeb, 4, 0xc3, 0x0f, 0x0b, 0x90, 0x31, 0xc0, 0xc3]);
+        let image = elf::Executable::load(&raw, None).expect("ELF");
+        assert_eq!(image.extent(at(0)), None);
+        let program = lift(&image, &raw, at(0)).expect("reachable leaf");
+        assert_eq!(extents(&program), [(0, 2), (6, 2), (8, 1)]);
+        let body = program.machine_body().expect("machine");
+        assert_eq!((body.mapped_start, body.file_offset, body.mapped_len), (TEXT, FILE as u64, 9));
+        assert!(body.calls.is_empty());
+        assert!(!body.ordinary_rets().is_empty());
+        assert!(matches!(lift(&image, &raw, at(2)), Err(Refusal::UnresolvedTarget)));
+        assert!(matches!(lift(&image, &raw, at(6)), Err(Refusal::UnresolvedTarget)));
+    }
+
+    #[test]
+    fn stripped_call_and_resume_have_distinct_owners_and_shared_policy() {
+        // call +3; ret; [gap]; mov eax,42; ret
+        let raw = stripped(&[0xe8, 3, 0, 0, 0, 0xc3, 0x0f, 0x0b, 0xb8, 42, 0, 0, 0, 0xc3]);
+        let image = elf::Executable::load(&raw, None).expect("ELF");
+        let caller = lift(&image, &raw, at(0)).expect("caller");
+        let callee = lift(&image, &raw, at(8)).expect("callee");
+        assert_eq!(extents(&caller), [(0, 5), (5, 1)]);
+        assert_eq!(extents(&callee), [(8, 5), (13, 1)]);
+        let calls = &caller.machine_body().expect("machine").calls;
+        assert_eq!(calls.len(), 1);
+        let call = calls.values().next().expect("direct call");
+        assert_eq!(call.source(), at(0));
+        assert_eq!(call.direct_targets(), Some((at(8), None)));
+        assert_eq!(call.resume(), at(5));
+        assert!(callee.machine_body().expect("machine").calls.is_empty());
+        assert!(caller.same_executable_policy(&callee));
+        let unrestricted = Program::mapped(
+            MachineKind::X86SysVElf64, &arch_common::abi::SYSV, &arch_x86::AnalysisView::LOSSLESS,
+            TEXT, (&raw, 0, &raw[FILE..]), at(0), &[at(0), at(5)],
+        ).expect("raw mapping");
+        assert!(!caller.same_executable_policy(&unrestricted));
+        let union = unrestricted.restrict_code([(at(0), TEXT + 6), (at(8), TEXT + 14)]).expect("union");
+        assert!(caller.same_executable_policy(&union));
+        assert!(x86_program(&image, &raw, at(0), MxcsrAssumption::Checked, 3).is_err());
+    }
+
+    #[test]
+    fn stripped_rejects_bad_entries_and_substituted_bytes() {
+        let mut raw = stripped(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        let mut image = elf::Executable::load(&raw, None).expect("ELF");
+        for bad in [at(6), Address { context: ContextId(LONG.0 ^ 1), pc: TEXT }] {
+            assert!(matches!(lift(&image, &raw, bad), Err(Refusal::MappingMismatch)));
+        }
+        image.entry = at(5);
+        assert!(matches!(lift(&image, &raw, at(5)), Err(Refusal::MappingMismatch)));
+        image.entry = at(0);
+        raw[9] ^= 1; // Even a change outside the code invalidates the image.
+        assert!(matches!(lift(&image, &raw, at(0)), Err(Refusal::ImageMismatch)));
+        raw[9] ^= 1;
+        raw[FILE + 1] ^= 1;
+        // A matching digest alone must not bypass the independent loaded-byte comparison.
+        image.digest = ir_image::hex_digest(arch_common::image_sha1(&raw));
+        assert!(matches!(lift(&image, &raw, at(0)), Err(Refusal::Invalid(s)) if s.contains("loaded bytes")));
+    }
+
+    #[test]
+    fn stripped_refuses_crossings_holes_and_unresolved_transfers() {
+        for code in [
+            &[0xb8, 1, 2, 3][..],                     // mov immediate crosses into zero fill
+            &[0xeb, 1],                               // jump into zero fill
+            &[0xff, 0xe0],                            // jmp rax
+            &[0xff, 0xd0, 0xc3],                      // call rax
+            &[0xe8, 1, 0, 0, 0, 0xc3, 0xff, 0xe0],    // unresolved callee
+            &[0xe8, 0, 0, 0, 0, 0xc3],                // callee aliases caller resume
+            &[0xe8, 8, 0, 0, 0, 0xc3],                // callee outside file mapping
+            &[0x75, 1, 0xb8, 0xc3, 0, 0, 0, 0xc3],    // conditional edge into immediate
+            &[0x0f, 0x05],                            // unsupported syscall
+        ] {
+            let raw = stripped(code);
+            let image = elf::Executable::load(&raw, None).expect("ELF");
+            assert!(lift(&image, &raw, at(0)).is_err(), "admitted {code:x?}");
+        }
+        let mut raw = stripped(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        let mut image = elf::Executable::load(&raw, None).expect("ELF");
+        image.unwind.insert(TEXT, 0);
+        assert!(lift(&image, &raw, at(0)).is_ok());
+        for len in [0, 4] {
+            image.unwind.insert(TEXT + 2, len);
+            assert!(lift(&image, &raw, at(0)).is_err(), "foreign FDE length {len}");
+        }
+        for flags in [4, 7] {
+            raw[68] = flags;
+            let image = elf::Executable::load(&raw, None).expect("ELF");
+            assert!(lift(&image, &raw, at(0)).is_err());
+        }
+    }
+
+    #[test]
+    fn stripped_rejects_page_aliases_even_without_byte_overlap() {
+        for flags in [4, 5, 6] {
+            let mut raw = stripped(&[0xc3]);
+            raw.resize(0x2101, 0);
+            second_header(&mut raw, 1, flags, 0x2100, TEXT + 0x100, 1);
+            let image = elf::Executable::load(&raw, None).expect("byte-disjoint loads");
+            assert!(lift(&image, &raw, at(0)).is_err(), "second flags {flags}");
+        }
+        let mut raw = stripped(&[0; FILE + 4]);
+        raw[FILE] = 0xc3;
+        raw[2 * FILE - 2..].copy_from_slice(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        raw.resize(0x3101, 0);
+        second_header(&mut raw, 1, 4, 0x3100, TEXT + 0x1100, 1);
+        let image = elf::Executable::load(&raw, None).expect("shared second page");
+        assert_eq!(extents(&lift(&image, &raw, at(0)).expect("private first page")), [(0, 1)]);
+        put(&mut raw, 24, TEXT + 0xffe);
+        let image = elf::Executable::load(&raw, None).expect("straddling mov");
+        assert!(lift(&image, &raw, at(0xffe)).is_err());
+    }
+
+    #[test]
+    fn stripped_rejects_instruction_straddling_plt() {
+        let mut raw = stripped(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        let names = b"\0.shstrtab\0.plt.sec\0";
+        raw[0x280..0x280 + names.len()].copy_from_slice(names);
+        put(&mut raw, 40, 0x300);
+        raw[60] = 3;
+        raw[62] = 1;
+        put(&mut raw, 0x340, 1 | (3 << 32)); // .shstrtab
+        put(&mut raw, 0x358, 0x280);
+        put(&mut raw, 0x360, names.len() as u64);
+        put(&mut raw, 0x380, 11 | (1 << 32)); // .plt.sec
+        put(&mut raw, 0x388, 6); // SHF_ALLOC | SHF_EXECINSTR
+        put(&mut raw, 0x390, TEXT + 1);
+        put(&mut raw, 0x398, FILE as u64 + 1);
+        put(&mut raw, 0x3a0, 4);
+        let image = elf::Executable::load(&raw, None).expect("ELF with PLT");
+        assert!(!image.linkage_stub(TEXT) && image.linkage_stub(TEXT + 1));
+        assert!(lift(&image, &raw, at(0)).is_err());
+    }
+
+    #[test]
+    fn stripped_rejects_rx_headers_and_loader_tables() {
+        let mut raw = stripped(&[0xc3]);
+        put(&mut raw, 72, 0); // Map the whole file RX, including headers.
+        put(&mut raw, 96, FILE as u64 + 1);
+        put(&mut raw, 104, FILE as u64 + 1);
+        for offset in [9, 88, FILE] { // EI_PAD, p_paddr, actual code
+            raw[offset] = 0xc3;
+            put(&mut raw, 24, TEXT + offset as u64);
+            let image = elf::Executable::load(&raw, None).expect("mapped headers");
+            assert_eq!(lift(&image, &raw, at(offset as u64)).is_ok(), offset == FILE);
+        }
+        for kind in [3, 0x6474_e550] {
+            let mut raw = stripped(&[0xb8, 42, 0, 0, 0, 0xc3]);
+            second_header(&mut raw, kind, 4, FILE as u64 + 1, TEXT + 1, 2);
+            let image = elf::Executable::load(&raw, None).expect("metadata inside mov");
+            assert!(lift(&image, &raw, at(0)).is_err());
+        }
+        for (ptr, size) in [(4, 0), (6, 0), (0x6fff_fef5, 0), (5, 10), (25, 27)] {
+            let mut raw = stripped(&[0; 0x200]);
+            raw[FILE..FILE + 6].copy_from_slice(&[0xb8, 42, 0, 0, 0, 0xc3]);
+            second_header(&mut raw, 2, 4, FILE as u64 + 0x100, TEXT + 0x100, 64);
+            for (i, word) in [ptr, TEXT + 1, size, 8].into_iter().enumerate() {
+                put(&mut raw, FILE + 0x100 + i * 8, word);
+            }
+            let image = elf::Executable::load(&raw, None).expect("dynamic metadata");
+            assert!(image.immutable_bytes(TEXT, 5));
+            assert!(lift(&image, &raw, at(0)).is_err(), "dynamic tag {ptr:#x}");
+        }
+    }
+
+    fn check_ret_sites(raw: &mut [u8], sites: &[(usize, bool)]) {
+        for &(off, allowed) in sites {
+            let entry = at(off as u64);
+            put(raw, 24, entry.pc);
+            let image = elf::Executable::load(raw, None).expect("sectionless ELF");
+            assert_eq!(image.extent(entry), None);
+            assert_eq!(image.bytes(entry.pc).expect("mapped")[0], 0xc3);
+            assert_eq!(lift(&image, raw, entry).is_ok(), allowed, "RET at {off:#x}");
+        }
+    }
+
+    #[test]
+    fn stripped_rejects_unsized_tags_masked_by_unrelated_metadata() {
+        for tag in [4, 0x6fff_fef5, 6] {
+            for target in [TEXT + 0x48, TEXT + 0x101] { // inside PT_DYNAMIC or DT_STRTAB
+                let mut raw = stripped(&[0; 0x200]);
+                raw[FILE] = 0xc3;
+                second_header(&mut raw, 2, 4, FILE as u64 + 0x40, TEXT + 0x40, 64);
+                for (i, word) in [tag, target, 5, TEXT + 0x100, 10, 8].into_iter().enumerate() {
+                    put(&mut raw, FILE + 0x40 + i * 8, word);
+                }
+                let image = elf::Executable::load(&raw, None).expect("aliased metadata");
+                assert!(matches!(lift(&image, &raw, at(0)), Err(Refusal::MappingMismatch)));
+            }
+        }
+    }
+
+    #[test]
+    fn stripped_requires_gnu_chain_termination_across_adjacent_loads() {
+        let mut raw = stripped(&[0; 0x1040]);
+        second_header(&mut raw, 2, 4, FILE as u64 + 0x80, TEXT + 0x80, 48);
+        put(&mut raw, 96, 0x1000);
+        put(&mut raw, 104, 0x1000);
+        raw[56] = 3;
+        raw[176] = 1; // second RX PT_LOAD starts exactly at the page boundary
+        raw[180] = 5;
+        put(&mut raw, 184, 0x2000);
+        put(&mut raw, 192, TEXT + 0x1000);
+        put(&mut raw, 208, 0x40);
+        put(&mut raw, 216, 0x40);
+        put(&mut raw, 224, 0x1000);
+        for (i, word) in [0x6fff_fef5, TEXT + 0xfe0, 6, TEXT + 0x400].into_iter().enumerate() {
+            put(&mut raw, FILE + 0x80 + i * 8, word);
+        }
+        put(&mut raw, FILE + 0xfe0, 1 | (1 << 32));
+        put(&mut raw, FILE + 0xfe8, 1 | (5 << 32));
+        raw[FILE + 0xff8] = 1; // chain begins at +0xffc
+        raw[FILE + 0x1001] = 0xc3; // RET inside an even (nonterminating) chain word
+        check_ret_sites(&mut raw, &[(0x1001, false)]);
+        raw[FILE + 0x1000] = 1;
+        raw[FILE + 0x1004] = 0xc3;
+        check_ret_sites(&mut raw, &[(0x1001, false), (0x1004, true)]);
+    }
+
+    #[test]
+    fn stripped_bounds_hash_and_symbol_tables_inside_rx_load() {
+        for hash in [4, 0x6fff_fef5] {
+            let mut raw = stripped(&[0; 0x440]);
+            second_header(&mut raw, 2, 4, FILE as u64, TEXT, 64);
+            for (i, word) in [hash, TEXT + 0x80, 6, TEXT + 0x400, 11, 24].into_iter().enumerate() {
+                put(&mut raw, FILE + i * 8, word);
+            }
+            // nbucket = 195 makes the first hash byte a RET. Both tables
+            // describe two symbols; the second st_size also starts with RET.
+            let table = FILE + 0x80;
+            let end = if hash == 4 {
+                put(&mut raw, table, 0xc3 | (2 << 32)); // nchain = 2
+                raw[table + 8] = 1;
+                0x80 + 8 + 195 * 4 + 2 * 4
+            } else {
+                put(&mut raw, table, 0xc3 | (1 << 32)); // symoffset = 1
+                put(&mut raw, table + 8, 1 | (5 << 32)); // one bloom word
+                raw[table + 24] = 1;
+                raw[table + 24 + 195 * 4] = 1; // terminating chain word
+                0x80 + 24 + 195 * 4 + 4
+            };
+            for off in [end, 0x428, 0x430] { raw[FILE + off] = 0xc3; }
+            check_ret_sites(&mut raw, &[(0x80, false), (end, true), (0x428, false), (0x430, true)]);
+        }
+    }
+
+    fn sectionless_frames() -> Vec<u8> {
+        let mut raw = stripped(&[0; 0x100]);
+        second_header(&mut raw, 0x6474_e550, 4, FILE as u64, TEXT, 20);
+        // Absolute udata4 header: one function at +0x90, FDE at +0x60.
+        raw[FILE..FILE + 4].copy_from_slice(&[1, 3, 3, 3]);
+        put(&mut raw, FILE + 4, (TEXT + 0x40) | (1 << 32));
+        put(&mut raw, FILE + 12, (TEXT + 0x90) | ((TEXT + 0x60) << 32));
+        put(&mut raw, FILE + 0x40, 12); // CIE length, zero ID
+        raw[FILE + 0x48..FILE + 0x4d].copy_from_slice(&[1, 0, 1, 0x78, 16]);
+        put(&mut raw, FILE + 0x60, 28 | (0x24 << 32)); // FDE length, backward CIE offset
+        put(&mut raw, FILE + 0x68, TEXT + 0x90);
+        put(&mut raw, FILE + 0x70, 1);
+        for off in [0x4f, 0x50, 0x7f, 0x80, 0x90] { raw[FILE + off] = 0xc3; }
+        raw
+    }
+
+    #[test]
+    fn stripped_fences_sectionless_cie_and_fde_through_their_last_byte() {
+        for start in [TEXT + 0x90, TEXT + 0x1000] {
+            let mut raw = sectionless_frames();
+            put(&mut raw, FILE + 12, start | ((TEXT + 0x60) << 32));
+            check_ret_sites(&mut raw, &[(0x4f, false), (0x50, true), (0x7f, false), (0x80, true)]);
+            let image = elf::Executable::load(&raw, None).expect("frame table");
+            assert_eq!(image.unwind.contains_key(&start), start == TEXT + 0x90);
+        }
+    }
+
+    #[test]
+    fn stripped_refuses_incomplete_sectionless_eh_headers() {
+        for (addr, len, header) in [
+            (TEXT, 8, [1, 3, 0xff, 0xff]), // omitted search table
+            (TEXT, 20, [1, 3, 0xff, 3]),
+            (TEXT, 20, [1, 3, 3, 0xff]),
+            (TEXT, 8, [1, 3, 3, 3]), // truncated count
+            (TEXT, 20, [2, 3, 3, 3]),
+            (TEXT, 3, [1, 3, 3, 3]),
+            (TEXT + 0x200, 20, [1, 3, 3, 3]), // unmapped header
+        ] {
+            let mut raw = sectionless_frames();
+            second_header(&mut raw, 0x6474_e550, 4, FILE as u64, addr, len);
+            raw[FILE..FILE + 4].copy_from_slice(&header);
+            raw[FILE + 0x20] = 0xc3; // before eh_frame_ptr, outside the old tail fence
+            put(&mut raw, 24, TEXT + 0x20);
+            let image = elf::Executable::load(&raw, None).expect("sectionless ELF");
+            assert!(matches!(lift(&image, &raw, at(0x20)), Err(Refusal::MappingMismatch)));
+        }
+    }
+
+    #[test]
+    fn stripped_refuses_unbounded_sectionless_frame_records() {
+        for (record, inside) in [(0x40, 0x4f), (0x60, 0x7f)] {
+            for length in [0u32, u32::MAX] {
+                let mut raw = sectionless_frames();
+                raw[FILE + record..FILE + record + 4].copy_from_slice(&length.to_le_bytes());
+                check_ret_sites(&mut raw, &[(inside, false)]);
+            }
+        }
+        for remaining in 1..4 {
+            let mut raw = sectionless_frames();
+            put(&mut raw, 104, 0x100); // no zero-fill tail
+            let off = 0x100 - remaining;
+            put(&mut raw, FILE + 12, (TEXT + 0x90) | ((TEXT + off as u64) << 32));
+            raw[FILE + off] = 0xc3;
+            check_ret_sites(&mut raw, &[(off, false)]);
+        }
+    }
+
+    #[test]
+    fn stripped_checks_full_instruction_against_loader_and_relocation_holes() {
+        let mut raw = stripped(&[0; 0x200]);
+        raw[FILE..FILE + 6].copy_from_slice(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        second_header(&mut raw, 2, 4, FILE as u64 + 0x100, TEXT + 0x100, 64);
+        for (i, word) in [7, TEXT + 0x180, 8, 24, 9, 24].into_iter().enumerate() {
+            put(&mut raw, FILE + 0x100 + i * 8, word);
+        }
+        // IRELATIVE is unresolved. RELATIVE writes exactly the original bytes:
+        // byte equality alone is insufficient to admit either slot.
+        for kind in [37, 8] {
+            put(&mut raw, FILE + 0x180, TEXT + 1);
+            put(&mut raw, FILE + 0x188, kind);
+            put(&mut raw, FILE + 0x190, 0xc3_0000_002a);
+            let image = elf::Executable::load(&raw, None).expect("ELF relocation");
+            assert_eq!(image.relocation_spans(), [(TEXT + 1, TEXT + 9)]);
+            assert_eq!(image.overlaps_unverified_bytes(TEXT, 5), kind == 37);
+            assert!(matches!(lift(&image, &raw, at(0)), Err(Refusal::Invalid(s)) if s.contains("unverified")));
+            put(&mut raw, FILE + 0x180, TEXT + 6);
+            let image = elf::Executable::load(&raw, None).expect("outside code");
+            assert_eq!(extents(&lift(&image, &raw, at(0)).expect("unrelated hole")), [(0, 5), (5, 1)]);
+        }
+        put(&mut raw, 24, TEXT + 0x194); // RET byte inside the RELA addend, not its slot.
+        let image = elf::Executable::load(&raw, None).expect("ELF relocation table");
+        assert_eq!(image.bytes(TEXT + 0x194).expect("addend")[0], 0xc3);
+        assert!(lift(&image, &raw, at(0x194)).is_err());
+        put(&mut raw, 24, TEXT + 0x100);
+        let image = elf::Executable::load(&raw, None).expect("ELF loader metadata");
+        assert!(image.overlaps_unverified_bytes(TEXT + 0x100, 1));
+        assert!(lift(&image, &raw, at(0x100)).is_err());
     }
 }

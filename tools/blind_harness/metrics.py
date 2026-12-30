@@ -46,10 +46,12 @@ def _validate_single_arm_unique_tasks(records: tuple[AdjudicatedRecord, ...], la
     return by_id
 
 
-def _is_correct_outcome(r: AdjudicatedRecord) -> bool:
+def _is_correct_outcome(r: AdjudicatedRecord, *, include_live: bool = False) -> bool:
+    """Headline success, time, work and bootstrap require a portable positive."""
     return (
         r.expected == ExpectedOutcome.EQUIVALENT
-        and r.outcome in (OutcomeKind.PORTABLE_THEOREM, OutcomeKind.LIVE_THEOREM_ONLY)
+        and (r.outcome == OutcomeKind.PORTABLE_THEOREM
+             or (include_live and r.outcome == OutcomeKind.LIVE_THEOREM_ONLY))
     ) or (
         r.expected == ExpectedOutcome.DIFFERENT
         and r.outcome == OutcomeKind.REPLAYED_DIFFERENCE
@@ -77,9 +79,10 @@ def compute_metrics(
 
     portable_pos = [r for r in positives if r.outcome == OutcomeKind.PORTABLE_THEOREM]
     live_only_pos = [r for r in positives if r.outcome == OutcomeKind.LIVE_THEOREM_ONLY]
-    all_live_pos = len(portable_pos) + len(live_only_pos)
+    verified_pos = len(portable_pos) + len(live_only_pos)
 
     replayed_neg = [r for r in negatives if r.outcome == OutcomeKind.REPLAYED_DIFFERENCE]
+    robust_neg = sum(1 for r in replayed_neg if r.replay and r.replay.robust_difference)
     false_equiv = [
         r
         for r in negatives
@@ -110,20 +113,27 @@ def compute_metrics(
         "positive_tasks": pos_n,
         "negative_tasks": neg_n,
         "portable_positive_rate": (len(portable_pos) / pos_n) if pos_n else 0.0,
-        "live_positive_rate": (all_live_pos / pos_n) if pos_n else 0.0,
+        "live_positive_rate": (len(live_only_pos) / pos_n) if pos_n else 0.0,
+        "verified_positive_rate": (verified_pos / pos_n) if pos_n else 0.0,
+        "portable_positive_count": len(portable_pos),
         "live_only_positive_count": len(live_only_pos),
-        "certification_conversion_rate": (
-            len(portable_pos) / all_live_pos if all_live_pos else 0.0
-        ),
+        "portable_share_of_verified_positives": len(portable_pos) / verified_pos if verified_pos else 0.0,
         "exact_domain_rate": (
             sum(1 for r in records if r.exact_domain_match) / len(records)
             if records
             else 0.0
         ),
         "replayed_discrepancy_rate": (len(replayed_neg) / neg_n) if neg_n else 0.0,
+        "robust_replayed_discrepancy_rate": (robust_neg / neg_n) if neg_n else 0.0,
+        "logical_witness_count": sum(
+            1 for r in records if r.replay and r.replay.failure is None and r.replay.logical_difference
+        ),
+        "robust_witness_count": sum(1 for r in records if r.replay and r.replay.robust_difference),
+        "checker_work": sum(r.metrics.checker_work for r in records),
         "false_equivalence_count": len(false_equiv),
         "false_equivalence_rate": (len(false_equiv) / neg_n) if neg_n else 0.0,
-        "release_blocker": len(false_equiv) > 0,
+        "release_blocker": bool(false_equiv or false_disc),
+        "false_discrepancy_count": len(false_disc),
         "false_discrepancy_rate": (len(false_disc) / pos_n) if pos_n else 0.0,
         "inconclusive_replays": sum(r.metrics.inconclusive_replays for r in records),
         "unsupported_replays": sum(r.metrics.unsupported_replays for r in records),
@@ -177,8 +187,8 @@ def compute_paired_transitions(
             raise SchemaError(f"paired arms disagree on ground truth for {tid!r}")
         key = f"{la.outcome.value}->{ra.outcome.value}"
         transitions[key] += 1
-        solved_l = _is_correct_outcome(la)
-        solved_r = _is_correct_outcome(ra)
+        solved_l = _is_correct_outcome(la, include_live=True)
+        solved_r = _is_correct_outcome(ra, include_live=True)
         portability_regression = (
             la.outcome == OutcomeKind.PORTABLE_THEOREM
             and ra.outcome == OutcomeKind.LIVE_THEOREM_ONLY
@@ -192,8 +202,8 @@ def compute_paired_transitions(
                     "to": ra.outcome.value,
                     "first_failed_milestone": ra.first_failed_milestone,
                     "reason": (
-                        ra.rejection_reason
-                        or (ra.incomplete_reason.value if ra.incomplete_reason else None)
+                        "portability_regression" if portability_regression else
+                        ra.rejection_reason or (ra.incomplete_reason.value if ra.incomplete_reason else None)
                     ),
                 }
             )

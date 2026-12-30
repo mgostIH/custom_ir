@@ -1,4 +1,4 @@
-"""Physically separated blind stripped-binary benchmark harness (W7 B0)."""
+"""Physically separated blind stripped-binary benchmark harness (W7 v2)."""
 
 from .adjudicate import (
     ArmCacheManifest,
@@ -26,11 +26,13 @@ from .schema import (
     PositiveGroundTruth,
     PrivateWitness,
     PublicTask,
+    ReplayResult,
     ResourceMetrics,
     SubjectDescriptor,
     SubmittedResult,
     TheoremScope,
     Track,
+    VerificationResult,
 )
 from .strip import StripResult, strip_nonsemantic
 
@@ -48,12 +50,14 @@ __all__ = [
     "PositiveGroundTruth",
     "PrivateWitness",
     "PublicTask",
+    "ReplayResult",
     "ResourceMetrics",
     "StripResult",
     "SubjectDescriptor",
     "SubmittedResult",
     "TheoremScope",
     "Track",
+    "VerificationResult",
     "adjudicate_submission",
     "compute_metrics",
     "compute_paired_transitions",

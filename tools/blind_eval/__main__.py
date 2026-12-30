@@ -13,11 +13,11 @@ import sys
 import tempfile
 from typing import Any
 
-from .corpus import _validate_target_path_before_create, build_corpus
+from .corpus import CONTRACT_VERSION, REPLAY_POLICY, _validate_target_path_before_create, build_corpus
 from .runner import ALL_ARMS, run_blind_eval
 
 
-_CACHE_MARKER = ".blind_eval_cache_v1"
+_CACHE_MARKER = ".blind_eval_cache_v2"
 
 
 def _json_sanitize(value: Any) -> Any:
@@ -45,12 +45,12 @@ def _safe_reset_cache_root(cache_root: Path) -> None:
         if any(cache_root.iterdir()) and (marker.is_symlink() or not marker.is_file()):
             raise RuntimeError(f"refusing to wipe non-empty cache_root without {_CACHE_MARKER}")
         shutil.rmtree(cache_root)
-    cache_root.mkdir(parents=True, exist_ok=True)
-    (cache_root / _CACHE_MARKER).write_text("blind-eval-cache-v1\n", encoding="utf-8")
+    cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (cache_root / _CACHE_MARKER).write_text("blind-eval-cache-v2\n", encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build and evaluate the R101 W7 blind stripped corpus")
+    parser = argparse.ArgumentParser(description="Build and evaluate the W7 v2 blind stripped corpus")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for corpus/caches/report")
     parser.add_argument("--custom-ir", type=Path, required=True, help="Path to frozen custom-ir release binary")
     parser.add_argument("--bootstrap-resamples", type=int, default=200)
@@ -78,6 +78,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     payload = _json_sanitize(
         {
+            "schema": "w7_report_v2",
+            "contract_version": CONTRACT_VERSION,
+            "replay_policy": REPLAY_POLICY,
             "corpus_tasks": len(corpus.tasks),
             "corpus_manifest_sha256": corpus.manifest_sha256,
             "any_release_blocker": report.any_release_blocker,
