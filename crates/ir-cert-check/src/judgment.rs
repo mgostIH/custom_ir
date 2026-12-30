@@ -61,6 +61,16 @@ impl Judgment {
     }
 }
 
+/// Zero-based occurrence indices, not expression IDs. A complete cover
+/// refutes `And(domain, premises..., Or(violations...))`. Each partition's
+/// proof must refute that very domain, the selected premises and violations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Partition {
+    pub premises: Vec<u32>,
+    pub violations: Vec<u32>,
+    pub proof: ProofId,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rule {
     Assumption(ContextId),
@@ -93,6 +103,13 @@ pub enum Rule {
     Algebraic(crate::exchange::Algebraic),
     Array(crate::array::ArrayRule),
     BooleanRefutation(crate::circuit::BooleanRefutation),
+    WeakenConjuncts(Vec<u32>),
+    CompleteCover(Vec<Partition>),
+    /// v3 only. Split precisely the designated outer And, never its children.
+    Slr1 {
+        split_top_and: bool,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,12 +122,21 @@ pub struct JudgmentChecker<'a> {
     dag: TypedDag<'a>,
     tree: ContextTree<'a>,
     prior: &'a [ProofNode],
+    profile: Option<crate::slr1::LratProfile>,
     at: ErrorLocation,
 }
 
 impl<'a> JudgmentChecker<'a> {
     /// Check internal derivability only. Use `verify` for external claims.
     pub fn check(certificate: &'a Certificate, budget: &mut CheckerBudget) -> Result<()> {
+        Self::check_profile(certificate, None, budget)
+    }
+
+    pub(crate) fn check_profile(
+        certificate: &'a Certificate,
+        profile: Option<crate::slr1::LratProfile>,
+        budget: &mut CheckerBudget,
+    ) -> Result<()> {
         let at = ErrorLocation::new(Section::Proofs);
         let proofs = &certificate.proofs;
         let root = proofs
@@ -126,6 +152,7 @@ impl<'a> JudgmentChecker<'a> {
             dag,
             tree,
             prior: &[],
+            profile,
             at,
         };
         for (i, node) in proofs.iter().enumerate() {
@@ -347,6 +374,78 @@ impl<'a> JudgmentChecker<'a> {
         )
     }
 
+    fn selection(source: &[ExprId], indices: &[u32], actual: &[ExprId]) -> bool {
+        indices.len() == actual.len()
+            && indices.is_sorted_by(|a, b| a < b)
+            && indices
+                .iter()
+                .zip(actual)
+                .all(|(&i, id)| source.get(i as usize) == Some(id))
+    }
+
+    fn selected_formula(
+        &self,
+        source: &[ExprId],
+        indices: &[u32],
+        actual: ExprId,
+        op: Op,
+    ) -> Result<bool> {
+        let node = self.expr(actual)?;
+        Ok(match indices {
+            [] => node.op == Op::Bool(op == Op::And),
+            [i] => source.get(*i as usize) == Some(&actual),
+            _ => node.op == op && Self::selection(source, indices, &node.args),
+        })
+    }
+
+    fn cover(&self, formula: ExprId, parts: &[Partition], b: &mut CheckerBudget) -> Result<bool> {
+        let source = self.expr(formula)?;
+        if source.op != Op::And {
+            return Ok(false);
+        }
+        let [domain, premises @ .., bad] = source.args.as_slice() else {
+            return Ok(false);
+        };
+        let violations = self.expr(*bad)?;
+        if violations.op != Op::Or {
+            return Ok(false);
+        }
+        let mut covered = b.filled(violations.args.len(), false, self.at)?;
+        b.charge(parts.len(), self.at)?;
+        for part in parts {
+            b.charge(
+                part.premises.len().saturating_add(part.violations.len()),
+                self.at,
+            )?;
+            let Judgment::Refutation { formula } = *self.proof(part.proof)? else {
+                return Ok(false);
+            };
+            let sub = self.expr(formula)?;
+            let [d, selected @ .., disjunction] = sub.args.as_slice() else {
+                return Ok(false);
+            };
+            if sub.op != Op::And
+                || d != domain
+                || part.violations.is_empty()
+                || !Self::selection(premises, &part.premises, selected)
+                || !self.selected_formula(
+                    &violations.args,
+                    &part.violations,
+                    *disjunction,
+                    Op::Or,
+                )?
+            {
+                return Ok(false);
+            }
+            for &i in &part.violations {
+                if std::mem::replace(&mut covered[i as usize], true) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(covered.into_iter().all(|v| v))
+    }
+
     fn rule(&self, out: &Judgment, rule: &Rule, budget: &mut CheckerBudget) -> Result<bool> {
         use Judgment::*;
         use Rule::*;
@@ -518,6 +617,14 @@ impl<'a> JudgmentChecker<'a> {
                 budget.charge(source.args.len(), self.at)?;
                 source.op == Op::And && source.args.contains(&to)
             }
+            (&SatPreserving { from, to }, WeakenConjuncts(indices)) => {
+                let source = self.expr(from)?;
+                budget.charge(indices.len(), self.at)?;
+                source.op == Op::And && self.selected_formula(&source.args, indices, to, Op::And)?
+            }
+            (&Refutation { formula }, CompleteCover(parts)) => {
+                self.cover(formula, parts, budget)?
+            }
             (&SatPreserving { from, to }, &Reduce(p)) => match *self.proof(p)? {
                 Implies {
                     ctx,
@@ -555,7 +662,30 @@ impl<'a> JudgmentChecker<'a> {
             (out, Array(array_rule)) => {
                 crate::array::check(&self.dag, self.prior, out, array_rule, budget, self.at)?
             }
-            (&Refutation { formula }, BooleanRefutation(proof)) => {
+            (
+                &Refutation { formula },
+                Slr1 {
+                    split_top_and,
+                    bytes,
+                },
+            ) => {
+                let Some(profile) = self.profile else {
+                    return Ok(false);
+                };
+                let roots = if *split_top_and {
+                    let outer = self.expr(formula)?;
+                    if outer.op != Op::And {
+                        return Ok(false);
+                    }
+                    outer.args.as_slice()
+                } else {
+                    std::slice::from_ref(&formula)
+                };
+                let cnf = crate::circuit::encode_symbolic_roots(&self.dag, roots, budget, self.at)?;
+                crate::slr1::replay(&cnf, bytes, profile, budget, self.at)?;
+                true
+            }
+            (&Refutation { formula }, BooleanRefutation(proof)) if self.profile.is_none() => {
                 crate::circuit::check_refutation(&self.dag, formula, proof, budget, self.at)?;
                 true
             }

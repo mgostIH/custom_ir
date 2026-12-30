@@ -38,7 +38,12 @@ pub struct Point {
 impl Point {
     // Every entry RAM is a fresh declaration, including for two procedures
     // over the same program in the same solver.
-    pub(super) fn check_owner(&self, arena: u64, entry_ram: Term, block: BlockId) -> Result<(), Error> {
+    pub(super) fn check_owner(
+        &self,
+        arena: u64,
+        entry_ram: Term,
+        block: BlockId,
+    ) -> Result<(), Error> {
         if self.arena != arena || self.owner != entry_ram || self.block != block {
             return Err(Error::InvalidCut(block.0 as usize));
         }
@@ -640,6 +645,7 @@ impl<'a> Procedure<'a> {
             return Err(Error::AmbientAssertions);
         }
         self.arena(s)?;
+        let _subject = super::telemetry::subject(|| super::SourceId::new(self.program, 0));
         let scalar;
         let (requested, structured) = match request {
             Requested::Scalar(term) => {
@@ -849,6 +855,242 @@ pub enum BoundarySlot {
     Return(usize),
 }
 
+impl BoundarySlot {
+    fn resolve(self, plan: &Procedure<'_>) -> Result<Term, Error> {
+        Ok(match self {
+            Self::Parameter(id) => plan.entry.value(id)?,
+            Self::EntryRegister(r) => plan.entry.reg(r)?,
+            Self::EntryRam => plan.entry.ram(),
+            Self::ExitRegister(r) => plan.exit.reg(r)?,
+            Self::ExitRam => plan.exit.ram(),
+            Self::Return(i) => *plan.exit.returns().get(i).ok_or(Error::InvalidTerm)?,
+        })
+    }
+
+    fn input(self) -> bool {
+        matches!(
+            self,
+            Self::Parameter(_) | Self::EntryRegister(_) | Self::EntryRam
+        )
+    }
+}
+
+/// Structured annotations remain raw even when a live backend can simplify
+/// the entire condition. They are proposals, not checked machine semantics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RawAnnotation {
+    Cut {
+        block: BlockId,
+        invariant: ExprId,
+        rank: Box<[ExprId]>,
+    },
+    Layout {
+        base: ExprId,
+        length: ExprId,
+        read: bool,
+        write: bool,
+    },
+    Ghost {
+        block: BlockId,
+        edge: usize,
+        target: DeclId,
+        value: ExprId,
+    },
+    Call {
+        block: BlockId,
+        callee: super::SourceId,
+        requires: ExprId,
+        ensures: ExprId,
+        imports: Box<[ExprId]>,
+        exports: Box<[ExprId]>,
+    },
+    Monitor {
+        state: ExprId,
+        step: ExprId,
+        observation: ExprId,
+    },
+}
+
+impl RawAnnotation {
+    fn roots(&self, out: &mut Vec<ExprId>) {
+        match self {
+            Self::Cut {
+                invariant, rank, ..
+            } => {
+                out.push(*invariant);
+                out.extend_from_slice(rank);
+            }
+            Self::Layout { base, length, .. } => out.extend([*base, *length]),
+            Self::Ghost { target, value, .. } => out.extend([target.expr(), *value]),
+            Self::Call {
+                requires,
+                ensures,
+                imports,
+                exports,
+                ..
+            } => {
+                out.extend([*requires, *ensures]);
+                out.extend_from_slice(imports);
+                out.extend_from_slice(exports);
+            }
+            Self::Monitor {
+                state,
+                step,
+                observation,
+            } => out.extend([*state, *step, *observation]),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RawProcedurePlan<'a> {
+    obligations: super::RawObligationPlan,
+    bindings: Box<[(DeclId, BoundarySlot)]>,
+    requested: ExprId,
+    requires: ExprId,
+    ensures: Box<[(&'a str, ExprId)]>,
+    annotations: Vec<(super::ContextId, RawAnnotation)>,
+}
+
+impl<'a> RawProcedurePlan<'a> {
+    pub fn new(
+        obligations: super::RawObligationPlan,
+        bindings: Box<[(DeclId, BoundarySlot)]>,
+        requested: ExprId,
+        requires: ExprId,
+        ensures: Box<[(&'a str, ExprId)]>,
+    ) -> Result<Self, Error> {
+        let arena = obligations.arena();
+        let raw = arena.expressions();
+        let mut bound = BTreeMap::new();
+        for &(decl, slot) in &bindings {
+            if arena.declaration(decl)?.owner != super::RawOwner::Boundary
+                || bound.insert(decl.expr(), slot).is_some()
+            {
+                return Err(Error::InvalidTerm);
+            }
+        }
+        if arena
+            .declarations()
+            .filter(|d| d.owner == super::RawOwner::Boundary)
+            .count()
+            != bound.len()
+        {
+            return Err(Error::InvalidTerm);
+        }
+        let roots: Vec<_> = [requested, requires]
+            .into_iter()
+            .chain(ensures.iter().map(|&(_, x)| x))
+            .collect();
+        for &root in &roots {
+            if raw.sort(root)? != RawSort::Bool {
+                return Err(Error::InvalidTerm);
+            }
+        }
+        for (inputs_only, group) in [(true, &roots[..2]), (false, &roots[2..])] {
+            for id in super::lemma::scoped_order(raw, group, None)? {
+                if let RawKind::Declaration(name) = &raw.node(id)?.kind
+                    && !bound
+                        .get(&id)
+                        .is_some_and(|slot| !inputs_only || slot.input())
+                {
+                    return Err(Error::UnboundVariable(name.clone()));
+                }
+            }
+        }
+        Ok(Self {
+            obligations,
+            bindings,
+            requested,
+            requires,
+            ensures,
+            annotations: Vec::new(),
+        })
+    }
+
+    pub fn obligations(&self) -> &super::RawObligationPlan {
+        &self.obligations
+    }
+
+    pub fn statement(&self) -> RawStatement<'_> {
+        RawStatement {
+            expressions: self.obligations.arena().expressions(),
+            bindings: &self.bindings,
+            requested: self.requested,
+            requires: self.requires,
+            ensures: &self.ensures,
+        }
+    }
+
+    pub fn annotations(&self) -> &[(super::ContextId, RawAnnotation)] {
+        &self.annotations
+    }
+
+    pub fn annotate(
+        &mut self,
+        context: super::ContextId,
+        annotation: RawAnnotation,
+    ) -> Result<(), Error> {
+        let arena = self.obligations.arena();
+        let raw = arena.expressions();
+        let mut roots = Vec::new();
+        annotation.roots(&mut roots);
+        arena.visible(context, &roots, None)?;
+        let valid = match &annotation {
+            RawAnnotation::Cut {
+                invariant, rank, ..
+            } => {
+                raw.sort(*invariant)? == RawSort::Bool
+                    && rank
+                        .iter()
+                        .all(|&x| matches!(raw.sort(x), Ok(RawSort::Bv(_))))
+            }
+            RawAnnotation::Layout { base, length, .. } => {
+                matches!(raw.sort(*base)?, RawSort::Bv(_))
+                    && matches!(raw.sort(*length)?, RawSort::Bv(_))
+            }
+            RawAnnotation::Ghost { target, value, .. } => {
+                arena.declaration(*target)?.owner == super::RawOwner::Ghost
+                    && raw.sort(target.expr())? == raw.sort(*value)?
+            }
+            RawAnnotation::Call {
+                requires, ensures, ..
+            } => raw.sort(*requires)? == RawSort::Bool && raw.sort(*ensures)? == RawSort::Bool,
+            RawAnnotation::Monitor { state, step, .. } => raw.sort(*state)? == raw.sort(*step)?,
+        };
+        if !valid {
+            return Err(Error::InvalidTerm);
+        }
+        self.annotations.push((context, annotation));
+        Ok(())
+    }
+
+    /// Resolve boundary slots against this exact original, not arbitrary
+    /// solver terms. No theorem follows from this map or a raw SAT answer.
+    pub fn lower(&self, s: &mut Terms, plan: &Procedure<'_>) -> Result<Lowering, Error> {
+        plan.arena(s)?;
+        let source = self.obligations.source();
+        if super::SourceId::new(plan.program(), source.image_namespace) != source {
+            return Err(Error::InvalidTransition);
+        }
+        let bindings = self
+            .bindings
+            .iter()
+            .map(|&(id, slot)| Ok((id, slot.resolve(plan)?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut roots = vec![self.requested, self.requires];
+        roots.extend(self.ensures.iter().map(|&(_, x)| x));
+        for (_, annotation) in &self.annotations {
+            annotation.roots(&mut roots);
+        }
+        for q in self.obligations.queries() {
+            roots.extend_from_slice(q.plan.roots());
+        }
+        let raw = self.obligations.arena().expressions();
+        raw.lower_bound(s, raw.topological(&roots)?, &bindings)
+    }
+}
+
 #[derive(Debug)]
 pub struct RawStatement<'a> {
     pub expressions: &'a RawExprArena,
@@ -904,20 +1146,8 @@ impl<'a> RawStatement<'a> {
         let mut bindings = Vec::with_capacity(self.bindings.len());
         let mut scope = BTreeSet::new();
         for &(decl, slot) in self.bindings {
-            let term = match slot {
-                BoundarySlot::Parameter(id) => plan.entry.value(id)?,
-                BoundarySlot::EntryRegister(r) => plan.entry.reg(r)?,
-                BoundarySlot::EntryRam => plan.entry.ram(),
-                BoundarySlot::ExitRegister(r) => plan.exit.reg(r)?,
-                BoundarySlot::ExitRam => plan.exit.ram(),
-                BoundarySlot::Return(i) => *plan.exit.returns().get(i).ok_or(Error::InvalidTerm)?,
-            };
-            if matches!(
-                slot,
-                BoundarySlot::Parameter(_)
-                    | BoundarySlot::EntryRegister(_)
-                    | BoundarySlot::EntryRam
-            ) {
+            let term = slot.resolve(&plan)?;
+            if slot.input() {
                 scope.insert(decl.expr());
             }
             bindings.push((decl, term));

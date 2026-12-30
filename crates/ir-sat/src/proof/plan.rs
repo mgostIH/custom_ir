@@ -5,11 +5,59 @@
 //! queries and diagnostic byte searches are not evidence.
 
 use super::{
-    AttemptBudget, ContextArena, ContextId, Error, EvidenceKind, ExprId, Goal, Origin,
-    RawExprArena, RawKind, RawSort, Term, Terms,
+    AttemptBudget, BinderId, ContextArena, ContextId, Error, EvidenceKind, ExprId, Goal, Origin,
+    RawArena, RawExprArena, RawKind, RawOp, RawSort, Term, Terms,
 };
 use sat_smt::{SolveResult, Solver};
 use std::sync::Arc;
+
+/// A source is an original body in a particular executable and address
+/// space, not a display name, an optimized term or a process-local arena.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SourceId {
+    pub image_namespace: u32,
+    pub entry: ir_core::provenance::Address,
+    pub original: [u8; 32],
+    pub image: Option<[u8; 32]>,
+    pub abi: [u8; 32],
+}
+
+impl SourceId {
+    pub fn new(program: &crate::receipt::Program, image_namespace: u32) -> Self {
+        Self {
+            image_namespace,
+            entry: program.entry(),
+            original: *crate::receipt::ir_key(program.original().function()).bytes(),
+            image: match program.origin() {
+                crate::receipt::Origin::Machine(body) => Some(*body.image.bytes()),
+                crate::receipt::Origin::SuppliedIr { .. } => None,
+            },
+            abi: *program.abi().bytes(),
+        }
+    }
+}
+
+impl ContextId {
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PremiseOccurrenceId(pub(super) u32, pub(super) usize);
+impl PremiseOccurrenceId {
+    pub fn index(self) -> usize {
+        self.1
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct QueryId(pub(super) u32, pub(super) usize);
+impl QueryId {
+    pub fn index(self) -> usize {
+        self.1
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ObligationId(pub(super) u32, pub(super) usize);
@@ -136,17 +184,30 @@ impl QueryPlan<ExprId> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
         }
+        let site = || super::QuerySite {
+            fixed_roots: self.temporary_start,
+            ..super::QuerySite::default()
+        };
         if super::budget::terms_over_limit(s) {
-            return Ok(SolveResult::Unknown(sat_smt::Reason::TermLimit));
+            super::telemetry::site(site);
+            return Ok(super::telemetry::observe(s, self.roots.len(), |_| {
+                Ok(SolveResult::Unknown(sat_smt::Reason::TermLimit))
+            })?);
         }
         let order = raw.topological(&self.roots)?;
-        budget.reserve_nodes(s.len(), order.len())?;
+        if let Err(reason) = budget.reserve_nodes(s.len(), order.len()) {
+            super::telemetry::site(site);
+            return Ok(super::telemetry::observe(s, self.roots.len(), |_| {
+                Err(reason)
+            })?);
+        }
         let lowered = raw.lower_bound(s, order, &[])?;
         let roots = self
             .roots
             .iter()
             .map(|&id| lowered.term(s, id))
             .collect::<Result<Vec<_>, _>>()?;
+        super::telemetry::site(site);
         Ok(budget.query(s, &roots)?)
     }
 }
@@ -161,6 +222,253 @@ impl QueryPlan<LiveExpr> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RawInstance {
+    pub binder: BinderId,
+    pub body: ExprId,
+    pub value: ExprId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RawPremise {
+    pub id: PremiseOccurrenceId,
+    pub context: ContextId,
+    pub expression: ExprId,
+    pub instance: Option<RawInstance>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawRole {
+    Violation,
+    Witness(WitnessKind),
+}
+
+#[derive(Debug)]
+pub struct RawGoal {
+    pub from: Origin,
+    pub to: usize,
+    pub goal: Goal,
+    pub label: String,
+    /// Guarded bad condition, or the positive witness condition.
+    pub assertion: ExprId,
+    pub role: RawRole,
+    pub dependencies: Box<[ObligationId]>,
+}
+
+#[derive(Debug)]
+pub struct RawObligation {
+    pub id: ObligationId,
+    pub context: ContextId,
+    pub goal: RawGoal,
+}
+
+#[derive(Debug)]
+pub struct RawQuery {
+    pub id: QueryId,
+    pub context: ContextId,
+    pub premises: Box<[PremiseOccurrenceId]>,
+    pub plan: QueryPlan,
+}
+
+/// All slots are dense and append-only. A portable reference is the source
+/// plus the local index, never the transient arena guard used for API safety.
+#[derive(Debug)]
+pub struct RawObligationPlan {
+    source: SourceId,
+    arena: RawArena,
+    premises: Vec<RawPremise>,
+    obligations: Vec<RawObligation>,
+    queries: Vec<RawQuery>,
+}
+
+impl RawObligationPlan {
+    pub fn new(source: SourceId, arena: RawArena) -> Self {
+        Self {
+            source,
+            arena,
+            premises: Vec::new(),
+            obligations: Vec::new(),
+            queries: Vec::new(),
+        }
+    }
+
+    pub fn source(&self) -> SourceId {
+        self.source
+    }
+    pub fn arena(&self) -> &RawArena {
+        &self.arena
+    }
+    pub fn premises(&self) -> &[RawPremise] {
+        &self.premises
+    }
+    pub fn obligations(&self) -> &[RawObligation] {
+        &self.obligations
+    }
+    pub fn queries(&self) -> &[RawQuery] {
+        &self.queries
+    }
+
+    fn condition(&self, context: ContextId, expr: ExprId) -> Result<(), Error> {
+        if self.arena.expressions().sort(expr)? != RawSort::Bool {
+            return Err(Error::InvalidTerm);
+        }
+        self.arena.visible(context, &[expr], None)
+    }
+
+    pub fn premise(
+        &mut self,
+        context: ContextId,
+        expression: ExprId,
+    ) -> Result<PremiseOccurrenceId, Error> {
+        self.condition(context, expression)?;
+        let id = PremiseOccurrenceId(context.arena, self.premises.len());
+        self.premises.push(RawPremise {
+            id,
+            context,
+            expression,
+            instance: None,
+        });
+        Ok(id)
+    }
+
+    pub fn instance(
+        &mut self,
+        context: ContextId,
+        instance: RawInstance,
+    ) -> Result<PremiseOccurrenceId, Error> {
+        let RawInstance {
+            binder,
+            body,
+            value,
+        } = instance;
+        self.arena.visible(context, &[body], Some(binder))?;
+        self.arena.visible(context, &[value], None)?;
+        let expression = self.arena.instantiate(binder, body, value)?;
+        let id = self.premise(context, expression)?;
+        self.premises[id.index()].instance = Some(instance);
+        Ok(id)
+    }
+
+    fn goal(&self, id: ObligationId, context: ContextId) -> Result<&RawGoal, Error> {
+        let o = self
+            .obligations
+            .get(id.index())
+            .ok_or(Error::InvalidContext)?;
+        if o.id != id || !self.arena.contexts().contains(o.context, context) {
+            return Err(Error::InvalidContext);
+        }
+        Ok(&o.goal)
+    }
+
+    pub fn obligation(&mut self, context: ContextId, goal: RawGoal) -> Result<ObligationId, Error> {
+        self.condition(context, goal.assertion)?;
+        for &dep in &goal.dependencies {
+            self.goal(dep, context)?;
+        }
+        let id = ObligationId(context.arena, self.obligations.len());
+        self.obligations.push(RawObligation { id, context, goal });
+        Ok(id)
+    }
+
+    /// Build the exact fixed/temporary boundary before lowering. Duplicate
+    /// expressions remain distinct occurrences; the same slot cannot be
+    /// selected twice. Every disjunction edge is a raw operation.
+    pub fn query(
+        &mut self,
+        context: ContextId,
+        fixed: &[ExprId],
+        premises: &[PremiseOccurrenceId],
+        purpose: QueryPurpose,
+    ) -> Result<QueryId, Error> {
+        self.arena.visible(context, fixed, None)?;
+        if !premises.is_sorted_by(|a, b| a.index() < b.index()) {
+            return Err(Error::InvalidContext);
+        }
+        let mut assumptions = Vec::with_capacity(premises.len() + 1);
+        for &id in premises {
+            let p = self.premises.get(id.index()).ok_or(Error::InvalidContext)?;
+            if p.id != id || !self.arena.contexts().contains(p.context, context) {
+                return Err(Error::InvalidContext);
+            }
+            assumptions.push(p.expression);
+        }
+        match &purpose {
+            QueryPurpose::Conjunction => (),
+            QueryPurpose::Witness { kind, obligation } => {
+                let goal = self.goal(*obligation, context)?;
+                if goal.role != RawRole::Witness(*kind) {
+                    return Err(Error::InvalidTerm);
+                }
+                assumptions.push(goal.assertion);
+            }
+            QueryPurpose::RejectAny(ids) => {
+                if !ids.is_sorted_by(|a, b| a.index() < b.index()) {
+                    return Err(Error::InvalidContext);
+                }
+                let mut bad = None;
+                for &id in ids {
+                    let goal = self.goal(id, context)?;
+                    if goal.role != RawRole::Violation {
+                        return Err(Error::InvalidTerm);
+                    }
+                    let assertion = goal.assertion;
+                    bad = Some(if let Some(prev) = bad {
+                        self.arena.apply(RawOp::Or, &[prev, assertion])?
+                    } else {
+                        assertion
+                    });
+                }
+                assumptions.push(bad.unwrap_or_else(|| self.arena.boolean(false)));
+            }
+        }
+        let mut plan = QueryPlan::capture(self.arena.expressions(), fixed, &assumptions)?;
+        plan.purpose = purpose;
+        let id = QueryId(context.arena, self.queries.len());
+        self.queries.push(RawQuery {
+            id,
+            context,
+            premises: premises.into(),
+            plan,
+        });
+        Ok(id)
+    }
+
+    /// A shared lowering is deliberately an external, solver-bound value.
+    pub fn lower(&self, s: &mut Terms) -> Result<super::Lowering, Error> {
+        let roots: Vec<_> = self
+            .queries
+            .iter()
+            .flat_map(|q| q.plan.roots().iter().copied())
+            .collect();
+        self.arena.expressions().lower(s, &roots)
+    }
+
+    pub fn solve(
+        &self,
+        id: QueryId,
+        lowered: &super::Lowering,
+        s: &mut Solver,
+        budget: &mut AttemptBudget,
+    ) -> Result<SolveResult, Error> {
+        let q = self
+            .queries
+            .get(id.index())
+            .filter(|q| q.id == id)
+            .ok_or(Error::InvalidContext)?;
+        if !s.assertions().is_empty() {
+            return Err(Error::AmbientAssertions);
+        }
+        lowered.check_arena(self.arena.expressions(), s)?;
+        let roots = q
+            .plan
+            .roots()
+            .iter()
+            .map(|&x| lowered.term(s, x))
+            .collect::<Result<Vec<_>, _>>()?;
+        super::telemetry::raw(self, q, || Ok(budget.query(s, &roots)?))
+    }
+}
+
 #[derive(Debug)]
 pub struct ObligationPlan {
     pub(super) contexts: ContextArena,
@@ -171,7 +479,7 @@ pub struct ObligationPlan {
 impl ObligationPlan {
     /// Retained payload, including spare vector capacity but excluding allocator
     /// metadata. An inherited dependency slice is stored only once.
-    pub(super) fn storage_bytes(&self) -> usize {
+    pub fn storage_bytes(&self) -> usize {
         let mut bytes = self.contexts.storage_bytes()
             + self.obligations.capacity() * size_of::<Obligation>()
             + self.queries.capacity() * size_of::<QueryPlan<LiveExpr>>();

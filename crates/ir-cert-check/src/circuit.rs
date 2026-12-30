@@ -80,7 +80,8 @@ impl<'a> Encoder<'a> {
         if self.clauses.len() >= self.budget.limits.max_cnf_clauses {
             return Err(self.at.exceeded("CNF clause limit"));
         }
-        self.budget.charge(1usize.saturating_add(lits.len()), self.at)?;
+        self.budget
+            .charge(1usize.saturating_add(lits.len()), self.at)?;
         let mut owned = self.budget.reserve(lits.len(), self.at)?;
         owned.extend_from_slice(lits);
         self.budget.push(&mut self.clauses, owned, self.at)?;
@@ -268,6 +269,27 @@ pub fn encode_roots(
     budget: &mut CheckerBudget,
     at: ErrorLocation,
 ) -> Result<CanonicalCnf> {
+    encode(dag, roots, budget, at, true)
+}
+
+/// Symbolic profile: distinct comparison nodes are not conflated. `Ule`
+/// and `Sle` visit their operands in reverse order as negated strict tests.
+pub fn encode_symbolic_roots(
+    dag: &TypedDag<'_>,
+    roots: &[ExprId],
+    budget: &mut CheckerBudget,
+    at: ErrorLocation,
+) -> Result<CanonicalCnf> {
+    encode(dag, roots, budget, at, false)
+}
+
+fn encode(
+    dag: &TypedDag<'_>,
+    roots: &[ExprId],
+    budget: &mut CheckerBudget,
+    at: ErrorLocation,
+    legacy: bool,
+) -> Result<CanonicalCnf> {
     let mut visited = budget.filled(dag.nodes.len(), false, at)?;
     let mut order: Vec<ExprId> = Vec::new();
     let mut stack: Vec<(ExprId, bool)> = Vec::new();
@@ -309,8 +331,12 @@ pub fn encode_roots(
     words.resize_with(dag.nodes.len(), || None);
     let mut decl_vars: Vec<Option<Vec<i32>>> = enc.budget.reserve(dag.declarations.len(), at)?;
     decl_vars.resize_with(dag.declarations.len(), || None);
-    let mut first_decl_node: Vec<Option<u32>> = enc.budget.filled(dag.declarations.len(), None, at)?;
-    let mut canon_id: Vec<u32> = enc.budget.filled(dag.nodes.len(), 0, at)?;
+    let mut first_decl_node: Vec<Option<u32>> =
+        enc.budget
+            .filled(if legacy { dag.declarations.len() } else { 0 }, None, at)?;
+    let mut canon_id: Vec<u32> =
+        enc.budget
+            .filled(if legacy { dag.nodes.len() } else { 0 }, 0, at)?;
     // Share `(signed, canon_lhs, canon_rhs)` comparison literals between `Ult`/`Slt`
     // and desugared `Ule(a,b)`/`Sle(a,b)` (`Not(Ult(b,a))`/`Not(Slt(b,a))`),
     // canonicalizing duplicate `Var` and zero-cost identity nodes (`ZeroExtend(0)`,
@@ -321,52 +347,55 @@ pub fn encode_roots(
         let Some(width) = bit_width(node.sort) else {
             return Err(at.invalid("array expression is not permitted in pure canonical circuit"));
         };
-        enc.budget.charge(1usize.saturating_add(width as usize), at)?;
-        let canon = match node.op {
-            Op::Var(decl_id) => *first_decl_node[decl_id.0 as usize].get_or_insert(id.0),
-            Op::ZeroExtend(0) | Op::SignExtend(0) => canon_id[node.args[0].0 as usize],
-            Op::Extract { high, low: 0 }
-                if bit_width(dag.expr(node.args[0], at)?.sort) == Some(u32::from(high) + 1) =>
-            {
-                canon_id[node.args[0].0 as usize]
-            }
-            Op::Bool(_)
-            | Op::Bits(_)
-            | Op::Not
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Implies
-            | Op::Eq
-            | Op::Ite
-            | Op::BvNot
-            | Op::Neg
-            | Op::BvAnd
-            | Op::BvOr
-            | Op::BvXor
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Udiv
-            | Op::Urem
-            | Op::Sdiv
-            | Op::Srem
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Ult
-            | Op::Ule
-            | Op::Slt
-            | Op::Sle
-            | Op::Concat
-            | Op::Extract { .. }
-            | Op::ZeroExtend(_)
-            | Op::SignExtend(_)
-            | Op::Select
-            | Op::Store
-            | Op::ConstArray => id.0,
-        };
-        canon_id[id.0 as usize] = canon;
+        enc.budget
+            .charge(1usize.saturating_add(width as usize), at)?;
+        if legacy {
+            let canon = match node.op {
+                Op::Var(decl_id) => *first_decl_node[decl_id.0 as usize].get_or_insert(id.0),
+                Op::ZeroExtend(0) | Op::SignExtend(0) => canon_id[node.args[0].0 as usize],
+                Op::Extract { high, low: 0 }
+                    if bit_width(dag.expr(node.args[0], at)?.sort) == Some(u32::from(high) + 1) =>
+                {
+                    canon_id[node.args[0].0 as usize]
+                }
+                Op::Bool(_)
+                | Op::Bits(_)
+                | Op::Not
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::Implies
+                | Op::Eq
+                | Op::Ite
+                | Op::BvNot
+                | Op::Neg
+                | Op::BvAnd
+                | Op::BvOr
+                | Op::BvXor
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Udiv
+                | Op::Urem
+                | Op::Sdiv
+                | Op::Srem
+                | Op::Shl
+                | Op::Lshr
+                | Op::Ashr
+                | Op::Ult
+                | Op::Ule
+                | Op::Slt
+                | Op::Sle
+                | Op::Concat
+                | Op::Extract { .. }
+                | Op::ZeroExtend(_)
+                | Op::SignExtend(_)
+                | Op::Select
+                | Op::Store
+                | Op::ConstArray => id.0,
+            };
+            canon_id[id.0 as usize] = canon;
+        }
         let out: Vec<i32> = match &node.op {
             Op::Bool(v) => {
                 let mut bits = enc.budget.reserve(1, at)?;
@@ -498,48 +527,36 @@ pub fn encode_roots(
                 let b = get_arg(&words, &node.args, 1, at)?;
                 enc.multiply(a, b)?
             }
-            Op::Ult | Op::Slt => {
-                let signed = node.op == Op::Slt;
-                let key = (
-                    signed,
-                    canon_id[node.args[0].0 as usize],
-                    canon_id[node.args[1].0 as usize],
-                );
-                let lit = if let Some(&cached) = cmp_cache.get(&key) {
+            Op::Ult | Op::Slt | Op::Ule | Op::Sle => {
+                let signed = matches!(node.op, Op::Slt | Op::Sle);
+                let reverse = matches!(node.op, Op::Ule | Op::Sle);
+                let (i, j) = if reverse { (1, 0) } else { (0, 1) };
+                let key = legacy.then(|| {
+                    (
+                        signed,
+                        canon_id[node.args[i].0 as usize],
+                        canon_id[node.args[j].0 as usize],
+                    )
+                });
+                let lit = if let Some(&cached) = key.and_then(|key| cmp_cache.get(&key)) {
                     cached
                 } else {
-                    let a = get_arg(&words, &node.args, 0, at)?;
-                    let b = get_arg(&words, &node.args, 1, at)?;
+                    let a = get_arg(&words, &node.args, i, at)?;
+                    let b = get_arg(&words, &node.args, j, at)?;
                     let fresh = enc.less(a, b, signed)?;
-                    let node_bytes = if cmp_cache.len().is_multiple_of(5) { 336 } else { 32 };
-                    enc.budget.account_bytes(node_bytes, at)?;
-                    cmp_cache.insert(key, fresh);
+                    if let Some(key) = key {
+                        let node_bytes = if cmp_cache.len().is_multiple_of(5) {
+                            336
+                        } else {
+                            32
+                        };
+                        enc.budget.account_bytes(node_bytes, at)?;
+                        cmp_cache.insert(key, fresh);
+                    }
                     fresh
                 };
                 let mut bits = enc.budget.reserve(1, at)?;
-                bits.push(lit);
-                bits
-            }
-            Op::Ule | Op::Sle => {
-                let signed = node.op == Op::Sle;
-                let key = (
-                    signed,
-                    canon_id[node.args[1].0 as usize],
-                    canon_id[node.args[0].0 as usize],
-                );
-                let lit = if let Some(&cached) = cmp_cache.get(&key) {
-                    cached
-                } else {
-                    let a = get_arg(&words, &node.args, 0, at)?;
-                    let b = get_arg(&words, &node.args, 1, at)?;
-                    let fresh = enc.less(b, a, signed)?;
-                    let node_bytes = if cmp_cache.len().is_multiple_of(5) { 336 } else { 32 };
-                    enc.budget.account_bytes(node_bytes, at)?;
-                    cmp_cache.insert(key, fresh);
-                    fresh
-                };
-                let mut bits = enc.budget.reserve(1, at)?;
-                bits.push(-lit);
+                bits.push(if reverse { -lit } else { lit });
                 bits
             }
             Op::Shl => {

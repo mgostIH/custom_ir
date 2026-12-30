@@ -17,7 +17,7 @@ use crate::monitor::{Consumption, Point, Reference};
 use crate::theorem_v2::{Artifact, Evidence, Goal, PROFILE, Problem};
 use crate::{CheckerBudget, DeclId, ErrorKind, ExprId, ProofId, Section};
 
-trait Field: Sized {
+pub(super) trait Field: Sized {
     fn put(&self, w: &mut Writer) -> Result<()>;
     fn get(r: &mut Reader<'_>, b: &mut CheckerBudget) -> Result<Self>;
 }
@@ -813,10 +813,7 @@ pub(crate) fn decode_expected(
 }
 fn packet(expected: Option<&[u8]>, bytes: &[u8], b: &mut CheckerBudget) -> Result<Artifact> {
     let at = ErrorLocation::new(Section::Header);
-    if bytes.len() > b.limits.max_certificate_bytes {
-        return Err(at.exceeded("theorem packet size"));
-    }
-    b.charge(bytes.len(), at)?;
+    b.input(bytes.len(), at)?;
     let mut r = Reader {
         remaining: bytes,
         end: bytes.len(),
@@ -840,6 +837,13 @@ fn packet(expected: Option<&[u8]>, bytes: &[u8], b: &mut CheckerBudget) -> Resul
         location: ErrorLocation::new(Section::Statement),
         bounds: Bounds::default(),
     };
+    let problem = read_problem(&mut s, b)?;
+    s.finish()?;
+    r.bounds = s.bounds;
+    read_proof(problem, r, b, false)
+}
+
+pub(super) fn read_problem(s: &mut Reader<'_>, b: &mut CheckerBudget) -> Result<Problem> {
     let declarations = s.section(
         Section::Declarations,
         b.limits.max_declarations,
@@ -854,16 +858,20 @@ fn packet(expected: Option<&[u8]>, bytes: &[u8], b: &mut CheckerBudget) -> Resul
         Reader::expression,
     )?;
     s.bounds.expressions = expressions.len();
-    let subjects = Vec::get(&mut s, b)?;
-    let goal = Goal::get(&mut s, b)?;
-    s.finish()?;
-    r.bounds = s.bounds;
-    let problem = Problem {
+    Ok(Problem {
         declarations,
         expressions,
-        subjects,
-        goal,
-    };
+        subjects: Vec::get(s, b)?,
+        goal: Goal::get(s, b)?,
+    })
+}
+
+pub(super) fn read_proof(
+    problem: Problem,
+    mut r: Reader<'_>,
+    b: &mut CheckerBudget,
+    symbolic: bool,
+) -> Result<Artifact> {
     let n = r.count(3)?;
     if n > b.limits.max_expressions - r.bounds.expressions
         || n > u32::MAX as usize - r.bounds.expressions
@@ -877,7 +885,12 @@ fn packet(expected: Option<&[u8]>, bytes: &[u8], b: &mut CheckerBudget) -> Resul
     }
     let contexts = r.section(Section::Contexts, b.limits.max_contexts, b, Reader::context)?;
     r.bounds.contexts = contexts.len();
-    let proofs = r.section(Section::Proofs, b.limits.max_proofs, b, Reader::step)?;
+    let step = if symbolic {
+        Reader::symbolic_step
+    } else {
+        Reader::finite_step
+    };
+    let proofs = r.section(Section::Proofs, b.limits.max_proofs, b, step)?;
     r.bounds.proofs = proofs.len();
     r.location = ErrorLocation::new(Section::Statement);
     let inductions = Vec::get(&mut r, b)?;

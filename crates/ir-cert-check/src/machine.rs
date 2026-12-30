@@ -257,54 +257,6 @@ pub struct InstructionDerivation {
     pub access: Vec<ExprId>,
 }
 
-pub(crate) fn mask(w: u16) -> u128 {
-    u128::MAX >> (128 - w)
-}
-fn signed(x: u128, w: u16) -> i128 {
-    ((x << (128 - w)) as i128) >> (128 - w)
-}
-
-pub(crate) fn concrete(op: u8, w: u16, a: u128, b: u128) -> Option<u128> {
-    let n = b.min(128) as u32;
-    let value = match op {
-        9 => u128::from(a == b),
-        11 => !a,
-        12 => a.wrapping_neg(),
-        13 => a & b,
-        14 => a | b,
-        15 => a ^ b,
-        16 => a.wrapping_add(b),
-        17 => a.wrapping_sub(b),
-        18 => a.wrapping_mul(b),
-        19 => a.checked_div(b).unwrap_or(u128::MAX),
-        20 => a.checked_rem(b).unwrap_or(a),
-        21 => {
-            let x = signed(a, w);
-            if b == 0 {
-                if x < 0 { 1 } else { u128::MAX }
-            } else {
-                x.wrapping_div(signed(b, w)) as u128
-            }
-        }
-        22 => {
-            if b == 0 {
-                a
-            } else {
-                signed(a, w).wrapping_rem(signed(b, w)) as u128
-            }
-        }
-        23 => a.checked_shl(n).unwrap_or(0),
-        24 => a.checked_shr(n).unwrap_or(0),
-        25 => (signed(a, w) >> n.min(127)) as u128,
-        26 => u128::from(a < b),
-        27 => u128::from(a <= b),
-        28 => u128::from(signed(a, w) < signed(b, w)),
-        29 => u128::from(signed(a, w) <= signed(b, w)),
-        _ => return None,
-    };
-    Some(value & mask(w))
-}
-
 pub(crate) fn word_tag(op: &Op) -> Option<u8> {
     use Op::*;
     match op {
@@ -374,7 +326,7 @@ impl Kernel<'_> {
             }
         }
     }
-    fn pure(&self, op: Operation, args: &[ExprId], results: &[ExprId]) -> Result<bool> {
+    fn pure(&mut self, op: Operation, args: &[ExprId], results: &[ExprId]) -> Result<bool> {
         use Operation::*;
         let Some(&out) = results.first() else {
             return Ok(false);
@@ -393,7 +345,7 @@ impl Kernel<'_> {
         if matches!(op, AddCarry | SubBorrow) {
             if args.len() != 3
                 || results.len() != 3
-                || w > 128
+                || (!self.symbolic && w > 128)
                 || width(0)? != w
                 || width(1)? != w
                 || width(2)? != 1
@@ -401,22 +353,10 @@ impl Kernel<'_> {
                 return Ok(false);
             }
             let (a, b, c) = (val(0)?, val(1)?, val(2)?);
-            let sub = op == SubBorrow;
-            let (v, carry) = if sub {
-                (
-                    a.wrapping_sub(b).wrapping_sub(c) & mask(w),
-                    a < b || (a == b && c != 0),
-                )
-            } else {
-                let m = mask(w) - a;
-                (
-                    a.wrapping_add(b).wrapping_add(c) & mask(w),
-                    b > m || (b == m && c != 0),
-                )
-            };
-            let overflow = ((a ^ (if sub { !b } else { b })) & (1 << (w - 1)) == 0)
-                && ((a ^ v) >> (w - 1) != 0);
-            return Ok(self.literal(out)? == v
+            let bytes = self.budget.filled(a.little_endian().len(), 0, self.at)?;
+            let (v, carry, overflow) =
+                crate::scalar::add(a, b, c.little_endian() == [1], op == SubBorrow, bytes)?;
+            return Ok(self.literal(out)? == &v
                 && self.number(results[1], 1)? == u64::from(carry)
                 && self.number(results[2], 1)? == u64::from(overflow));
         }
@@ -480,24 +420,18 @@ impl Kernel<'_> {
                     | Store(_) | ReadReg(_) | WriteReg(_) | Trap(_) => false,
                 });
         }
-        if n > 128 || w > 128 {
+        if !self.symbolic && (n > 128 || w > 128) {
             return Err(self.at.invalid("unsupported concrete width"));
         }
         let a = val(0)?;
-        let v = match op {
-            Word(30) => (a << width(1)?) | val(1)?,
-            Word(code) => concrete(code, n, a, if args.len() == 1 { 0 } else { val(1)? })
-                .ok_or_else(|| self.at.invalid("unsupported word operation"))?,
-            PopCount => u128::from(a.count_ones()),
-            NotEqual => u128::from(a != val(1)?),
-            Extract(lo) => a >> lo,
-            Truncate | ZeroExtend => a,
-            SignExtend => signed(a, n) as u128,
-            Select => val(if a == 1 { 1 } else { 2 })?,
-            Constant(_) | AddCarry | SubBorrow | Load(_) | Store(_) | ReadReg(_) | WriteReg(_)
-            | Trap(_) => return Ok(false),
-        };
-        Ok(self.literal(out)? == v & mask(w))
+        if op == Select {
+            let selected = val(if a.little_endian() == [1] { 1 } else { 2 })?;
+            self.budget
+                .charge(selected.little_endian().len(), self.at)?;
+            return Ok(self.literal(out)? == selected);
+        }
+        let b = if args.len() > 1 { val(1)? } else { a };
+        Ok(self.literal(out)? == &crate::scalar::compute(op, w, a, b, self.budget, self.at)?)
     }
 
     pub(crate) fn bind(&mut self, env: &mut Environment, b: Binding, x: ExprId) -> Result<()> {
@@ -560,13 +494,15 @@ impl Kernel<'_> {
                     let base = self.number(*address, width)?;
                     let bytes = usize::from(access.width / 8);
                     if bytes == 0
-                        || bytes > 16
+                        || (!self.symbolic && bytes > 16)
                         || !access.width.is_multiple_of(8)
                         || self.width(*x)? != access.width
                         || step.access.len() != bytes
                         || !access.align.is_power_of_two()
                         || !base.is_multiple_of(u64::from(access.align))
-                        || u128::from(base) + (bytes - 1) as u128 > mask(width)
+                        || base
+                            .checked_add((bytes - 1) as u64)
+                            .is_none_or(|end| end > u64::MAX >> (64 - width))
                     {
                         return Err(self
                             .at
@@ -591,7 +527,8 @@ impl Kernel<'_> {
                         if !(if bytes == 1 {
                             self.same(byte, *x)?
                         } else {
-                            self.literal(byte)? == (self.literal(*x)? >> (8 * index)) & 255
+                            self.literal(byte)?.little_endian()[0]
+                                == self.literal(*x)?.little_endian()[index]
                         }) {
                             return Err(self.at.invalid("wrong byte lane"));
                         }

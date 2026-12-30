@@ -6,14 +6,16 @@
 
 use super::{
     Annotation, Arm, AttemptBudget, Boundary, Clauses, ContextArena, ContextId, Cut, Diagnostic,
-    Error, Goal, Layout, LiveExpr, Obligation, ObligationId, ObligationPlan, Origin, Peaks, PhaseGraph,
-    Progress, QueryPlan, QueryPurpose, Segment, Universal, WitnessKind, Work,
+    Error, Goal, Layout, LiveExpr, Obligation, ObligationId, ObligationPlan, Origin, Peaks,
+    PhaseGraph, PremiseOccurrenceId, Progress, QueryAttempt, QueryKind, QueryPlan, QueryPurpose,
+    QuerySite, Segment, Universal, WitnessKind, Work,
     diagnostic::Failure,
     expr::fresh_arena,
     logic::{self, Candidate, DomainQuery, instances},
     measure,
     memory::Permission,
     segment::{Check, boolean},
+    telemetry,
 };
 use sat_smt::{Model, Reason, SolveResult, Solver, Term, Terms, UnsatCert};
 use std::sync::Arc;
@@ -155,6 +157,13 @@ impl QueryBudget {
     }
 
     pub(crate) fn check(self, s: &mut Solver, assumptions: &[Term]) -> SolveResult {
+        telemetry::observe(s, assumptions.len(), |s| {
+            Ok(self.check_inner(s, assumptions))
+        })
+        .expect("solver-lifetime checks do not use attempt reservations")
+    }
+
+    fn check_inner(self, s: &mut Solver, assumptions: &[Term]) -> SolveResult {
         if super::budget::terms_over_limit(s) {
             return SolveResult::Unknown(Reason::TermLimit);
         }
@@ -226,10 +235,12 @@ impl Segment {
         budget: QueryBudget,
     ) -> Result<Discharge, Reason> {
         let bad = self.violation(s);
+        telemetry::kind(QueryKind::RejectAny);
         if budget.query(s, &[self.domain, hypothesis, bad])?.is_some() {
             return Ok(Discharge::Refuted);
         }
         // Image avoidance (when requested) is a witness constraint only.
+        telemetry::kind(QueryKind::Witness);
         if budget
             .query(s, &[self.domain, hypothesis, witness])?
             .is_none()
@@ -266,6 +277,8 @@ struct Detail {
 
 struct Miter {
     from: Origin,
+    first_goal: usize,
+    premises: std::ops::Range<usize>,
     segment: Segment,
     details: Vec<Detail>,
 }
@@ -342,6 +355,17 @@ impl Miter {
             let any = s.or(&lanes);
             let bad = s.and2(reach, any);
             logic::validate(s, &[bad], None)?;
+            telemetry::site(|| QuerySite {
+                kind: QueryKind::Refinement,
+                attempt: QueryAttempt::ExactLane,
+                from: Some(self.from),
+                obligations: Box::new([ObligationId(
+                    detail.ground.context.arena,
+                    self.first_goal + slot,
+                )]),
+                goals: Box::new([(detail.failure.to, detail.failure.goal)]),
+                ..QuerySite::default()
+            });
             if let Some(witness) = options.query(s, &[domain, premise, bad])? {
                 // A different valuation can fail an earlier lane. Diagnose
                 // that byte with its own model, never the fast countermodel.
@@ -358,6 +382,17 @@ impl Miter {
             if s.bool_value(suffix) == Some(false) {
                 return Ok(None);
             }
+            telemetry::site(|| QuerySite {
+                kind: QueryKind::Refinement,
+                attempt: QueryAttempt::Suffix,
+                from: Some(self.from),
+                obligations: self.details[start..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| ObligationId(d.ground.context.arena, self.first_goal + start + i))
+                    .collect(),
+                ..QuerySite::default()
+            });
             let Some(next) = options.query(s, &[domain, premise, suffix])? else {
                 return Ok(None);
             };
@@ -439,6 +474,11 @@ impl Options<'_, '_> {
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
             let earlier = s.or(&violations[lo..mid]);
+            telemetry::site(|| QuerySite {
+                kind: QueryKind::Refinement,
+                attempt: QueryAttempt::Diagnostic,
+                ..QuerySite::default()
+            });
             if let Some(prior) = self.query(s, &[domain, premise, earlier])? {
                 model = prior;
                 hi = mid - 1;
@@ -631,6 +671,16 @@ impl<const N: usize> PhaseGraph<N> {
                 };
                 queries.push(QueryPlan::live(s, roots, purpose));
                 s.reset_engine();
+                telemetry::site(|| QuerySite {
+                    kind: match query {
+                        DomainQuery::Inhabited => QueryKind::Witness,
+                        DomainQuery::CoversRequested => QueryKind::Coverage,
+                    },
+                    from: Some(Origin::Entry),
+                    goals: Box::new([(0, Goal::Coverage(0))]),
+                    obligations: queries.last().expect("domain query").obligations().into(),
+                    ..QuerySite::default()
+                });
                 options.query(s, roots)
             })?;
             let missing = s.not(proposed);
@@ -657,6 +707,7 @@ impl<const N: usize> PhaseGraph<N> {
             self.phases.iter().enumerate().filter_map(|(i, phase)| {
                 (phase.boundary == Boundary::Cut).then_some(Origin::Cut(i))
             });
+        let mut next_premise = 0;
         for from in std::iter::once(Origin::Entry).chain(cuts) {
             let root = match from {
                 Origin::Entry => 0,
@@ -679,6 +730,8 @@ impl<const N: usize> PhaseGraph<N> {
             boolean(s, source.predicate)?;
             clauses.validate(s, None)?;
             let mut premise = source.predicate;
+            let first_premise = next_premise;
+            next_premise += 1 + clauses.facts.len();
             for (_, fact) in clauses.facts {
                 premise = s.and2(premise, fact);
             }
@@ -720,6 +773,8 @@ impl<const N: usize> PhaseGraph<N> {
             let first_goal = obligations.len();
             let mut miter = Miter {
                 from,
+                first_goal,
+                premises: first_premise..next_premise,
                 segment: Segment::new(domain),
                 details: Vec::new(),
             };
@@ -840,7 +895,9 @@ impl<const N: usize> PhaseGraph<N> {
                     for (goal, bad, check) in arm.violations {
                         let (label, span) = match check {
                             Check::Named(label) => (label, None),
-                            Check::Permission(p) => (p.label(), (p.bytes > 1).then_some((reach, p))),
+                            Check::Permission(p) => {
+                                (p.label(), (p.bytes > 1).then_some((reach, p)))
+                            }
                         };
                         let bad = s.and2(reach, bad);
                         miter.reject(edge.target, goal, label, bad, &next).span = span;
@@ -890,12 +947,38 @@ impl<const N: usize> PhaseGraph<N> {
             // First try all fast slots. Only a spurious span refutation can
             // require a second pass, over the final mixed miter in full.
             s.reset_engine();
+            let mut retry = 0;
             let (roots, cert) = loop {
                 let bad = miter.segment.violation(s);
                 if exact {
                     logic::validate(s, &[domain, premise, bad, witness], None)?;
                 }
                 let roots = [domain, premise, bad];
+                telemetry::site(|| QuerySite {
+                    kind: QueryKind::RejectAny,
+                    attempt: if retry != 0 {
+                        QueryAttempt::Retry(retry)
+                    } else if miter.details.iter().any(|d| d.span.is_some()) {
+                        QueryAttempt::FastSpan
+                    } else {
+                        QueryAttempt::Initial
+                    },
+                    from: Some(from),
+                    goals: miter
+                        .details
+                        .iter()
+                        .map(|d| (d.failure.to, d.failure.goal))
+                        .collect(),
+                    obligations: (0..miter.details.len())
+                        .map(|i| ObligationId(arena, first_goal + i))
+                        .collect(),
+                    premises: miter
+                        .premises
+                        .clone()
+                        .map(|i| PremiseOccurrenceId(arena, i))
+                        .collect(),
+                    ..QuerySite::default()
+                });
                 let model = match options.check(s, &roots)? {
                     SolveResult::Unknown(reason) => return Err(Error::Solver(reason)),
                     SolveResult::Unsat(cert) => break (roots, cert),
@@ -906,6 +989,7 @@ impl<const N: usize> PhaseGraph<N> {
                     SolveResult::Sat(model) => model,
                 };
                 let Some((i, model)) = miter.refutation(s, &mut options, premise, model)? else {
+                    retry += 1;
                     continue;
                 };
                 let Detail {
@@ -953,6 +1037,17 @@ impl<const N: usize> PhaseGraph<N> {
                     QueryPurpose::Witness { kind, obligation },
                 ));
                 s.reset_engine();
+                telemetry::site(|| QuerySite {
+                    kind: QueryKind::Witness,
+                    from: Some(from),
+                    obligations: Box::new([obligation]),
+                    premises: miter
+                        .premises
+                        .clone()
+                        .map(|i| PremiseOccurrenceId(arena, i))
+                        .collect(),
+                    ..QuerySite::default()
+                });
                 if options.query(s, &roots)?.is_none() {
                     return Err(Error::EmptyDomain(from));
                 }

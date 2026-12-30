@@ -42,6 +42,7 @@ pub fn counterexample(
     let bad = s.not(assertion);
     charge_nodes(s, budget, before)?;
     let before = s.len();
+    super::telemetry::kind(super::QueryKind::W6Structure);
     let result = budget.query(s, &[bad]);
     charge_nodes(s, budget, before)?;
     match result? {

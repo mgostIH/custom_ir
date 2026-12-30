@@ -251,6 +251,14 @@ impl AttemptBudget {
         s: &mut Solver,
         roots: &[sat_smt::Term],
     ) -> Result<SolveResult, Exhaustion> {
+        super::telemetry::observe(s, roots.len(), |s| self.query_inner(s, roots))
+    }
+
+    fn query_inner(
+        &mut self,
+        s: &mut Solver,
+        roots: &[sat_smt::Term],
+    ) -> Result<SolveResult, Exhaustion> {
         self.reserve(
             Work {
                 checker_work: 1,

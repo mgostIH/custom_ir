@@ -57,10 +57,11 @@ pub(crate) fn check_targets(
     roots: [Option<u32>; 2],
     scratch: &mut [bool],
     statement_bytes: usize,
+    namespaces: Option<&[u32]>,
 ) -> Result<()> {
     let key = |i: usize| {
         let o = &subjects[i].original;
-        (o.context, o.pc)
+        (namespaces.map_or(0, |ids| ids[i]), o.context, o.pc)
     };
     let mut targets = Vec::new();
     for root in roots.into_iter().flatten() {
@@ -77,6 +78,9 @@ pub(crate) fn check_targets(
                 continue;
             }
             if i != root {
+                if key(i).0 != key(root).0 {
+                    return Err(k.at.invalid("call crosses executable namespaces"));
+                }
                 aliases_root |= key(i) == key(root);
                 k.budget.push(&mut targets, i, k.at)?;
             }
@@ -91,7 +95,9 @@ pub(crate) fn check_targets(
                 }
             }
         }
-        if aliases_root {
+        // Unlike finite v2's independently pinned roots, every v3 subject
+        // is an entry in an explicitly named executable namespace.
+        if aliases_root || namespaces.is_some() {
             k.budget.push(&mut targets, root, k.at)?;
         }
     }
@@ -108,6 +114,14 @@ pub(crate) fn check_targets(
     k.budget.charge(statement_bytes, k.at)?;
     for pair in targets.windows(2) {
         let (a, b) = (pair[0], pair[1]);
+        if namespaces.is_some()
+            && key(a).0 == key(b).0
+            && subjects[a].original.image != subjects[b].original.image
+        {
+            return Err(k
+                .at
+                .invalid("inconsistent image within executable namespace"));
+        }
         if key(a) == key(b) && !subjects[a].original.same_body(&subjects[b].original, k)? {
             return Err(k
                 .at

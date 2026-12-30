@@ -162,6 +162,7 @@ fn inhabited(s: &mut Solver, premises: &[Term], attempt: &mut AttemptBudget) -> 
     if premises.is_empty() {
         return Ok(());
     }
+    super::telemetry::kind(super::QueryKind::Witness);
     match attempt.query(s, premises)? {
         SolveResult::Sat(_) => Ok(()),
         SolveResult::Unsat(_) => Err(Error::EmptyDomain(Origin::Entry)),
@@ -170,6 +171,7 @@ fn inhabited(s: &mut Solver, premises: &[Term], attempt: &mut AttemptBudget) -> 
 }
 
 fn refute(s: &mut Solver, roots: &[Term], attempt: &mut AttemptBudget) -> Result<UnsatCert, Error> {
+    super::telemetry::kind(super::QueryKind::Lemma);
     match attempt.query(s, roots)? {
         SolveResult::Unsat(proof) => Ok(proof),
         SolveResult::Sat(_) => Err(Error::Refuted {
@@ -180,7 +182,11 @@ fn refute(s: &mut Solver, roots: &[Term], attempt: &mut AttemptBudget) -> Result
     }
 }
 
-pub(super) fn lemma_retained_bytes(parameters: usize, premises: usize, dependencies: usize) -> usize {
+pub(super) fn lemma_retained_bytes(
+    parameters: usize,
+    premises: usize,
+    dependencies: usize,
+) -> usize {
     size_of::<CheckedTermLemma>()
         + parameters * size_of::<TypedParameter>()
         + premises * size_of::<ExprId>()

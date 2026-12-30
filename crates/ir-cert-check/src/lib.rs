@@ -15,10 +15,14 @@ pub mod induction;
 pub mod judgment;
 pub mod lrat;
 pub mod machine;
-pub mod monitor;
 pub mod modular;
+pub mod monitor;
+mod scalar;
+mod sha256;
+pub mod slr1;
 pub mod syntax;
 pub mod theorem_v2;
+pub mod theorem_v3;
 pub mod wire;
 
 pub use budget::{CheckerBudget, CheckerLimits};

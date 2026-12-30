@@ -918,9 +918,11 @@ pub fn check(
         ..Work::default()
     })?;
     let mut s = Solver::new();
+    let _subject = super::telemetry::subject(|| super::SourceId::new(program, 0));
     let mut run = Check::new(&mut s, program, spec)?;
     budget.reserve_nodes(s.len(), s.len())?;
     if run.domain != s.tt() {
+        super::telemetry::kind(super::QueryKind::Witness);
         match budget.query(&mut s, &[run.domain])? {
             SolveResult::Sat(_) => {}
             SolveResult::Unsat(_) => return Err(Error::EmptyDomain(Origin::Entry)),
@@ -936,6 +938,15 @@ pub fn check(
         .fold(s.tt(), |acc, &(_, goal)| s.and2(acc, goal));
     let bad = s.not(valid);
     budget.reserve_nodes(s.len(), s.len() - before)?;
+    super::telemetry::site(|| super::QuerySite {
+        kind: super::QueryKind::W6Sequence,
+        from: Some(Origin::Entry),
+        label: Some(format!("{spec:?}")),
+        obligations: (0..run.goals.len())
+            .map(|i| super::ObligationId(0, i))
+            .collect(),
+        ..super::QuerySite::default()
+    });
     match budget.query(&mut s, &[bad])? {
         SolveResult::Unknown(reason) => Err(reason.into()),
         SolveResult::Unsat(proof) => Ok(Outcome::Proved(CheckedSequence {

@@ -303,10 +303,16 @@ impl Kernel<'_> {
             return Err(self.at.invalid("incompatible ranks"));
         }
         if proof == Evidence::Direct {
+            self.budget
+                .charge(usize::from(self.width(lower)?).div_ceil(8), self.at)?;
             if b.major < a.major
                 || (a.major == b.major
                     && ((self.same(lower, a.measure)? && b.minor < a.minor)
-                        || (self.literal(lower)? < self.literal(a.measure)?)))
+                        || self.literal(lower)?.little_endian().iter().rev().lt(self
+                            .literal(a.measure)?
+                            .little_endian()
+                            .iter()
+                            .rev())))
             {
                 return Ok(());
             }
@@ -454,7 +460,8 @@ fn entry(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
     }
     if let Some(domain) = p.domain {
         k.input(domain)?;
-        if k.expr(domain)?.sort != Sort::Bool || k.evaluate(domain, &d.seed)? != 1 {
+        if k.expr(domain)?.sort != Sort::Bool || k.evaluate(domain, &d.seed)?.little_endian() != [1]
+        {
             return Err(k.at.invalid("uninhabited entry contract"));
         }
     } else if !d.seed.is_empty() {
