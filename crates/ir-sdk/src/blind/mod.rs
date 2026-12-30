@@ -2,6 +2,7 @@
 
 pub mod arms_abc;
 pub mod driver;
+pub mod engine_hook;
 pub mod manifest;
 pub mod spec;
 
@@ -14,6 +15,7 @@ pub use driver::{
     BlindEngineHook, BlindHookContext, BlindHookOutcome, BlindHookResult, run_blind_equiv,
     run_blind_equiv_with_hook,
 };
+pub use engine_hook::AdvancedEngineHook;
 pub use manifest::{ARM_MANIFESTS, ArmManifest, PAIRED_EDGES, SharingMode, arm_manifest};
 pub use spec::{
     BlindArm, BlindCliArgs, BlindMetrics, BlindMilestone, BlindOutcome, BlindSpecError,

@@ -1362,7 +1362,7 @@ sys.exit(0)
             chunk = real_read(fd, n)
             if fd == state["stderr_fd"] and chunk == b"":
                 state["stderr_eof_seen"] = True
-                clock["now"] = 10.5
+                clock["now"] = 15.5
             return chunk
 
         def counting_waitid(*args, **kwargs):
@@ -1377,7 +1377,7 @@ sys.exit(0)
         ):
             with self.assertRaises(subprocess.TimeoutExpired):
                 verify_mod._run_checker_bounded(
-                    ok_checker, cert, timeout_s=0.2, max_stderr_bytes=1024
+                    ok_checker, cert, timeout_s=5.0, max_stderr_bytes=1024
                 )
         self.assertTrue(state["stderr_eof_seen"])
         self.assertEqual(state["waitid_calls"], 0)
@@ -1390,7 +1390,7 @@ sys.exit(0)
             res = real_waitid(*args, **kwargs)
             if res is not None:
                 state_b["waitid_calls"] += 1
-                clock_b["now"] = 10.5
+                clock_b["now"] = 15.5
             return res
 
         with (
@@ -1399,7 +1399,7 @@ sys.exit(0)
         ):
             with self.assertRaises(subprocess.TimeoutExpired):
                 verify_mod._run_checker_bounded(
-                    ok_checker, cert, timeout_s=0.2, max_stderr_bytes=1024
+                    ok_checker, cert, timeout_s=5.0, max_stderr_bytes=1024
                 )
         self.assertEqual(state_b["waitid_calls"], 1)
 

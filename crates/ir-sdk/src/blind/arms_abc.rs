@@ -185,7 +185,7 @@ fn map_compare_unknown(kind: &str) -> IncompleteReason {
     }
 }
 
-fn make_witness(
+pub(crate) fn make_witness(
     spec: &BlindTaskSpec,
     input: &[u8],
     replay: &IoReplay,
@@ -227,7 +227,7 @@ fn make_witness(
     })
 }
 
-fn with_contract<R>(
+pub(crate) fn with_contract<R>(
     domain: DisjointIoDomain,
     ranges: [&[(u64, Vec<u8>)]; 2],
     f: impl FnOnce(&Contract<'_>) -> R,
@@ -665,7 +665,7 @@ pub(crate) enum ReplayCheck {
     Inconclusive,
 }
 
-fn is_replay_budget_error(msg: &str) -> bool {
+pub(crate) fn is_replay_budget_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("execution fuel exhausted")
         || lower.contains("step limit")

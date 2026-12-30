@@ -1183,8 +1183,8 @@ fn run_continuation_step(
                     if !compile_failed && !terminal_failure_recorded {
                         state.metrics.failed_attempts =
                             state.metrics.failed_attempts.saturating_add(1);
-                        terminal_failure_recorded = true;
                     }
+                    terminal_failure_recorded = true;
                     exhausted = true;
                 }
             }
@@ -1234,8 +1234,8 @@ fn run_continuation_step(
                     if !suffix_failed && !terminal_failure_recorded {
                         state.metrics.failed_attempts =
                             state.metrics.failed_attempts.saturating_add(1);
-                        terminal_failure_recorded = true;
                     }
+                    terminal_failure_recorded = true;
                     exhausted = true;
                     break;
                 }

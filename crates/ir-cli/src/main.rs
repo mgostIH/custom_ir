@@ -1,4 +1,5 @@
 //! Installed launcher. Domain work and admission live in ir-sdk and its owners.
+mod launch_blind;
 mod launch_index;
 mod launch_pseudo;
 mod self_test;
@@ -16,6 +17,7 @@ Commands:
   index         Build or query an image index
   trace-audit   Check a trace against its image index
   pseudo        Render pseudocode
+  blind-equiv   Compare stripped ELF64 subjects across evaluation arms
   self-test     Check installed proof and runtime capabilities
   help [CMD]    Show command help
   -V, --version Show format versions
@@ -27,6 +29,7 @@ fn help(command: Option<&OsStr>) -> ExitCode {
             Some("index") => launch_index::help_index(),
             Some("trace-audit") => launch_index::help_trace_audit(),
             Some("pseudo") => launch_pseudo::help_pseudo(),
+            Some("blind-equiv") => launch_blind::help_blind(),
             Some("self-test") => self_test::HELP,
             Some("help") => USAGE,
             _ => return unknown(cmd),
@@ -58,6 +61,7 @@ fn main() -> ExitCode {
         Some("index") => launch_index::run_index(tail),
         Some("trace-audit") => launch_index::run_trace_audit(tail),
         Some("pseudo") => launch_pseudo::run_pseudo(tail),
+        Some("blind-equiv") => launch_blind::run_blind(tail),
         Some("self-test") => self_test::run(tail),
         _ => unknown(cmd),
     }
