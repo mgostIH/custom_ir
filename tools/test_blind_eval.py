@@ -486,25 +486,31 @@ int main(int argc, char **argv) {
 
                 return ArmDriver(probe, _decode, base_args=("blind-equiv",))
 
+            from unittest import mock
+            from tools.blind_eval import runner as runner_mod
             from tools.blind_harness.schema import ResourceMetrics
 
+            work_builder_calls: list[int] = []
             work_zero = run_blind_eval(
                 corpus, CUSTOM_IR_BIN, root / "caches_w0", arms=(Arm.B,),
                 driver=_budget_driver(0.0, ct.task.max_work_units),
                 checker_bin=checker,
-                expected_problem_builder=lambda _p, _b: self.fail("builder ran with remaining_work=0"),
+                expected_problem_builder=lambda _p, _b: (work_builder_calls.append(1) or b"unexpected"),
             )
+            self.assertEqual(work_builder_calls, [])
             rec_w0, = work_zero.records_by_arm["B"]
             self.assertEqual(rec_w0.outcome, OutcomeKind.REJECTED)
             self.assertEqual(rec_w0.rejection_reason, "resource_budget_exceeded")
             self.assertEqual(rec_w0.metrics.checker_work, len(cert))
 
+            wall_builder_calls: list[int] = []
             wall_zero = run_blind_eval(
                 corpus, CUSTOM_IR_BIN, root / "caches_t0", arms=(Arm.B,),
                 driver=_budget_driver(ct.task.max_wall_seconds, 0),
                 checker_bin=checker,
-                expected_problem_builder=lambda _p, _b: self.fail("builder ran with remaining_wall=0"),
+                expected_problem_builder=lambda _p, _b: (wall_builder_calls.append(1) or b"unexpected"),
             )
+            self.assertEqual(wall_builder_calls, [])
             rec_t0, = wall_zero.records_by_arm["B"]
             self.assertEqual(rec_t0.outcome, OutcomeKind.REJECTED)
             self.assertEqual(rec_t0.rejection_reason, "resource_budget_exceeded")
@@ -513,14 +519,32 @@ int main(int argc, char **argv) {
             slow_checker = root / "slow_checker.py"
             slow_checker.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
             slow_checker.chmod(0o700)
-            t_start = time.monotonic()
-            wall_short = run_blind_eval(
-                corpus, CUSTOM_IR_BIN, root / "caches_tshort", arms=(Arm.B,),
-                driver=_budget_driver(ct.task.max_wall_seconds - 0.25, 0),
-                checker_bin=slow_checker,
-                expected_problem_builder=expected_builder,
-            )
-            self.assertLess(time.monotonic() - t_start, 2.5)
+            real_factory = runner_mod.make_standalone_verifier
+            captured: dict[str, float] = {}
+
+            def _timing_factory(*args, **kwargs):
+                captured["timeout_s"] = kwargs["timeout_s"]
+                fn = real_factory(*args, **kwargs)
+
+                def _timed(paths, b, c):
+                    t0 = time.monotonic()
+                    try:
+                        return fn(paths, b, c)
+                    finally:
+                        captured["checker_elapsed"] = time.monotonic() - t0
+
+                return _timed
+
+            with mock.patch.object(runner_mod, "make_standalone_verifier", side_effect=_timing_factory):
+                wall_short = run_blind_eval(
+                    corpus, CUSTOM_IR_BIN, root / "caches_tshort", arms=(Arm.B,),
+                    driver=_budget_driver(ct.task.max_wall_seconds - 0.25, 0),
+                    checker_bin=slow_checker,
+                    expected_problem_builder=expected_builder,
+                )
+            self.assertGreater(captured["timeout_s"], 0.0)
+            self.assertLessEqual(captured["timeout_s"], 0.25)
+            self.assertLess(captured["checker_elapsed"], 1.0)
             rec_ts, = wall_short.records_by_arm["B"]
             self.assertEqual(rec_ts.outcome, OutcomeKind.REJECTED)
             self.assertEqual(rec_ts.rejection_reason, "resource_budget_exceeded")

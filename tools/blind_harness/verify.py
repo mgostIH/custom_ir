@@ -222,7 +222,6 @@ def _read_certificate_from_cache(cache_dir: Path, raw_name: Any, *, max_cert_byt
         cache_fd = os.open(cache_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except (OSError, ValueError) as exc:
         raise SchemaError(f"invalid cache_dir for certificate loading: {exc}") from exc
-    owned = False
     try:
         try:
             cert_fd = os.open(
@@ -244,8 +243,7 @@ def _read_certificate_from_cache(cache_dir: Path, raw_name: Any, *, max_cert_byt
                 raise SchemaError(f"failed to read regular certificate_path {name!r}: not a regular file")
             if st.st_nlink != 1:
                 raise SchemaError(f"refusing hardlinked certificate_path: {name!r}")
-            with os.fdopen(cert_fd, "rb") as stream:
-                owned = True
+            with os.fdopen(cert_fd, "rb", closefd=False) as stream:
                 raw = stream.read(max_cert_bytes + 1)
             if len(raw) > max_cert_bytes:
                 raise SchemaError(f"certificate_path {name!r} exceeds {max_cert_bytes} byte limit")
@@ -253,8 +251,7 @@ def _read_certificate_from_cache(cache_dir: Path, raw_name: Any, *, max_cert_byt
         except OSError as exc:
             raise SchemaError(f"failed to read regular certificate_path {name!r}: {exc}") from exc
         finally:
-            if not owned:
-                os.close(cert_fd)
+            os.close(cert_fd)
     finally:
         os.close(cache_fd)
 
@@ -528,10 +525,13 @@ def _run_checker_bounded(
     *,
     timeout_s: float,
     max_stderr_bytes: int,
+    deadline: float | None = None,
 ) -> tuple[int, bytes, bool, BaseException | None]:
     """Run `[checker_abs, 'lifted']` with bounded stderr, clean env, and process-group kill."""
     cmd = [str(checker_abs), "lifted"]
-    deadline = time.monotonic() + timeout_s
+    eff_deadline = time.monotonic() + timeout_s if deadline is None else deadline
+    if eff_deadline - time.monotonic() <= 0:
+        raise subprocess.TimeoutExpired(cmd, timeout_s)
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -575,7 +575,7 @@ def _run_checker_bounded(
         with selectors.DefaultSelector() as reader:
             reader.register(proc.stderr, selectors.EVENT_READ)
             while reader.get_map():
-                remaining = deadline - time.monotonic()
+                remaining = eff_deadline - time.monotonic()
                 if remaining <= 0 or not (ready := reader.select(remaining)):
                     raise subprocess.TimeoutExpired(cmd, timeout_s)
                 for key, _ in ready:
@@ -590,17 +590,19 @@ def _run_checker_bounded(
                     else:
                         stderr.extend(chunk)
         if not stderr_exceeded:
-            if deadline - time.monotonic() <= 0:
+            if eff_deadline - time.monotonic() <= 0:
                 raise subprocess.TimeoutExpired(cmd, timeout_s)
             # Wait until `proc` has exited WITHOUT reaping so its PGID cannot be
             # reused before we kill any surviving same-group grandchildren.
             sleep_s = 0.001
             while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
-                remaining = deadline - time.monotonic()
+                remaining = eff_deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(cmd, timeout_s)
                 time.sleep(min(sleep_s, remaining))
                 sleep_s = min(sleep_s * 2, 0.01)
+            if eff_deadline - time.monotonic() <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout_s)
         _kill_process_group(proc)
         code = proc.wait()
     finally:
@@ -721,15 +723,15 @@ def make_standalone_verifier(
             return VerificationResult(False, None, "expected_problem_mismatch", work)
 
         framed = struct.pack("<Q", len(built_expected)) + built_expected + packet
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
+        if deadline - time.monotonic() <= 0.0:
             raise subprocess.TimeoutExpired([str(checker_abs), "lifted"], timeout_val)
         try:
             returncode, stderr, stderr_exceeded, stdin_err = _run_checker_bounded(
                 checker_abs,
                 framed,
-                timeout_s=remaining,
+                timeout_s=timeout_val,
                 max_stderr_bytes=max_stderr_bytes,
+                deadline=deadline,
             )
         except subprocess.TimeoutExpired:
             raise

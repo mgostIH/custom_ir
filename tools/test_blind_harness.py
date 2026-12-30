@@ -1341,27 +1341,67 @@ sys.exit(0)
             )(paths, self.binding, cert)
         self.assertFalse(checker_marker.exists())
 
-        # Post-EOF past-deadline exit raises TimeoutExpired instead of returning exit code 0.
+        # Post-EOF and post-waitid past-deadline exits raise TimeoutExpired (scoped to proc.stderr fd).
         from unittest import mock
         from tools.blind_harness import verify as verify_mod
 
+        real_popen = verify_mod.subprocess.Popen
         real_read = verify_mod.os.read
+        real_waitid = verify_mod.os.waitid
+
+        # Case A: clock crosses deadline strictly on EOF of proc.stderr (waitid must not run).
         clock = {"now": 10.0}
+        state = {"stderr_fd": None, "stderr_eof_seen": False, "waitid_calls": 0}
+
+        def tracking_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            state["stderr_fd"] = proc.stderr.fileno()
+            return proc
 
         def eof_advances_clock(fd: int, n: int) -> bytes:
             chunk = real_read(fd, n)
-            if chunk == b"":
+            if fd == state["stderr_fd"] and chunk == b"":
+                state["stderr_eof_seen"] = True
                 clock["now"] = 10.5
             return chunk
 
+        def counting_waitid(*args, **kwargs):
+            state["waitid_calls"] += 1
+            return real_waitid(*args, **kwargs)
+
         with (
+            mock.patch.object(verify_mod.subprocess, "Popen", side_effect=tracking_popen),
             mock.patch.object(verify_mod.time, "monotonic", side_effect=lambda: clock["now"]),
             mock.patch.object(verify_mod.os, "read", side_effect=eof_advances_clock),
+            mock.patch.object(verify_mod.os, "waitid", side_effect=counting_waitid),
         ):
             with self.assertRaises(subprocess.TimeoutExpired):
                 verify_mod._run_checker_bounded(
                     ok_checker, cert, timeout_s=0.2, max_stderr_bytes=1024
                 )
+        self.assertTrue(state["stderr_eof_seen"])
+        self.assertEqual(state["waitid_calls"], 0)
+
+        # Case B: clock crosses deadline after waitid reports exit (post-waitid guard fires).
+        clock_b = {"now": 10.0}
+        state_b = {"waitid_calls": 0}
+
+        def waitid_advances_clock(*args, **kwargs):
+            res = real_waitid(*args, **kwargs)
+            if res is not None:
+                state_b["waitid_calls"] += 1
+                clock_b["now"] = 10.5
+            return res
+
+        with (
+            mock.patch.object(verify_mod.time, "monotonic", side_effect=lambda: clock_b["now"]),
+            mock.patch.object(verify_mod.os, "waitid", side_effect=waitid_advances_clock),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                verify_mod._run_checker_bounded(
+                    ok_checker, cert, timeout_s=0.2, max_stderr_bytes=1024
+                )
+        self.assertEqual(state_b["waitid_calls"], 1)
 
         # Timeout propagates as TimeoutExpired so adjudicate_submission records INCOMPLETE/TIMEOUT.
         slow_checker = self._make_fake_checker(
