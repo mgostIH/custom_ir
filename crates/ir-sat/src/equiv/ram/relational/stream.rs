@@ -25,12 +25,11 @@ pub struct StreamSchedule {
     pub width: usize,
 }
 
-/// Compare read-only register-machine functions with one scalar and two
-/// sequential wide-side loops. The entry code must check that the exclusive
-/// end `cursor + remaining` does not wrap and lies in the low canonical half.
-/// Invalid ranges must also agree on exit. Address checks, faults and the
-/// actual final transfer (including an indirect RET) are retained. Byte-indexed
-/// ROMs that fail affine verification trigger replay, never a proof. The bound
+/// Compare register machines with one scalar and two sequential wide-side
+/// loops. Ordinary read-only streams establish a low-half nonwrapping end.
+/// Under `disjoint_io` each cut must preserve the remaining input suffix,
+/// output equality and ABI frame; only checked writes are allowed. Matched
+/// early returns compare the actual projection at any phase. The bound
 /// on block visits is per *segment*, never a bound on the input length.
 ///
 /// As for [`crate::compare::compare`], the caller owns machine closure. A
@@ -61,7 +60,7 @@ pub fn compare_stream(
 
 /// Cutting every reachable reverse-postorder back edge leaves a DAG. Sort by
 /// that same order to propose the bulk/tail order; the proof checks the order.
-fn headers(f: &Function) -> Result<Vec<usize>, RamError> {
+fn headers(f: &Function, io: bool) -> Result<Vec<usize>, RamError> {
     verify(f)?;
     let ranks = rpo_ranks(f);
     let mut headers = Vec::new();
@@ -75,11 +74,12 @@ fn headers(f: &Function) -> Result<Vec<usize>, RamError> {
                 // trap before exiting. No host ordinal may cross a cut.
                 !i.op.is_total_pure()
                     && !matches!(i.op, Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_))
+                    && !(io && matches!(i.op, Op::WriteMem(_) | Op::ReadInput(0, Width::B16)))
                     && !matches!(i.op, Op::Trap(TrapReason::Arch(_))
                         if matches!(block.term, ast::Term::TrapExit(_)))
             })
         {
-            return Err("ranked streams require read-only, host-free code".into());
+            return Err("ranked streams require host-free code and checked memory effects".into());
         }
         for edge in block.term.edges() {
             let to = edge.block.0 as usize;
@@ -103,20 +103,31 @@ fn check(
     if c.calls.iter().any(Option::is_some)
         || c.private_stack.is_some()
         || c.canonical_48
-        || c.sides.iter().any(|side| side.table.is_some())
-        || c.sides[0].image != c.sides[1].image
+        || c.sides.iter().any(|side| {
+            side.table.as_ref().is_some_and(|t| {
+                t.bytes.is_empty() || t.base.checked_add((t.bytes.len() - 1) as u64).is_none()
+            })
+        })
         || fs.iter().any(|f| !f.params.is_empty())
         || fs[0].returns != fs[1].returns
     {
         return Err(
-            "expected retained address checks and one shared image without calls or private frames"
+            "expected retained address checks, valid images and no calls or legacy private frames"
                 .into(),
         );
     }
-    let [scalar] = headers(fs[0])?[..] else {
+    let io = c.disjoint_io.is_some();
+    if let Some(domain) = c.disjoint_io
+        && (schedule.cursor != domain.input_pointer()
+            || schedule.remaining != domain.input_length()
+            || schedule.carried.contains(&domain.stack_pointer()))
+    {
+        return Err(RamFailure::Contract.error("stream schedule disagrees with I/O ABI"));
+    }
+    let [scalar] = headers(fs[0], io)?[..] else {
         return Err("expected one scalar header".into());
     };
-    let [bulk, tail] = headers(fs[1])?[..] else {
+    let [bulk, tail] = headers(fs[1], io)?[..] else {
         return Err("expected bulk and tail headers".into());
     };
     let mut plan = EnginePlan::new(fs, c, stats).map_err(|why| RamFailure::Contract.error(why))?;
@@ -142,7 +153,7 @@ fn check(
             Phase {
                 locations: [scalar, bulk],
                 boundary: Boundary::Cut,
-                edges: vec![edge(BULK, rate), edge(TAIL, rate)],
+                edges: vec![edge(BULK, rate), edge(TAIL, rate), edge(EXIT, rate)],
             },
             Phase {
                 locations: [scalar, tail],
@@ -168,7 +179,13 @@ fn check(
     };
     let proof = plan.with_engine(&mut limits, None, |e, budget| {
         let machine = adapter.lower(e, budget)?;
-        graph.check_with_budget(&mut e.s, e.domain, &machine, 7, QueryBudget::new(budget.max_ticks))?;
+        graph.check_with_budget(
+            &mut e.s,
+            e.domain,
+            &machine,
+            8,
+            QueryBudget::new(budget.max_ticks),
+        )?;
         Ok(Verdict::Equivalent(Proof::PhasedLockstep {
             headers: [scalar, bulk],
             strides: rate,
@@ -176,6 +193,7 @@ fn check(
         }))
     });
     match proof {
+        Err(StreamFailure::Probe(_)) if io => super::complete(fs, c, limits, false, stats),
         Err(StreamFailure::Probe(err)) => {
             // No cut terms, abstract bytes or hypotheses enter this engine.
             plan.with_engine(&mut limits, None, |e, budget| {
@@ -202,8 +220,16 @@ impl From<RamError> for StreamFailure {
 
 impl From<Error> for StreamFailure {
     fn from(error: Error) -> Self {
-        if matches!(error, Error::Refuted { goal: Goal::Clipped, .. }) {
-            return Self::Stop(RamFailure::SegmentBudget.error(format!("ranked stream: {error:?}")));
+        if matches!(
+            error,
+            Error::Refuted {
+                goal: Goal::Clipped,
+                ..
+            }
+        ) {
+            return Self::Stop(
+                RamFailure::SegmentBudget.error(format!("ranked stream: {error:?}")),
+            );
         }
         if matches!(error, Error::Refuted { .. }) {
             return Self::Probe(format!("ranked stream: {error:?}").into());
@@ -352,8 +378,19 @@ impl<'a> Adapter<'a> {
         s.and2(no_wrap, low)
     }
 
-    fn live(&self, s: &mut Terms, phase: usize, ptr: Term, n: Term, equal: Term) -> Live {
-        let valid = Self::valid(s, ptr, n);
+    fn live(
+        &self,
+        s: &mut Terms,
+        phase: usize,
+        ptr: Term,
+        n: Term,
+        equal: Term,
+        io: Option<io::Layout>,
+    ) -> Live {
+        let valid = match io {
+            Some(layout) => layout.suffix(s, ptr, n),
+            None => Self::valid(s, ptr, n),
+        };
         let k = s.bv_u64(self.schedule.width as u64, 64);
         let range = if phase == BULK {
             s.bvuge(n, k)
@@ -394,19 +431,39 @@ impl<'a> Adapter<'a> {
         let cursor = self.schedule.cursor;
         let remaining = self.schedule.remaining;
         let (ptr, n) = if let Some([a, b]) = seed {
-            let left = fresh(&mut e.s, a, 0, e.memory);
+            let mut left = fresh(&mut e.s, a, 0, e.memory);
             let mut right = fresh(&mut e.s, b, 1, e.memory);
             for id in self.schedule.shared() {
                 right.registers.insert(id, left.registers[&id]);
             }
             let ptr = left.registers[&cursor];
             let n = left.registers[&remaining];
-            for i in 0..steps[0] {
-                let offset = e.s.bv_u64(i as u64, 64);
-                bytes.insert(
-                    e.s.bvadd(ptr, offset),
-                    e.s.declare_bv(&format!("input{i}"), 8),
-                );
+            if let Some(pair) = e.io {
+                // Both fresh states start on one arbitrary RAM: equal output
+                // bytes and independent contents of the disjoint stack spans.
+                for (state, layout) in [&mut left, &mut right].into_iter().zip(pair) {
+                    for (&reg, &value) in &e.initial {
+                        if io::preserved(reg) {
+                            state.registers.insert(reg, value);
+                        }
+                    }
+                    state
+                        .registers
+                        .insert(layout.domain.stack_pointer(), layout.sp);
+                    state
+                        .registers
+                        .insert(layout.domain.output_pointer(), layout.output);
+                }
+            } else if self.c.sides[0].image == self.c.sides[1].image
+                && self.c.sides.iter().all(|side| side.table.is_none())
+            {
+                for i in 0..steps[0] {
+                    let offset = e.s.bv_u64(i as u64, 64);
+                    bytes.insert(
+                        e.s.bvadd(ptr, offset),
+                        e.s.declare_bv(&format!("input{i}"), 8),
+                    );
+                }
             }
             starts = [Some(left), Some(right)];
             (ptr, n)
@@ -417,9 +474,12 @@ impl<'a> Adapter<'a> {
         let budget = QueryBudget::new(limits.max_ticks);
         let all = e.s.tt();
         let start = if phase == ENTRY {
-            Live { remaining: n, predicate: all }
+            Live {
+                remaining: n,
+                predicate: all,
+            }
         } else {
-            self.live(&mut e.s, phase, ptr, n, all)
+            self.live(&mut e.s, phase, ptr, n, all, e.io.map(|p| p[0]))
         };
         e.stream = Some(StreamFrontier {
             budget,
@@ -431,14 +491,16 @@ impl<'a> Adapter<'a> {
             // A clipped path need not reach any arm. Check the entire origin
             // before a missing frontier or coverage refutation can mask it.
             if !is_false(&e.s, clipped)
-                && budget.query(&mut e.s, &[e.domain, start.predicate, clipped])
-                    .map_err(solver_error)?.is_some()
+                && budget
+                    .query(&mut e.s, &[e.domain, start.predicate, clipped])
+                    .map_err(solver_error)?
+                    .is_some()
             {
                 return Err(StreamFailure::Stop(RamFailure::SegmentBudget.error(
                     format!("ranked stream: clipped execution at phase {phase}"),
                 )));
             }
-            if e.roms.rejected_affine() {
+            if e.io.is_none() && e.roms.rejected_affine() {
                 return Err(StreamFailure::Probe(
                     "stream ROM failed exhaustive affine verification".into(),
                 ));
@@ -497,9 +559,41 @@ impl<'a> Adapter<'a> {
                 // Discharge unconditional data equalities separately so a
                 // linear map need not be bit-blasted alongside branch guards.
                 let different = unequal(s, lhs, rhs);
-                if budget.query(s, &[different]).map_err(solver_error)?.is_some() {
+                if budget
+                    .query(s, &[different])
+                    .map_err(solver_error)?
+                    .is_some()
+                {
                     let same = s.not(different);
                     equal = s.and2(equal, same);
+                }
+            }
+            if let Some(pair) = e.io {
+                for (state, layout) in [a, b].into_iter().zip(pair) {
+                    for (&reg, &entry) in &e.initial {
+                        if io::preserved(reg)
+                            || reg == layout.domain.output_pointer()
+                            || reg == layout.domain.stack_pointer()
+                        {
+                            let expected = if reg == layout.domain.stack_pointer() {
+                                layout.sp
+                            } else {
+                                entry
+                            };
+                            let restored = s.eq(state.registers[&reg], expected);
+                            equal = s.and2(equal, restored);
+                        }
+                    }
+                }
+                // Compare all bytes at cuts: even an unobserved byte may be read later.
+                if a.memory != b.memory {
+                    let bytes = crate::compare::DisjointIoDomain::OUTPUT_CAPACITY;
+                    let lhs = pair[0].output_bytes(s, a.memory, bytes);
+                    let rhs = pair[1].output_bytes(s, b.memory, bytes);
+                    for (x, y) in lhs.into_iter().zip(rhs) {
+                        let same = s.eq(x, y);
+                        equal = s.and2(equal, same);
+                    }
                 }
             }
             let live = self.live(
@@ -508,6 +602,7 @@ impl<'a> Adapter<'a> {
                 a.registers[&cursor],
                 a.registers[&remaining],
                 equal,
+                e.io.map(|p| p[0]),
             );
             let advanced = s.eq(a.registers[&cursor], next_ptr);
             let consumed = s.eq(a.registers[&remaining], next_n);
@@ -518,35 +613,24 @@ impl<'a> Adapter<'a> {
                 assertion: s.and2(advanced, consumed),
             });
         }
-        if phase != BULK {
-            let guard = s.and2(l.covered, r.covered);
-            // Read-only segments keep visible_difference exact under negation:
-            // identical RAM needs no existential byte witness.
-            debug_assert_eq!(l.memory, r.memory);
-            let different = engine_difference(s, &l, &r, None, unequal);
-            let live = Live {
+        // Only matched exit/exit or cut/cut paths count toward coverage.
+        // Projected memory is already in the result vector for I/O, so this
+        // negation never inverts an existential byte-difference witness.
+        let guard = s.and2(l.covered, r.covered);
+        debug_assert_eq!(l.memory, r.memory);
+        let different = engine_difference(s, &l, &r, None, unequal);
+        arms.push(Transition {
+            edge: Edge {
+                target: EXIT,
+                steps,
+            },
+            guard,
+            live: Live {
                 remaining: n,
                 predicate: s.not(different),
-            };
-            let assertion = if phase == ENTRY {
-                let valid = Self::valid(s, ptr, n);
-                s.not(valid)
-            } else {
-                let zero = s.bv_zero(64);
-                s.eq(n, zero)
-            };
-            arms.push(Transition {
-                edge: Edge {
-                    target: EXIT,
-                    steps,
-                },
-                guard,
-                live,
-                assertion,
-            });
-        }
-        // Only matched exit/exit or cut/cut paths appear above. The kernel's
-        // coverage query consequently rejects any early exit or phase skew.
+            },
+            assertion: all,
+        });
         Ok(Lowered {
             step: Step {
                 start,
@@ -615,7 +699,13 @@ mod tests {
             (Error::InvalidBoundary(2), RamFailure::Contract),
             (Error::MissingRank { from: 1, to: 2 }, RamFailure::Contract),
             (Error::PathBudget { phase: 1 }, RamFailure::SegmentBudget),
-            (Error::Refuted { from: Origin::Entry, goal: Goal::Clipped }, RamFailure::SegmentBudget),
+            (
+                Error::Refuted {
+                    from: Origin::Entry,
+                    goal: Goal::Clipped,
+                },
+                RamFailure::SegmentBudget,
+            ),
             (
                 Error::Solver(sat_smt::Reason::GateLimit),
                 RamFailure::SolverBudget,
@@ -646,12 +736,18 @@ mod tests {
         let checks = s.stats().checks;
         let all = s.tt();
         let never = s.ff();
-        let done = proof::Frontier { exit: all, cut: None, clipped: never };
+        let done = proof::Frontier {
+            exit: all,
+            cut: None,
+            clipped: never,
+        };
         let segment = Segment::product(&mut s, all, [done; 2], never);
         // One positive tick suffices for the trivial miter. Its witness
         // still needs to solve the linear constraint in the same allowance.
-        let error = segment.discharge(&mut s, all, goal, QueryBudget::new(spent + 1))
-            .err().expect("the witness has only one tick left");
+        let error = segment
+            .discharge(&mut s, all, goal, QueryBudget::new(spent + 1))
+            .err()
+            .expect("the witness has only one tick left");
         assert_eq!(solver_error(error).failure, RamFailure::SolverBudget);
         assert_eq!(s.stats().checks, checks + 2);
     }
@@ -703,16 +799,25 @@ mod tests {
             matches!(run(&c), Verdict::Unknown { kind: "unsupported", reason }
             if reason.contains("missing entry frontier"))
         );
-        let clipped = RamLimits { max_states: 0, ..RamLimits::default() };
-        assert!(matches!(compare_stream(&scalar, &wide, &c, &schedule, clipped).0,
-            Verdict::Unknown { kind: "budget", reason } if reason.contains("clipped")));
+        let clipped = RamLimits {
+            max_states: 0,
+            ..RamLimits::default()
+        };
+        assert!(
+            matches!(compare_stream(&scalar, &wide, &c, &schedule, clipped).0,
+            Verdict::Unknown { kind: "budget", reason } if reason.contains("clipped"))
+        );
         c.entry_widths.insert(schedule.cursor, Width::B32);
-        assert!(matches!(run(&c), Verdict::Unknown { kind: "contract", reason }
-            if reason.contains("disagrees with ABI width")));
+        assert!(
+            matches!(run(&c), Verdict::Unknown { kind: "contract", reason }
+            if reason.contains("disagrees with ABI width"))
+        );
         c.entry_widths.remove(&schedule.remaining);
         c.entry_widths.insert(schedule.cursor, Width::B64);
-        assert!(matches!(run(&c), Verdict::Unknown { kind: "contract", reason }
-            if reason.contains("invalid stream register")));
+        assert!(
+            matches!(run(&c), Verdict::Unknown { kind: "contract", reason }
+            if reason.contains("invalid stream register"))
+        );
         c.entry_widths.insert(schedule.remaining, Width::B64);
         c.zero_extend.insert(schedule.cursor, 64);
         assert!(
@@ -727,9 +832,14 @@ mod tests {
             image: (&image).into(),
             table: None,
         });
-        let exhausted = RamLimits { max_ticks: 0, ..RamLimits::default() };
-        assert!(matches!(compare_stream(&scalar, &wide, &c, &schedule, exhausted).0,
-            Verdict::Unknown { kind: "budget", reason } if reason.contains("tick")));
+        let exhausted = RamLimits {
+            max_ticks: 0,
+            ..RamLimits::default()
+        };
+        assert!(
+            matches!(compare_stream(&scalar, &wide, &c, &schedule, exhausted).0,
+            Verdict::Unknown { kind: "budget", reason } if reason.contains("tick"))
+        );
         let (verdict, stats) = compare_stream(&scalar, &wide, &c, &schedule, RamLimits::default());
         assert!(matches!(verdict, Verdict::Divergent(_)), "{verdict:?}");
         assert_eq!(

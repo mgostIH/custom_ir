@@ -190,6 +190,15 @@ pub(super) fn compare_measured_with_policy<'a>(
     snapshot_policy: Option<SnapshotSidePolicy>,
 ) -> Result<(Verdict, compare::CompareStats), String> {
     let calls = [left.calls(), right.calls()];
+    if c.disjoint_io.is_some() {
+        let mismatched = |body: ComparisonBody<'_, '_>, side: &compare::Side<'_>| {
+            matches!(body, ComparisonBody::Machine(machine)
+                if side.table.is_some() || side.image.spans() != machine.image().numeric().spans())
+        };
+        if mismatched(left, &c.sides[0]) || mismatched(right, &c.sides[1]) {
+            return Err("disjoint I/O requires the subject's immutable image".into());
+        }
+    }
     let specialized = |body: ComparisonBody<'_, '_>| matches!(body, ComparisonBody::Machine(s) if s.canonical_inputs);
     // Both sides constrain one domain. A specialized peer could exclude
     // an exception encoded in the bound original even on canonical inputs.

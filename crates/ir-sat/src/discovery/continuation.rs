@@ -1,12 +1,13 @@
-//! Original SysV `(pointer, length) -> int` cut points. A continuation has a
-//! fixed memory placement, not a license to splice a different total length
-//! into the prefix that reached it. All non-environment live registers are
-//! independent residual inputs (including any cached end pointer).
+//! Original ABI cut points. Fixed two-argument profiles and symbolic disjoint
+//! I/O profiles both keep non-environment live-ins as residual inputs. Neither
+//! permits splicing a different total length into the prefix reaching the cut.
 use crate::{
+    compare::{DisjointIoDomain, io_span},
+    equiv::relational::io,
     proof::{AttemptBudget, Exhaustion, Peaks, Work},
     receipt::{MachineKind, Program},
 };
-use arch_common::{abi::SYSV, registers::x86};
+use arch_common::registers::x86;
 use ir_core::{
     ast::{BlockId, Op, RegId, Width},
     provenance::{Address, Site, SiteOrigin},
@@ -139,13 +140,14 @@ impl ContinuationMemory<'_> {
     }
 }
 
-/// The verified recurrent window and its exact register live-ins. Only SP
-/// and the input placement are frozen. Length is supplied by each profile.
+/// The verified recurrent window, ABI argument locations and register live-ins.
 #[derive(Debug)]
 pub struct ContinuationInterface<'a> {
     pub(super) program: &'a Program,
     pub(super) cut: BlockId,
     pub(super) memory: ContinuationMemory<'a>,
+    pub(super) domain: Option<DisjointIoDomain>,
+    pub(super) abi: &'static arch_common::Abi<'static>,
     pub(super) history: BTreeMap<RegId, Width>,
     pub(super) order: Vec<usize>,
     pub(super) suffix_limit: u16,
@@ -180,10 +182,41 @@ impl<'a> ContinuationInterface<'a> {
         suffix_limit: u16,
         budget: &mut AttemptBudget,
     ) -> Result<Self, FinishError> {
-        if program.machine() != MachineKind::X86SysVElf64
-            || program.specialized()
-            || program.stack_abi().is_none()
-        {
+        Self::recover_with(program, at, memory, None, suffix_limit, budget)
+    }
+
+    /// The concrete placements are an inhabitation witness, not fixed inputs
+    /// to the symbolic finish. Only the depth below the return slot is fixed.
+    /// The remaining length may be below the entry minimum after a prefix.
+    pub fn recover_io(
+        program: &'a Program,
+        at: Address,
+        memory: ContinuationMemory<'a>,
+        output: u64,
+        domain: DisjointIoDomain,
+        suffix_limit: u16,
+        budget: &mut AttemptBudget,
+    ) -> Result<Self, FinishError> {
+        Self::recover_with(
+            program,
+            at,
+            memory,
+            Some((domain, output)),
+            suffix_limit,
+            budget,
+        )
+    }
+
+    fn recover_with(
+        program: &'a Program,
+        at: Address,
+        memory: ContinuationMemory<'a>,
+        io: Option<(DisjointIoDomain, u64)>,
+        suffix_limit: u16,
+        budget: &mut AttemptBudget,
+    ) -> Result<Self, FinishError> {
+        let abi = program.stack_abi().ok_or(FinishError::InvalidCut)?;
+        if program.machine() != MachineKind::X86SysVElf64 || program.specialized() {
             return Err(FinishError::InvalidCut);
         }
         let original = program.original();
@@ -197,6 +230,36 @@ impl<'a> ContinuationInterface<'a> {
         )?;
         let cut = Self::locate(program, at)?;
         memory.validate(suffix_limit)?;
+        if let Some((domain, output)) = io {
+            let span = |base, len| io_span(base, len).map_err(|_| FinishError::InvalidLayout);
+            let low = memory
+                .return_slot
+                .checked_sub(domain.stack_bytes())
+                .ok_or(FinishError::InvalidLayout)?;
+            let frame = span(low, domain.stack_bytes() + 8)?;
+            let out = span(output, DisjointIoDomain::OUTPUT_CAPACITY.into())?;
+            if memory.padding != PaddingPolicy::NoExtraReads
+                || memory.stack_pointer < low
+                || domain
+                    .max_len()
+                    .is_some_and(|max| u64::from(suffix_limit) > max)
+                || out.overlaps(frame)
+            {
+                return Err(FinishError::InvalidLayout);
+            }
+            if suffix_limit > 0 {
+                let input = span(memory.cursor, suffix_limit.into())?;
+                if input.overlaps(out) || input.overlaps(frame) {
+                    return Err(FinishError::InvalidLayout);
+                }
+            }
+            for &(base, bytes) in memory.readonly {
+                let image = span(base, bytes.len() as u64)?;
+                if image.overlaps(frame) || image.overlaps(out) {
+                    return Err(FinishError::InvalidLayout);
+                }
+            }
+        }
         // Backwards may-liveness. Across a back edge a later write must not
         // hide a read on another path. A register definition kills only its
         // own cell; packed and partial writes already have explicit L0 reads.
@@ -220,7 +283,7 @@ impl<'a> ContinuationInterface<'a> {
                     current.extend(&live[edge.block.0 as usize]);
                 }
                 if matches!(body.term, ir_core::ast::Term::IndirectJump { .. }) {
-                    current.extend([SYSV.results[0], x86::RSP]);
+                    current.extend([abi.results[0], abi.stack_pointer]);
                 }
                 for inst in body.insts.iter().rev() {
                     if let Op::ReadReg(reg, _) = inst.op {
@@ -241,18 +304,43 @@ impl<'a> ContinuationInterface<'a> {
         }
         let mut history = BTreeMap::new();
         let cells = &mut live[cut.0 as usize];
-        for reg in [SYSV.args[0], SYSV.args[1], x86::RSP] {
-            if !cells.remove(&reg) || original.reg_width(reg) != Some(Width::B64) {
+        let domain = io.map(|(domain, _)| domain);
+        for reg in [abi.args[0], abi.args[1], abi.stack_pointer]
+            .into_iter()
+            .chain(domain.map(DisjointIoDomain::output_pointer))
+        {
+            let used = cells.remove(&reg);
+            if (domain.is_none() && (!used || original.reg_width(reg).is_none()))
+                || original
+                    .reg_width(reg)
+                    .is_some_and(|w| w != abi.pointer_width)
+            {
                 return Err(FinishError::InvalidCut);
             }
         }
+        if domain.is_some() {
+            // A write that kills an incoming value still owes restoration.
+            cells.extend(
+                abi.callee_saved
+                    .iter()
+                    .copied()
+                    .chain([x86::DF])
+                    .filter(|&r| io::preserved(r) && original.reg_width(r).is_some()),
+            );
+        }
         for &reg in cells.iter() {
-            history.insert(reg, original.reg_width(reg).ok_or(FinishError::InvalidCut)?);
+            let width = original
+                .reg_width(reg)
+                .or_else(|| domain.and_then(|_| x86::BANK.width(reg)))
+                .ok_or(FinishError::InvalidCut)?;
+            history.insert(reg, width);
         }
         Ok(Self {
             program,
             cut,
             memory,
+            domain,
+            abi,
             history,
             order,
             suffix_limit,
@@ -263,10 +351,16 @@ impl<'a> ContinuationInterface<'a> {
         self.cut
     }
     pub fn cursor(&self) -> RegId {
-        SYSV.args[0]
+        self.abi.args[0]
     }
     pub fn remaining(&self) -> RegId {
-        SYSV.args[1]
+        self.abi.args[1]
+    }
+    pub fn output_pointer(&self) -> Option<RegId> {
+        self.domain.map(DisjointIoDomain::output_pointer)
+    }
+    pub fn domain(&self) -> Option<DisjointIoDomain> {
+        self.domain
     }
     pub fn history(&self) -> &BTreeMap<RegId, Width> {
         &self.history

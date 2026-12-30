@@ -69,6 +69,6 @@ pub use refinement::{
 };
 pub use scheduler::{BatchProfile, Ledger, Resource, Scheduler, Work, WorkResult, WorkUnit};
 pub use signature::{SignatureClassifier, SignatureError, SignatureTable};
-pub use suffix::{CertifiedContinuation, CompiledFinish, Experiment, FinishCompiler};
+pub use suffix::{CertifiedContinuation, CompiledFinish, Experiment, FinishCompiler, IoFinish, IoSymbols};
 pub use vocabulary::{GrammarTier, MAX_EXPR_DEPTH, PredicateExpr, VocabularyCatalog, WideningLimits};
 pub use word::{WordArena, WordId};

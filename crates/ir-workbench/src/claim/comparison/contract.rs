@@ -12,6 +12,7 @@ pub enum SubjectScope {
 /// Semantic assumption under which a [`ConditionalEquivalence`] holds.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ComparisonPremise {
+    DisjointIo(compare::DisjointIoDomain),
     DefaultMxcsr,
     Canonical48,
     AlignedLoads,
@@ -48,6 +49,7 @@ pub enum ComparisonPremise {
 /// [`RelationalVerdict::require_under`] checks full equality against this value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComparisonContract {
+    pub disjoint_io: Option<compare::DisjointIoDomain>,
     pub subject_scope: [SubjectScope; 2],
     pub subject_ids: [String; 2],
     pub observe: Observe,
@@ -505,6 +507,7 @@ pub(super) fn derive_spec_contract(
         format!("spec:{}:{right_place}:ctx{}:{:#x}", right.image_digest(), right.program().entry().context.0, right.program().entry().pc),
     ];
     ComparisonContract {
+        disjoint_io: None,
         subject_scope: [SubjectScope::SpecAxiom, SubjectScope::SpecAxiom],
         subject_ids,
         observe,
@@ -597,6 +600,7 @@ impl ComparisonContract {
     /// Contract with default return observation and zero extra assumptions for an explicit subject pair.
     pub fn closed_for(subject_ids: [String; 2], registers: BTreeSet<RegId>) -> Self {
         Self {
+            disjoint_io: None,
             subject_scope: [SubjectScope::Machine, SubjectScope::Machine],
             subject_ids,
             observe: Observe::Return,
@@ -651,6 +655,7 @@ impl ComparisonContract {
             verify_machine_img(right, &c.sides[1]),
         ];
         Self {
+            disjoint_io: c.disjoint_io,
             subject_scope: [subject_scope(left), subject_scope(right)],
             subject_ids: [subject_id(left), subject_id(right)],
             observe: c.observe,
@@ -678,6 +683,9 @@ impl ComparisonContract {
     /// Sorted, deduplicated semantic assumptions implied by this contract.
     pub fn premises(&self) -> Vec<ComparisonPremise> {
         let mut out = Vec::new();
+        if let Some(domain) = self.disjoint_io {
+            out.push(ComparisonPremise::DisjointIo(domain));
+        }
         if self.assume_default_mxcsr {
             out.push(ComparisonPremise::DefaultMxcsr);
         }

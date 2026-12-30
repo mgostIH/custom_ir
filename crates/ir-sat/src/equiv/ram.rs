@@ -113,6 +113,8 @@ pub struct RamHostState {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct RamCounterexample {
+    /// Per-side stack pointers and original return tokens for typed I/O runs.
+    pub io_placement: Option<crate::compare::IoPlacement>,
     /// Values in function parameter order, shared by both runs.
     pub inputs: Vec<Bits>,
     pub registers: BTreeMap<RegId, Bits>,
@@ -589,6 +591,7 @@ struct Engine<'a> {
     roms: RomPool<'a>,
     /// Optional second cut and shared input-byte abstraction for a ranked stream.
     stream: Option<relational::StreamFrontier>,
+    io: Option<[relational::io::Layout; 2]>,
     /// `Some` generalizes common read-only bytes. Only canonical contracts
     /// need an image-avoiding witness; otherwise this stays true. Never a
     /// proof premise.
@@ -662,7 +665,7 @@ impl<'a> Engine<'a> {
         };
         Ok(Self {
             relaxed: s.tt(), s, params, initial, memory, responses: Responses::default(), tags: HashMap::new(), domain, window,
-            canonical_48: false, roms: RomPool::default(), outside_image: None, stream: None,
+            canonical_48: false, roms: RomPool::default(), outside_image: None, stream: None, io: None,
             deps: window.map(|(_, _, sp)| SpDeps { sp, memo: HashMap::new() }),
             sp_reg: stack.map(|stack| stack.sp),
             external: None, run_id: 0,
@@ -861,11 +864,15 @@ impl<'a> Engine<'a> {
         };
         let entering = resume.is_some();
         let first = if entering { header.expect("resume at cut") } else { 0 };
-        let start = resume.unwrap_or_else(|| State {
+        let mut start = resume.unwrap_or_else(|| State {
             path: s.tt(), registers: self.initial.clone(), memory: self.memory, events: Vec::new(), sp_branched: false,
             draws: 0, frame: None,
             values: f.params.iter().map(|p| p.id).zip(self.params.iter().copied()).collect(),
         });
+        if !entering && let Some(pair) = self.io {
+            let layout = pair[self.run_id];
+            start.registers.insert(layout.domain.stack_pointer(), layout.sp);
+        }
         let mut paths = Paths {
             frontier: Frontier::new(), rank: rpo_ranks(f), clipped: none, max_blocks: limits.max_blocks,
             remaining: limits.max_states, merge: self.deps.is_none(),
@@ -921,7 +928,13 @@ impl<'a> Engine<'a> {
                         let overlay = comparison.filter(|_| !in_stack_window(&mut self.s, self.window, address, *access));
                         let write = matches!(inst.op, Op::WriteMem(_));
                         let count = usize::from(access.width.bits() / 8);
-                        if write && let Some(side) = overlay {
+                        if let Some(pair) = self.io {
+                            let side = comparison.expect("I/O side");
+                            work.charge(side.span_count())?;
+                            let allowed = pair[self.run_id].permits(&mut self.s, address, count as u64, write, side);
+                            let denied = self.s.not(allowed);
+                            fault = self.s.or2(fault, denied);
+                        } else if write && let Some(side) = overlay {
                             work.charge(side.span_count())?;
                             let overlap = side.overlap(&mut self.s, address, count);
                             fault = self.s.or2(fault, overlap);
@@ -981,6 +994,10 @@ impl<'a> Engine<'a> {
                             };
                             state.values.insert(inst.results[0].id, value);
                         }
+                    }
+                    Op::ReadInput(0, Width::B16) if self.io.is_some() => {
+                        // Each architectural undefined-flags draw is independent.
+                        state.values.insert(inst.results[0].id, s.declare_bv("undefined_flags", 16));
                     }
                     Op::ReadInput(id, width) | Op::DeviceRead(id, width) => {
                         let kind = if matches!(inst.op, Op::ReadInput(..)) {
@@ -1282,16 +1299,40 @@ impl<'a> Engine<'a> {
         };
         let initial_ram = ReplayRam { bytes: Rc::new(memory.clone()), default: default_byte };
         let sides = comparison.map_or([None; 2], |c| c.sides.each_ref().map(Some));
+        let io_placement = if let Some(pair) = self.io {
+            let word = |t| model.eval_bv(s, t).map(|v| v.low_u64())
+                .ok_or_else(|| RamFailure::Replay.error("unbound I/O placement"));
+            let placement = crate::compare::IoPlacement {
+                input: word(pair[0].input)?, output: word(pair[0].output)?,
+                stack_pointer: [word(pair[0].sp)?, word(pair[1].sp)?],
+                return_pc: [word(pair[0].return_pc)?, word(pair[1].return_pc)?],
+            };
+            placement.validate(pair[0].domain, word(pair[0].length)?, &comparison.expect("I/O contract").sides)
+                .map_err(|why| RamFailure::Replay.error(why))?;
+            Some(placement)
+        } else { None };
         let mut hosts = sides.map(|side| Host {
             memory: initial_ram.clone(), registers: registers.clone(), reads: &host_reads, host_registers: &host_registers,
-            events: Vec::new(), fault: None, side, canonical_48: self.canonical_48,
+            events: Vec::new(), fault: None, side, canonical_48: self.canonical_48, io: None, io_input: None,
             path: Vec::new(), seen_host: BTreeMap::new(),
         });
+        if let (Some(pair), Some(placement)) = (self.io, io_placement) {
+            for (side, host) in hosts.iter_mut().enumerate() {
+                let domain = pair[side].domain;
+                host.registers.insert(domain.stack_pointer(), Bits::from_u64(Width::B64, placement.stack_pointer[side]));
+                host.io = Some(relational::io::Concrete { domain, placement, side,
+                    len: registers[&domain.input_length()].low_u64() });
+            }
+        }
         let mut exits = Vec::new();
         let mut exit_sites = [None; 2];
         for (((f, plan),host), site) in functions.into_iter().zip(plans).zip(&mut hosts).zip(&mut exit_sites) {
             let run = receipt::ram_run(f,plan.map(|p|&p.bodies),&inputs,host,limits.max_blocks)
                 .map(|(transfer, at)| { *site = Some(at); transfer });
+            if let Some(io) = host.io {
+                let exit = run.as_ref().map_err(|why| RamFailure::Replay.error(why.to_string()))?;
+                io.check_return(exit, &registers, host).map_err(|why| RamFailure::Replay.error(why))?;
+            }
             exits.push(match run {
                 Err(_) if host.fault.is_some() => RamExit::Fault,
                 Err(reason) => {
@@ -1330,7 +1371,7 @@ impl<'a> Engine<'a> {
             RamOutcome { exit, registers, events: host.events, host_state, memory }
         };
         let (left, right) = (outcome(l, le), outcome(r, re));
-        Ok((RamCounterexample { inputs, registers, memory, default_byte, host_reads, host_registers, left, right, exit_sites }, faults))
+        Ok((RamCounterexample { io_placement, inputs, registers, memory, default_byte, host_reads, host_registers, left, right, exit_sites }, faults))
     }
 }
 
@@ -1481,6 +1522,8 @@ impl ReplayRam {
 
 /// Sparse flat RAM for concrete replay, with the counterexample's host responses.
 struct Host<'a> {
+    io: Option<relational::io::Concrete>,
+    io_input: Option<&'a [u8]>,
     memory: ReplayRam,
     registers: BTreeMap<RegId, Bits>,
     reads: &'a BTreeMap<(usize, Width), Bits>,
@@ -1495,8 +1538,14 @@ struct Host<'a> {
 
 impl Host<'_> {
     fn range(&mut self, address: u64, access: Access, write: bool) -> Result<u64, String> {
+        if !access.width.bits().is_multiple_of(8) || !access.align.is_power_of_two() {
+            return Err("unsupported memory width or alignment".into());
+        }
         let count = u64::from(access.width.bits() / 8);
         let last = address.checked_add(count - 1);
+        if let Some(io) = self.io && !io.permits(address, count, write, self.side.expect("I/O side")) {
+            return Err(format!("unauthorized {} at {address:#x}", if write { "write" } else { "read" }));
+        }
         if self.canonical_48 && let Some(end) = last && (!canonical_address(address) || !canonical_address(end))
         {
             return Err("RAM replay: noncanonical memory range".into());
@@ -1576,6 +1625,16 @@ impl MachineEnv for Host<'_> {
             }
             Event::ReadMem(address, access) => {
                 let count = self.range(address, access, false)?;
+                if let (Some(io), Some(input)) = (self.io, self.io_input)
+                    && let Some(offset) = address.checked_sub(io.placement.input)
+                    && offset < input.len() as u64
+                {
+                    let bytes = &input[offset as usize..][..count as usize];
+                    return Ok(Some(match access.endian {
+                        Endian::Little => Bits::from_le_bytes(access.width, bytes),
+                        Endian::Big => Bits::from_be_bytes(access.width, bytes),
+                    }));
+                }
                 let bytes: Vec<u8> = (0..count).map(|i| {
                     let at = address + i;
                     self.side.and_then(|s| s.byte(at)).unwrap_or_else(|| self.memory.byte(at))
@@ -1598,6 +1657,8 @@ impl MachineEnv for Host<'_> {
                 }
                 None
             }
+            Event::ReadInput(0, Width::B16) if self.io.is_some() => Some(Bits::from_u64(Width::B16, 0)),
+            _ if self.io.is_some() => return Err("trap or unsupported disjoint I/O host effect".into()),
             Event::ReadInput(id, width) => Some(self.read(ObservationKind::ReadInput(id, width), width)?),
             Event::DeviceRead(id, width) => Some(self.read(ObservationKind::DeviceRead(id, width), width)?),
             Event::DeviceWrite(id, value) => {

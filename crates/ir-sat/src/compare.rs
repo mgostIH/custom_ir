@@ -4,12 +4,143 @@
 //! not silently equate different addresses, ignore a fault, or assume termination.
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 
+use arch_common::{abi::SYSV, registers::x86};
 use ir_core::{ast::{Access, BlockId, Endian, Function, RegId, Width}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 use sat_smt::{Kind, RomId, RomTable, Solver, Term, Terms};
 
 use crate::equiv::{PrivateStack, RamCounterexample, RamExit, RamLimits, relational};
 pub use relational::{StreamSchedule, compare_stream, register_widths};
+pub use relational::differential::{
+    IoDifferential, IoFill, IoOutcome, IoReplay, IoSearch, IoSearchLimits, IoWitness,
+};
+
+/// Public projection: the entire integer result and a prefix of the output
+/// object. The remaining bytes are still writable, not extra input padding.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct IoObservation {
+    pub result: RegId,
+    pub output_bytes: u8,
+}
+
+impl Default for IoObservation {
+    fn default() -> Self {
+        Self { result: SYSV.results[0], output_bytes: DisjointIoDomain::OUTPUT_CAPACITY }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IoFaultPolicy { NoTrapOverreadOrUnauthorizedWrite }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IoReturnPolicy { RestoreAndReturn }
+
+/// Normal form of `sysv_flat_ram_disjoint_io_v1`. The version fixes the
+/// argument registers, shared immutable input, shared arbitrary initial output,
+/// independent private stacks and side-local immutable images (`Contract::sides`).
+/// Only occupied bytes require a mapping. The return slot is not scratch.
+/// No sampling limit or solver fuel enters this type.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DisjointIoDomain {
+    min_len: u64,
+    max_len: Option<u64>,
+    observation: IoObservation,
+    stack_bytes: u64,
+}
+
+impl DisjointIoDomain {
+    pub const POLICY: &'static str = "sysv_flat_ram_disjoint_io_v1";
+    pub const OUTPUT_CAPACITY: u8 = 64;
+    pub const FAULT_POLICY: IoFaultPolicy = IoFaultPolicy::NoTrapOverreadOrUnauthorizedWrite;
+    pub const RETURN_POLICY: IoReturnPolicy = IoReturnPolicy::RestoreAndReturn;
+    pub const TERMINATION: crate::receipt::Termination = crate::receipt::Termination::Total;
+
+    /// Inclusive endpoints. `None` admits every architecturally valid span.
+    pub fn new(min_len: u64, max_len: Option<u64>) -> Result<Self, String> {
+        if max_len.is_some_and(|max| max < min_len) || min_len > 1 << 47 {
+            return Err("empty disjoint I/O length domain".into());
+        }
+        Ok(Self { min_len, max_len, observation: IoObservation::default(), stack_bytes: 4096 })
+    }
+
+    pub fn with_observation(mut self, observation: IoObservation) -> Result<Self, String> {
+        if observation.result != SYSV.results[0] || observation.output_bytes > Self::OUTPUT_CAPACITY {
+            return Err("invalid disjoint I/O observation".into());
+        }
+        self.observation = observation;
+        Ok(self)
+    }
+
+    /// Bytes available below each entry SP, in addition to the ABI return word.
+    pub fn with_stack_bytes(mut self, bytes: u64) -> Result<Self, String> {
+        if bytes > (1 << 47) - 8 { return Err("stack cannot fit in a canonical half".into()); }
+        self.stack_bytes = bytes;
+        Ok(self)
+    }
+
+    pub const fn min_len(self) -> u64 { self.min_len }
+    pub const fn max_len(self) -> Option<u64> { self.max_len }
+    pub const fn observation(self) -> IoObservation { self.observation }
+    pub const fn stack_bytes(self) -> u64 { self.stack_bytes }
+    pub const fn input_pointer(self) -> RegId { SYSV.args[0] }
+    pub const fn input_length(self) -> RegId { SYSV.args[1] }
+    pub const fn output_pointer(self) -> RegId { SYSV.args[2] }
+    pub const fn stack_pointer(self) -> RegId { SYSV.stack_pointer }
+
+    pub fn admits_length(self, len: u64) -> bool {
+        len >= self.min_len && self.max_len.is_none_or(|max| len <= max)
+    }
+}
+
+/// One concrete environment, not part of the universal length/placement domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IoPlacement {
+    pub input: u64,
+    pub output: u64,
+    pub stack_pointer: [u64; 2],
+    pub return_pc: [u64; 2],
+}
+
+impl IoPlacement {
+    pub fn validate(self, domain: DisjointIoDomain, len: u64, sides: &[Side<'_>; 2]) -> Result<(), String> {
+        use crate::footprint::ByteRange;
+        if !domain.admits_length(len) { return Err("input length outside domain".into()); }
+        let mut occupied = Vec::with_capacity(4);
+        if len != 0 { occupied.push(io_span(self.input, len)?); }
+        occupied.push(io_span(self.output, DisjointIoDomain::OUTPUT_CAPACITY.into())?);
+        for (&sp, &pc) in self.stack_pointer.iter().zip(&self.return_pc) {
+            if sp % 16 != 8 || sp.checked_add(8).is_none() || !x86::canonical(pc) {
+                return Err("invalid ABI stack or return token".into());
+            }
+            let low = sp.checked_sub(domain.stack_bytes).ok_or("stack underflow")?;
+            occupied.push(io_span(low, domain.stack_bytes + 8)?);
+        }
+        for (i, &span) in occupied.iter().enumerate() {
+            if occupied[..i].iter().any(|other: &ByteRange| other.overlaps(span)) {
+                return Err("overlapping I/O or stack spans".into());
+            }
+        }
+        for side in sides {
+            side.validate_io()?;
+            for (base, last) in side.ranges() {
+                let image = io_span(base, last - base + 1)?;
+                if occupied.iter().any(|span| span.overlaps(image)) {
+                    return Err("I/O or stack overlaps immutable image".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn io_span(base: u64, len: u64) -> Result<crate::footprint::ByteRange, String> {
+    let span = crate::footprint::ByteRange::checked(base, len)?;
+    let last = base + (len - 1);
+    if !x86::canonical(base) || !x86::canonical(last) || base >> 47 != last >> 47 {
+        return Err("noncanonical disjoint I/O span".into());
+    }
+    Ok(span)
+}
 
 /// Keep retry scope and the public unknown kind independent of the diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,6 +251,20 @@ pub struct Side<'a> {
 }
 
 impl Side<'_> {
+    pub(crate) fn validate_io(&self) -> Result<(), String> {
+        if let Some(t) = &self.table {
+            let overlay = io_span(t.base, t.bytes.len() as u64)?;
+            for &(base, bytes) in self.image.spans() {
+                if io_span(base, bytes.len() as u64)?.overlaps(overlay) {
+                    return Err("table shadows immutable image".into());
+                }
+            }
+        } else {
+            for &(base, bytes) in self.image.spans() { io_span(base, bytes.len() as u64)?; }
+        }
+        Ok(())
+    }
+
     pub(crate) fn span_count(&self) -> usize {
         self.image.0.len() + usize::from(self.table.is_some())
     }
@@ -658,6 +803,8 @@ impl Affine {
 
 #[derive(Debug, Default)]
 pub struct Contract<'a> {
+    /// Opt in to the total, typed ABI contract instead of ordinary L1 observations.
+    pub disjoint_io: Option<DisjointIoDomain>,
     pub observe: Observe,
     pub registers: BTreeSet<RegId>,
     /// Register widths supplied by the ABI, even when both bodies preserve a cell.
@@ -729,6 +876,16 @@ pub enum Verdict {
 /// The order within a terminal snapshot is fixed for deterministic diagnostics.
 pub(crate) fn first_difference(c: &Contract, w: &RamCounterexample, faults: &[Option<Fault>; 2]) -> Option<String> {
     let (l, r) = (&w.left, &w.right);
+    if let Some(domain) = c.disjoint_io {
+        let observation = domain.observation();
+        if l.registers[&observation.result] != r.registers[&observation.result] {
+            return Some(format!("exit.reg{}", observation.result.0));
+        }
+        let base = w.registers[&domain.output_pointer()].low_u64();
+        return (0..u64::from(observation.output_bytes))
+            .find(|i| l.memory.get(&(base + i)) != r.memory.get(&(base + i)))
+            .map(|i| format!("out[{i}]"));
+    }
     for i in 0..l.events.len().max(r.events.len()) {
         if c.observe == Observe::Return {
             let notification = |o: &crate::equiv::RamOutcome| o.events.get(i).and_then(|(kind, _)| {
@@ -809,6 +966,12 @@ fn compare_paths(left: &Function, right: &Function, contract: &Contract, limits:
     let functions = [left, right];
     for f in functions {
         if let Err(reason) = ir_core::verify::verify(f) { return unknown("invalid_ir", reason); }
+    }
+    // Ordinary matched progress is partial. Only complete entry coverage or
+    // the separately ranked stream adapter can establish a total I/O claim.
+    if contract.disjoint_io.is_some() {
+        return relational::complete(functions, contract, limits, false, stats)
+            .unwrap_or_else(|e| unknown(e.failure.kind(), e.reason));
     }
     let cuts = functions.map(relational::header);
     let mut why = None;

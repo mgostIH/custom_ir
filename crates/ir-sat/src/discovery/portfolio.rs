@@ -2,8 +2,12 @@
 //! candidates and a plan for independent checking. None is a proof capability.
 use std::collections::BTreeMap;
 
-use ir_analysis::transition::TransitionCandidate;
-use ir_core::ast::BlockId;
+use crate::compare::{DisjointIoDomain, Side};
+use ir_analysis::transition::{MemoryEffect, TransitionCandidate, collect_effects};
+use ir_core::{
+    ast::{Binary, BlockId, Function, Inst, Op, Operand, RegId, Width},
+    verified::{DefSite, VerifiedFunction},
+};
 
 use super::{
     evidence_bus::{Evidence, EvidenceView, ExperimentScope},
@@ -179,7 +183,198 @@ pub struct AffineFamily<F, G> {
     pub evaluate: F,
 }
 
-impl<F: Fn(u128) -> u128, G: Fn(u128) -> bool> HypothesisFamily for AffineFamily<F, G> {
+/// Memory-bearing regions need a checked, candidate-specific effect inventory.
+/// This is a discovery filter; safety along *all* paths remains a proof goal.
+pub struct EffectRegion<'a, G> {
+    region: G,
+    transition: &'a TransitionCandidate,
+}
+
+trait ProbeRegion {
+    fn contains(&self, x: u128) -> bool;
+    fn admits(&self, t: &TransitionCandidate) -> bool;
+}
+
+impl<G: Fn(u128) -> bool> ProbeRegion for G {
+    fn contains(&self, x: u128) -> bool {
+        self(x)
+    }
+    fn admits(&self, t: &TransitionCandidate) -> bool {
+        t.effects.memory.is_empty()
+    }
+}
+
+impl<G: Fn(u128) -> bool> ProbeRegion for EffectRegion<'_, G> {
+    fn contains(&self, x: u128) -> bool {
+        (self.region)(x)
+    }
+    fn admits(&self, t: &TransitionCandidate) -> bool {
+        std::ptr::eq(self.transition, t)
+    }
+}
+
+fn definition<'a>(f: &VerifiedFunction<'a>, op: &Operand) -> Option<&'a Inst> {
+    let Operand::Value(id) = op else { return None };
+    let DefSite::InstResult { block, inst } = f.value_def(*id)?.site else {
+        return None;
+    };
+    Some(&f.function().blocks[block.0 as usize].insts[inst])
+}
+
+fn literal(f: &VerifiedFunction<'_>, op: &Operand) -> Option<u64> {
+    match op {
+        Operand::Imm(bits) => Some(bits.low_u64()),
+        Operand::Value(_) => {
+            let Op::Const(bits) = &definition(f, op)?.op else {
+                return None;
+            };
+            Some(bits.low_u64())
+        }
+    }
+}
+
+/// Conservative upper bound for common table and output indices. Never infer
+/// a bound merely from an address role, alias hint, or observed sample.
+fn index_bound(f: &VerifiedFunction<'_>, op: &Operand) -> Option<u64> {
+    if let Some(value) = literal(f, op) {
+        return Some(value);
+    }
+    let inst = definition(f, op)?;
+    match (&inst.op, inst.args.as_slice()) {
+        (Op::ZExt(Width::B64), [Operand::Value(id)]) => {
+            let width = f.value_def(*id)?.width.bits();
+            1u64.checked_shl(width.into()).map(|n| n - 1)
+        }
+        (Op::Binary(Binary::And), [x, y]) => literal(f, x).or_else(|| literal(f, y)),
+        _ => None,
+    }
+}
+
+struct AccessPolicy<'a> {
+    f: VerifiedFunction<'a>,
+    domain: DisjointIoDomain,
+    image: &'a Side<'a>,
+}
+
+impl AccessPolicy<'_> {
+    fn register(&self, op: &Operand) -> Option<RegId> {
+        let Op::ReadReg(id, Width::B64) = definition(&self.f, op)?.op else {
+            return None;
+        };
+        Some(id)
+    }
+
+    fn accepts(&self, effect: &MemoryEffect) -> bool {
+        let Some(address) = &effect.address else {
+            return false;
+        };
+        let bytes = u64::from(effect.access.width.bits() / 8);
+        let write = effect.is_write;
+        let d = self.domain;
+        let object = |base: &Operand, max_offset: u64| {
+            let Some(end) = max_offset.checked_add(bytes) else {
+                return false;
+            };
+            if let Some(reg) = self.register(base) {
+                if reg == d.input_pointer() {
+                    return !write && d.max_len().is_none_or(|max| end <= max);
+                }
+                return reg == d.output_pointer()
+                    && end <= DisjointIoDomain::OUTPUT_CAPACITY.into();
+            }
+            !write
+                && literal(&self.f, base).is_some_and(|start| {
+                    self.image
+                        .ranges()
+                        .any(|(lo, hi)| start >= lo && start <= hi && end - 1 <= hi - start)
+                })
+        };
+        if object(address, 0) {
+            return true;
+        }
+        let Some(inst) = definition(&self.f, address) else {
+            return false;
+        };
+        let [a, b] = inst.args.as_slice() else {
+            return false;
+        };
+        if self.register(a) == Some(d.stack_pointer())
+            && let Some(n) = literal(&self.f, b)
+        {
+            let depth = if matches!(inst.op, Op::Binary(Binary::Sub)) {
+                n
+            } else if matches!(inst.op, Op::Binary(Binary::Add)) {
+                n.wrapping_neg()
+            } else {
+                return false;
+            };
+            return depth >= bytes && depth <= d.stack_bytes();
+        }
+        matches!(inst.op, Op::Binary(Binary::Add))
+            && [(a, b), (b, a)].into_iter().any(|(base, index)| {
+                index_bound(&self.f, index).is_some_and(|bound| object(base, bound))
+            })
+    }
+}
+
+impl<F: Fn(u128) -> u128, G: Fn(u128) -> bool> AffineFamily<F, G> {
+    /// Recover permitted regions from the original SSA definitions. Bind the
+    /// result to this immutable candidate, not just its header or effect count.
+    pub fn with_io_effects<'a>(
+        self,
+        transition: &'a TransitionCandidate,
+        function: &Function,
+        domain: DisjointIoDomain,
+        image: &Side<'_>,
+    ) -> Result<AffineFamily<F, EffectRegion<'a, G>>, Compatibility> {
+        let f = VerifiedFunction::verify(function).map_err(|_| Compatibility::IncompleteCut)?;
+        image
+            .validate_io()
+            .map_err(|_| Compatibility::NonScalarEffects)?;
+        if transition
+            .region
+            .body
+            .iter()
+            .any(|b| b.0 as usize >= function.blocks.len())
+        {
+            return Err(Compatibility::IncompleteCut);
+        }
+        let actual = collect_effects(function, &transition.region, None, None);
+        if actual.has_opaque_effect || !actual.observations.is_empty() {
+            return Err(Compatibility::OpaqueEffects);
+        }
+        let policy = AccessPolicy { f, domain, image };
+        let memory = &transition.effects.memory;
+        // A redefined destination or SP needs an invariant beyond this
+        // structural filter. In particular RDX may no longer denote `out`.
+        if transition.region.body.iter().flat_map(|b| &function.blocks[b.0 as usize].insts).any(|i| {
+            matches!(i.op, Op::WriteReg(r, _) if r == domain.output_pointer() || r == domain.stack_pointer())
+        }) || actual.memory.len() != memory.len() || actual.memory.iter().zip(memory).any(|(a, b)| {
+            a.origin.original != b.origin.original || a.is_write != b.is_write ||
+                a.address != b.address || a.access != b.access || !policy.accepts(a)
+        }) {
+            return Err(Compatibility::NonScalarEffects);
+        }
+        let bound = AffineFamily {
+            key: self.key,
+            width: self.width,
+            algebra: self.algebra,
+            evaluate: self.evaluate,
+            region: EffectRegion {
+                region: self.region,
+                transition,
+            },
+        };
+        let compatibility = bound.compatible(transition);
+        if compatibility == Compatibility::Compatible {
+            Ok(bound)
+        } else {
+            Err(compatibility)
+        }
+    }
+}
+
+impl<F: Fn(u128) -> u128, G: ProbeRegion> HypothesisFamily for AffineFamily<F, G> {
     fn compatible(&self, transition: &TransitionCandidate) -> Compatibility {
         let effects = &transition.effects;
         if !transition.cuts.complete || transition.irreducible || transition.region.irreducible {
@@ -193,7 +388,7 @@ impl<F: Fn(u128) -> u128, G: Fn(u128) -> bool> HypothesisFamily for AffineFamily
         {
             Compatibility::OpaqueEffects
         } else if !effects.fp_ops.is_empty()
-            || !effects.memory.is_empty()
+            || !self.region.admits(transition)
             || !effects.device_ops.is_empty()
             || !effects.barriers.is_empty()
             || !effects.havocs.is_empty()
@@ -246,8 +441,12 @@ impl<F: Fn(u128) -> u128, G: Fn(u128) -> bool> HypothesisFamily for AffineFamily
                 }
             }
         }
-        let Some(fit) = AffineFit::fit(self.algebra, self.width, &self.region, &self.evaluate)
-        else {
+        let Some(fit) = AffineFit::fit(
+            self.algebra,
+            self.width,
+            |x| self.region.contains(x),
+            &self.evaluate,
+        ) else {
             return ProposalBatch(Err(ProposalError::OutsideRegion));
         };
         ProposalBatch(Ok(vec![Proposal {
@@ -277,7 +476,7 @@ impl<F: Fn(u128) -> u128, G: Fn(u128) -> bool> HypothesisFamily for AffineFamily
             .into_iter()
             .chain(structured_probes(self.algebra, self.width))
         {
-            if !probe.points().into_iter().all(&self.region) {
+            if !probe.points().into_iter().all(|x| self.region.contains(x)) {
                 continue;
             }
             if !budget.reserve(4) {
