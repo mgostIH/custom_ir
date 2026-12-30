@@ -173,19 +173,26 @@ impl Ledger {
             .saturating_sub(self.reserved(r))
     }
 
+    /// A pool may use its own floor. Unowned allocations, such as seed keys
+    /// for preloaded evidence, must leave every pool's floor intact.
+    fn available(&self, r: Resource, owner: Option<Pool>) -> u64 {
+        let mut available = self.remaining(r);
+        for (p, reserve) in self.held.iter().enumerate() {
+            if Some(p) != owner.map(|pool| pool as usize) {
+                available = available
+                    .saturating_sub(reserve.get(r).saturating_sub(self.reserved[p].get(r)));
+            }
+        }
+        available
+    }
+
     fn fits(&self, unit: &WorkUnit, quantum: Work) -> Result<(), Resource> {
         if let Some(r) = unit.allowance.exceeds(quantum) {
             return Err(r);
         }
+        let owner = Some(unit.stage.pool());
         for r in Resource::ALL {
-            let mut available = self.remaining(r);
-            for (p, reserve) in self.held.iter().enumerate() {
-                if p != unit.stage.pool() as usize {
-                    available = available
-                        .saturating_sub(reserve.get(r).saturating_sub(self.reserved[p].get(r)));
-                }
-            }
-            if unit.allowance.get(r) > available {
+            if unit.allowance.get(r) > self.available(r, owner) {
                 return Err(r);
             }
         }
@@ -219,11 +226,13 @@ impl Ledger {
         }
     }
 
-    fn charge_key(&mut self, additional: u64) {
+    fn charge_key(&mut self, additional: u64, unpublished: u64) {
         let memory = Resource::RetainedStateBytes as usize;
         self.cumulative.0[memory] = self.cumulative.0[memory].saturating_add(additional);
         self.live_bytes += KEY_BYTES;
-        self.high_water_bytes = self.high_water_bytes.max(self.live_bytes);
+        self.high_water_bytes = self
+            .high_water_bytes
+            .max(self.live_bytes.saturating_add(unpublished));
     }
 }
 
@@ -281,6 +290,12 @@ pub struct WorkResult {
 }
 
 impl WorkResult {
+    fn evidence_bytes(&self) -> u64 {
+        self.evidence.as_ref().map_or(0, |(evidence, _)| {
+            u64::try_from(evidence.bytes()).unwrap_or(u64::MAX)
+        })
+    }
+
     pub fn finished(spent: Work) -> Self {
         Self {
             spent,
@@ -638,6 +653,8 @@ impl Scheduler {
         store: &mut EvidenceStore,
         unit: &WorkUnit,
         result: WorkResult,
+        record: u64,
+        unpublished: u64,
     ) -> Result<(), Stop> {
         let exhausted = |limit| Stop::Exhausted {
             unit: Some(unit.id),
@@ -659,12 +676,9 @@ impl Scheduler {
             let memory = Resource::RetainedStateBytes;
             let novel = failure.is_some_and(|(key, _)| !self.failures.contains(&key));
             if novel {
-                let record = u64::try_from(evidence.bytes()).unwrap_or(u64::MAX);
-                let available = unit
-                    .allowance
-                    .get(memory)
-                    .min(self.ledger.remaining(memory));
-                if available.saturating_sub(record) < KEY_BYTES {
+                if unit.allowance.get(memory).saturating_sub(record) < KEY_BYTES
+                    || self.ledger.remaining(memory).saturating_sub(unpublished) < KEY_BYTES
+                {
                     return Err(exhausted(Limit::Resource(memory)));
                 }
                 // Scratch has already been settled; only the additional peak
@@ -686,12 +700,8 @@ impl Scheduler {
             duplicate = !admission.inserted;
             if let Some((key, candidate)) = failure {
                 if novel {
-                    self.ledger.high_water_bytes = self
-                        .ledger
-                        .high_water_bytes
-                        .max(self.ledger.live_bytes.saturating_add(charged.get(memory)));
                     self.ledger
-                        .charge_key(charged.get(memory) - result.spent.get(memory));
+                        .charge_key(charged.get(memory) - result.spent.get(memory), unpublished);
                     self.pool_bytes[pool as usize] += KEY_BYTES;
                     self.failures.insert(key);
                 }
@@ -760,11 +770,11 @@ impl Scheduler {
                 if let Evidence::Failure(failure) = evidence {
                     let key = FailureKey::of(failure);
                     if !self.failures.contains(&key) {
-                        if self.ledger.remaining(memory) < KEY_BYTES {
+                        if self.ledger.available(memory, None) < KEY_BYTES {
                             seed_exhausted = true;
                             break;
                         }
-                        self.ledger.charge_key(KEY_BYTES);
+                        self.ledger.charge_key(KEY_BYTES, 0);
                         self.failures.insert(key);
                     }
                 }
@@ -814,15 +824,15 @@ impl Scheduler {
             };
             results.sort_unstable_by_key(|(unit, _)| unit.id);
             let mut peak = self.ledger.live_bytes;
+            let mut unpublished = 0u64;
             // All siblings have left pending. Make every completion visible
             // before admitting a continuation, regardless of sibling ID order.
             for (unit, result) in &mut results {
-                if let Some((evidence, _)) = &result.evidence {
-                    let bytes = u64::try_from(evidence.bytes()).unwrap_or(u64::MAX);
-                    result.spent = result
-                        .spent
-                        .with(memory, result.spent.get(memory).max(bytes));
-                }
+                let bytes = result.evidence_bytes();
+                unpublished = unpublished.saturating_add(bytes);
+                result.spent = result
+                    .spent
+                    .with(memory, result.spent.get(memory).max(bytes));
                 peak = peak.saturating_add(result.spent.get(memory));
                 self.ledger.settle(unit, result.spent);
                 self.completed.insert(unit.id, result.disposition);
@@ -830,10 +840,15 @@ impl Scheduler {
             }
             self.ledger.high_water_bytes = self.ledger.high_water_bytes.max(peak);
             let mut failure = None;
+            // Scratch is gone, but each result still owns its evidence until
+            // publication. Include the current record and all later siblings
+            // while charging its key, even if the bounded store evicts it.
             for (unit, result) in results {
-                if let Err(stop) = self.publish(store, unit, result) {
+                let record = result.evidence_bytes();
+                if let Err(stop) = self.publish(store, unit, result, record, unpublished) {
                     failure.get_or_insert(stop);
                 }
+                unpublished = unpublished.saturating_sub(record);
             }
             epochs.push(epoch);
             if let Some(stop) = failure {

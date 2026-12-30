@@ -30,12 +30,39 @@ pub struct ExperimentScope {
     pub observation: ObservationKey,
 }
 
-/// The execution/checking subsystem binds the complete subject before
-/// producing a witness. There is no public constructor from an unscoped token.
+/// Consumers supply their own expected subject (`W = ()`). Execution or
+/// checking binds the same identity to an owned witness before admission.
+/// A successful export keeps the binding on the borrowed witness.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EvidenceScope<W> {
+pub struct EvidenceScope<W = ()> {
     pub(crate) scope: ExperimentScope,
     pub(crate) witness: W,
+}
+
+impl From<ExperimentScope> for EvidenceScope {
+    fn from(scope: ExperimentScope) -> Self {
+        Self { scope, witness: () }
+    }
+}
+
+impl<W> EvidenceScope<W> {
+    fn borrowed(&self) -> EvidenceScope<&W> {
+        EvidenceScope {
+            scope: self.scope,
+            witness: &self.witness,
+        }
+    }
+
+    pub fn scope(&self) -> ExperimentScope {
+        self.scope
+    }
+}
+
+impl<'a, W> EvidenceScope<&'a W> {
+    /// Only a scope-checked export, never a raw store record, exposes the token.
+    pub fn witness(&self) -> &'a W {
+        self.witness
+    }
 }
 
 impl EvidenceScope<VerifiedScalarReplay> {
@@ -577,43 +604,76 @@ impl<'a> EvidenceView<'a> {
         }
     }
 
-    pub fn entry(self, id: EvidenceId) -> Option<&'a VerifiedScalarReplay> {
-        let Evidence::Entry { replay, .. } = self.get(id)? else {
-            return None;
-        };
-        Some(&replay.witness)
+    /// All admitted witnesses have this store's immutable scope. Require the
+    /// consumer's binding before inspecting the requested handle or its kind.
+    fn export(
+        self,
+        id: EvidenceId,
+        expected: &EvidenceScope,
+    ) -> Result<&'a Evidence, EvidenceError> {
+        if self.scope() != expected.scope {
+            return Err(EvidenceError::WrongScope);
+        }
+        self.get(id).ok_or(EvidenceError::InvalidDependency)
     }
 
-    pub fn difference(self, id: EvidenceId) -> Option<&'a VerifiedPairedMismatch> {
-        let Evidence::Paired(replay) = self.get(id)? else {
-            return None;
+    pub fn entry(
+        self,
+        id: EvidenceId,
+        expected: &EvidenceScope,
+    ) -> Result<EvidenceScope<&'a VerifiedScalarReplay>, EvidenceError> {
+        let Evidence::Entry { replay, .. } = self.export(id, expected)? else {
+            return Err(EvidenceError::InvalidDependency);
         };
-        Some(&replay.witness)
+        Ok(replay.borrowed())
     }
 
-    pub fn exclusion(self, id: EvidenceId, predicate: u64) -> Option<&'a ExclusionProof> {
-        let Evidence::Exclusion(proof) = self.get(id)? else {
-            return None;
+    pub fn difference(
+        self,
+        id: EvidenceId,
+        expected: &EvidenceScope,
+    ) -> Result<EvidenceScope<&'a VerifiedPairedMismatch>, EvidenceError> {
+        let Evidence::Paired(replay) = self.export(id, expected)? else {
+            return Err(EvidenceError::InvalidDependency);
         };
-        (proof.witness.key().predicate_id == predicate).then_some(&proof.witness)
+        Ok(replay.borrowed())
+    }
+
+    pub fn exclusion(
+        self,
+        id: EvidenceId,
+        predicate: u64,
+        expected: &EvidenceScope,
+    ) -> Result<EvidenceScope<&'a ExclusionProof>, EvidenceError> {
+        let Evidence::Exclusion(proof) = self.export(id, expected)? else {
+            return Err(EvidenceError::InvalidDependency);
+        };
+        if proof.witness.key().predicate_id != predicate {
+            return Err(EvidenceError::InvalidDependency);
+        }
+        Ok(proof.borrowed())
     }
 
     /// Preserve the original transition evidence. In particular a guarded edge
     /// cannot become unconditional because the current DFA assigned it labels.
-    pub fn ice_edge(self, id: EvidenceId) -> Option<(DfaIdentity, IceEdge)> {
+    pub fn ice_edge(
+        self,
+        id: EvidenceId,
+        expected: &EvidenceScope,
+    ) -> Result<(DfaIdentity, IceEdge), EvidenceError> {
         let Evidence::Implication {
             step,
             dfa,
             source,
             destination,
-        } = self.get(id)?
+        } = self.export(id, expected)?
         else {
-            return None;
+            return Err(EvidenceError::InvalidDependency);
         };
-        let Evidence::Transition(raw) = self.get(*step)? else {
-            return None;
+        let Some(Evidence::Transition(raw)) = self.get(*step) else {
+            return Err(EvidenceError::InvalidDependency);
         };
-        Some((
+        Ok((
             *dfa,
             IceEdge {
                 source: raw.source,
@@ -685,7 +745,14 @@ mod tests {
             .insert(proof.clone(), Retention::Pinned)
             .expect("matching scope")
             .id;
-        assert_eq!(db.view().exclusion(id, 8).expect("predicate").key(), key);
+        let expected = EvidenceScope::from(scope);
+        let exported = db.view().exclusion(id, 8, &expected).expect("predicate");
+        assert_eq!(exported.scope(), scope);
+        assert_eq!(exported.witness().key(), key);
+        assert_eq!(
+            db.view().exclusion(id, 9, &expected),
+            Err(EvidenceError::InvalidDependency)
+        );
         for changed in [
             ExperimentScope {
                 memory: 11,
@@ -696,6 +763,10 @@ mod tests {
                 ..scope
             },
         ] {
+            assert_eq!(
+                db.view().exclusion(id, 8, &changed.into()),
+                Err(EvidenceError::WrongScope)
+            );
             let mut other = db.fork_scope(changed, Epochs::default()).expect("fork");
             assert_eq!(
                 other.insert(proof.clone(), Retention::Pinned),

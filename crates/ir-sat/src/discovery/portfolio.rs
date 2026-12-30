@@ -277,15 +277,16 @@ impl<F: Fn(u128) -> u128, G: Fn(u128) -> bool> HypothesisFamily for AffineFamily
             .into_iter()
             .chain(structured_probes(self.algebra, self.width))
         {
+            if !probe.points().into_iter().all(&self.region) {
+                continue;
+            }
             if !budget.reserve(4) {
                 return ProbeBatch {
                     probes,
                     truncated: true,
                 };
             }
-            if probe.points().into_iter().all(&self.region) {
-                probes.push(probe);
-            }
+            probes.push(probe);
         }
         ProbeBatch {
             probes,
