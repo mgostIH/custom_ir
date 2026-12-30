@@ -529,10 +529,14 @@ fn stutter_coalesces_only_same_phase_variable_slots() {
     graph.nodes[1].edges[0].rank = vec![alias, x];
     both.product = Some(graph);
     verify_v3(&both).expect("distinct variable nodes denote one unchanged in-flight value");
-    bad(&both, |m| {
-        // The moving arm maps d to initial, not to an arbitrary Var(d).
-        m.product.as_mut().expect("graph").nodes[0].edges[0].rank[1] = alias;
-    });
+    let mut wrong_moving = both.clone();
+    // The moving arm maps d to initial, not to an arbitrary Var(d).
+    wrong_moving.product.as_mut().expect("graph").nodes[0].edges[0].rank[1] = alias;
+    let err = verify_v3(&wrong_moving).expect_err("wrong moving binding must fail");
+    assert!(
+        err.to_string().contains("wrong parameter image"),
+        "expected 'wrong parameter image', got: {err}"
+    );
     bad(&both, |m| {
         // The right move cannot bind the left stuttering variable to a different value.
         let right = &mut m.theorem.inductions[1].phases;
