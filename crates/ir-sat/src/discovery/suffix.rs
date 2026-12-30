@@ -6,11 +6,13 @@ use super::continuation::{
     ContinuationInterface, ContinuationMemory, ExtraByteTreatment, FinishError, PaddingPolicy, end,
 };
 use crate::{
+    compare::{DisjointIoDomain, Immutable, RomPool, SegmentWork, Side},
+    equiv::relational::io,
     proof::{AttemptBudget, Exhaustion, Peaks, Solver, Term, Work},
     receipt::Program,
     word,
 };
-use arch_common::{abi::SYSV, registers::x86};
+use arch_common::registers::x86;
 use ir_core::{
     ast::{self, Access, BlockId, Endian, Op, Operand, RegId, ValueId, Width},
     provenance::Site,
@@ -27,6 +29,29 @@ pub struct GuardedCheck {
     pub condition: Term,
 }
 
+/// Symbolic placement shared by the length templates of one compiler. RAM
+/// contains the cut's arbitrary output and private bytes; the suffix and
+/// original return word are overlaid at their respective symbolic locations.
+#[derive(Clone, Copy, Debug)]
+pub struct IoSymbols {
+    pub input: Term,
+    pub output: Term,
+    pub return_slot: Term,
+    pub return_pc: Term,
+    pub ram: Term,
+}
+
+/// The typed public result on placements satisfying `guard`. Each byte is
+/// the actual final byte, including the initial value on a no-store path.
+#[derive(Clone, Debug)]
+pub struct IoFinish {
+    pub domain: DisjointIoDomain,
+    pub placement: IoSymbols,
+    pub guard: Term,
+    pub rax: Term,
+    pub output: Box<[Term]>,
+}
+
 /// The symbolic suffix slots and the original guarded proof obligations.
 /// The result is published only after totality and independence checks.
 #[derive(Debug)]
@@ -37,10 +62,17 @@ pub struct CompiledFinish {
     terminal_checks: Vec<GuardedCheck>,
     arbitrary: Vec<Term>,
     result: Term,
+    io: Option<Box<IoFinish>>,
     covered: Term,
 }
 
 impl CompiledFinish {
+    fn roots(&self) -> Vec<Term> {
+        std::iter::once(self.result)
+            .chain(self.io.iter().flat_map(|io| io.output.iter().copied()))
+            .collect()
+    }
+
     fn retained_bytes(&self) -> u64 {
         // Count allocated capacity, not just the occupied part of each
         // buffer. The map stores the key and template inline.
@@ -49,7 +81,11 @@ impl CompiledFinish {
             + self.guards.capacity() * size_of::<(BlockId, Term)>()
             + self.access_checks.capacity() * size_of::<GuardedCheck>()
             + self.terminal_checks.capacity() * size_of::<GuardedCheck>()
-            + self.arbitrary.capacity() * size_of::<Term>()) as u64
+            + self.arbitrary.capacity() * size_of::<Term>()
+            + self
+                .io
+                .as_ref()
+                .map_or(0, |io| size_of::<IoFinish>() + size_of_val(&*io.output))) as u64
     }
 
     pub fn suffix_slots(&self) -> &[Term] {
@@ -67,6 +103,10 @@ impl CompiledFinish {
     pub fn arbitrary_inputs(&self) -> &[Term] {
         &self.arbitrary
     }
+    pub fn observation(&self) -> Option<&IoFinish> {
+        self.io.as_deref()
+    }
+    /// Boolean in the two-argument profile; the full result word for I/O.
     pub fn result(&self) -> Term {
         self.result
     }
@@ -81,6 +121,7 @@ pub struct CertifiedContinuation<'a> {
     memory: ContinuationMemory<'a>,
     suffix: Box<[u8]>,
     result: Term,
+    io: Option<Box<IoFinish>>,
     arena: u64,
 }
 
@@ -98,20 +139,24 @@ impl<'a> CertifiedContinuation<'a> {
         &self.suffix
     }
     pub fn result(&self, solver: &Solver) -> Option<Term> {
-        (self.arena == solver.arena_id()).then_some(self.result)
+        (self.io.is_none() && self.arena == solver.arena_id()).then_some(self.result)
+    }
+    pub fn observation(&self, solver: &Solver) -> Option<&IoFinish> {
+        self.io
+            .as_deref()
+            .filter(|_| self.arena == solver.arena_id())
     }
 
     /// A cut reached with a different remaining length may also contain
     /// cached length-dependent history. Without a separate prefix argument
     /// the re-based observation is a feature only.
-    pub fn at_remaining(self, remaining: u64) -> Experiment<'a> {
-        if self.suffix.len() as u64 == remaining {
+    pub fn at_remaining(self, solver: &Solver, remaining: u64) -> Option<Experiment<'a>> {
+        let result = self.result(solver)?;
+        Some(if self.suffix.len() as u64 == remaining {
             Experiment::Certified(self)
         } else {
-            Experiment::Synthetic {
-                result: self.result,
-            }
-        }
+            Experiment::Synthetic { result }
+        })
     }
 }
 
@@ -126,6 +171,8 @@ pub enum Experiment<'a> {
 pub struct FinishCompiler<'a, 's> {
     interface: ContinuationInterface<'a>,
     input_slots: BTreeMap<RegId, Term>,
+    entry_slots: BTreeMap<RegId, Term>,
+    symbols: Option<IoSymbols>,
     templates: BTreeMap<usize, CompiledFinish>,
     retained_bytes: u64,
     pub(super) s: &'s mut Solver,
@@ -174,10 +221,32 @@ impl<'a, 's> FinishCompiler<'a, 's> {
                 )
             })
             .collect();
+        let mut entry_slots = BTreeMap::new();
+        if interface.domain.is_some() {
+            for (&reg, width) in &interface.history {
+                if io::preserved(reg) {
+                    let entry = if reg == x86::DF {
+                        s.bv_zero(1)
+                    } else {
+                        s.declare_bv(&format!("entry_r{}", reg.0), width.bits().into())
+                    };
+                    entry_slots.insert(reg, entry);
+                }
+            }
+        }
+        let symbols = interface.domain.map(|_| IoSymbols {
+            input: s.declare_bv("cut_input", 64),
+            output: s.declare_bv("cut_output", 64),
+            return_slot: s.declare_bv("return_slot", 64),
+            return_pc: s.declare_bv("return_pc", 64),
+            ram: s.declare_array("cut_ram", 64, 8),
+        });
         charge(s, budget, before)?;
         Ok(Self {
             interface,
             input_slots,
+            entry_slots,
+            symbols,
             templates: BTreeMap::new(),
             retained_bytes: 0,
             s,
@@ -187,6 +256,11 @@ impl<'a, 's> FinishCompiler<'a, 's> {
 
     pub fn input_slots(&self) -> &BTreeMap<RegId, Term> {
         &self.input_slots
+    }
+    /// Original ABI saved cells referenced by the I/O guard and return
+    /// obligations. Bind these to the entry, never to the residual cut.
+    pub fn entry_slots(&self) -> &BTreeMap<RegId, Term> {
+        &self.entry_slots
     }
     pub fn templates(&self) -> &BTreeMap<usize, CompiledFinish> {
         &self.templates
@@ -224,16 +298,79 @@ impl<'a, 's> FinishCompiler<'a, 's> {
                     ..Peaks::default()
                 },
             )?;
-            let suffix_slots = (0..length)
+            let suffix_slots: Vec<_> = (0..length)
                 .map(|i| self.s.declare_bv(&format!("suffix_{length}_{i}"), 8))
                 .collect();
             let mut regs = self.input_slots.clone();
             let cut = &self.interface;
-            regs.insert(cut.cursor(), self.s.bv_u64(cut.memory.cursor, 64));
-            regs.insert(cut.remaining(), self.s.bv_u64(length as u64, 64));
-            regs.insert(x86::RSP, self.s.bv_u64(cut.memory.stack_pointer, 64));
+            let side = Side {
+                image: Immutable(cut.memory.readonly),
+                table: None,
+            };
+            let n = self.s.bv_u64(length as u64, 64);
+            regs.insert(cut.remaining(), n);
+            let mut memory = None;
+            let mut layout = None;
+            let mut io = None;
+            let s = &mut *self.s;
+            let result = if let (Some(domain), Some(p)) = (cut.domain, self.symbols) {
+                let depth = s.bv_u64(cut.memory.return_slot - cut.memory.stack_pointer, 64);
+                regs.insert(cut.cursor(), p.input);
+                regs.insert(domain.output_pointer(), p.output);
+                regs.insert(cut.abi.stack_pointer, s.bvsub(p.return_slot, depth));
+                let placement = io::Layout {
+                    domain,
+                    length: n,
+                    input: p.input,
+                    output: p.output,
+                    sp: p.return_slot,
+                    return_pc: p.return_pc,
+                };
+                let mut guard = placement.guard(s, side.ranges());
+                // Without a prefix proof a written cut cell is independent of
+                // its entry value. Never assume that the prefix restored it.
+                for (&reg, &entry) in &self.entry_slots {
+                    if !cut.written_before_cut.contains(&reg) {
+                        let same = io::restored(s, reg, entry, regs[&reg]);
+                        guard = s.and2(guard, same);
+                    }
+                }
+                let mut ram = p.ram;
+                for (i, &byte) in suffix_slots.iter().enumerate() {
+                    let offset = s.bv_u64(i as u64, 64);
+                    let address = s.bvadd(p.input, offset);
+                    ram = s.store(ram, address, byte);
+                }
+                for i in 0..8 {
+                    let offset = s.bv_u64(i.into(), 64);
+                    let address = s.bvadd(p.return_slot, offset);
+                    let byte = s.extract(p.return_pc, i * 8 + 7, i * 8);
+                    ram = s.store(ram, address, byte);
+                }
+                layout = Some(placement);
+                memory = Some(ram);
+                let rax = s.bv_zero(64);
+                io = Some(Box::new(IoFinish {
+                    domain,
+                    placement: p,
+                    guard,
+                    rax,
+                    output: placement
+                        .output_bytes(s, p.ram, domain.observation().output_bytes)
+                        .into(),
+                }));
+                rax
+            } else {
+                regs.insert(cut.cursor(), s.bv_u64(cut.memory.cursor, 64));
+                regs.insert(
+                    cut.abi.stack_pointer,
+                    s.bv_u64(cut.memory.stack_pointer, 64),
+                );
+                s.ff()
+            };
             let entry = Frame {
                 regs,
+                memory,
                 path: self.s.tt(),
                 locals: BTreeMap::new(),
                 scratch: BTreeMap::new(),
@@ -244,12 +381,18 @@ impl<'a, 's> FinishCompiler<'a, 's> {
                 access_checks: Vec::new(),
                 terminal_checks: Vec::new(),
                 arbitrary: Vec::new(),
-                result: self.s.ff(),
+                result,
+                io,
                 covered: self.s.ff(),
             };
             charge(self.s, self.budget, before)?;
             let builder = Builder {
                 cut,
+                layout,
+                side: &side,
+                saved: &self.entry_slots,
+                work: SegmentWork::default(),
+                roms: RomPool::default(),
                 s: self.s,
                 budget: self.budget,
                 finish,
@@ -291,8 +434,15 @@ impl<'a, 's> FinishCompiler<'a, 's> {
             .map(|(&slot, &byte)| (slot, self.s.bv_u64(byte.into(), 8)))
             .collect::<Vec<_>>();
         // substitute_pairs keeps every suffix-independent node by identity.
+        let mut io = finish.io.clone();
         let result = if pairs.is_empty() {
             finish.result
+        } else if let Some(io) = &mut io {
+            let roots = finish.roots();
+            let results = self.s.substitute_pairs(&roots, &pairs);
+            io.rax = results[0];
+            io.output.copy_from_slice(&results[1..]);
+            io.rax
         } else {
             self.s.substitute_pairs(&[finish.result], &pairs)[0]
         };
@@ -303,6 +453,7 @@ impl<'a, 's> FinishCompiler<'a, 's> {
             memory: self.interface.memory,
             suffix: suffix.into(),
             result,
+            io,
             arena: self.s.arena_id(),
         })
     }
@@ -311,6 +462,7 @@ impl<'a, 's> FinishCompiler<'a, 's> {
 #[derive(Clone)]
 struct Frame {
     path: Term,
+    memory: Option<Term>,
     regs: BTreeMap<RegId, Term>,
     locals: BTreeMap<ValueId, Term>,
     scratch: BTreeMap<u64, Term>,
@@ -346,6 +498,11 @@ fn merge<K: Ord>(
 
 struct Builder<'a, 'b> {
     cut: &'b ContinuationInterface<'a>,
+    layout: Option<io::Layout>,
+    side: &'b Side<'a>,
+    saved: &'b BTreeMap<RegId, Term>,
+    work: SegmentWork,
+    roms: RomPool<'b>,
     s: &'b mut Solver,
     budget: &'b mut AttemptBudget,
     finish: CompiledFinish,
@@ -375,7 +532,10 @@ impl Builder<'_, '_> {
             }
             Entry::Occupied(mut v) => {
                 let other = v.get_mut();
-                let cells = other.regs.len() + other.locals.len() + other.scratch.len();
+                let cells = other.regs.len()
+                    + other.locals.len()
+                    + other.scratch.len()
+                    + usize::from(other.memory.is_some());
                 self.budget.reserve(
                     Work {
                         merge_cells: cells as u64,
@@ -386,6 +546,11 @@ impl Builder<'_, '_> {
                 merge(self.s, frame.path, &mut other.regs, &frame.regs);
                 merge(self.s, frame.path, &mut other.locals, &frame.locals);
                 merge(self.s, frame.path, &mut other.scratch, &frame.scratch);
+                if let (Some(dst), Some(src)) = (&mut other.memory, frame.memory)
+                    && *dst != src
+                {
+                    *dst = self.s.ite(frame.path, src, *dst);
+                }
                 other.path = self.s.or2(other.path, frame.path);
             }
         }
@@ -506,13 +671,18 @@ impl Builder<'_, '_> {
                 flag
             }
             Op::ReadMem(access) | Op::WriteMem(access) => {
-                let addr = self
-                    .s
-                    .bv_value(args[0])
-                    .and_then(BvVal::to_u64)
-                    .ok_or(FinishError::Unsupported(site))?;
-                let Some(v) = self.transfer(frame, site, *access, addr, args.get(1).copied())?
-                else {
+                let store = args.get(1).copied();
+                let value = if let Some(layout) = self.layout {
+                    self.transfer_io(frame, site, *access, args[0], store, layout)?
+                } else {
+                    let addr = self
+                        .s
+                        .bv_value(args[0])
+                        .and_then(BvVal::to_u64)
+                        .ok_or(FinishError::Unsupported(site))?;
+                    self.transfer(frame, site, *access, addr, store)?
+                };
+                let Some(v) = value else {
                     return Ok(());
                 };
                 v
@@ -555,6 +725,57 @@ impl Builder<'_, '_> {
         };
         frame.locals.insert(inst.results[0].id, value);
         Ok(())
+    }
+
+    fn transfer_io(
+        &mut self,
+        frame: &mut Frame,
+        site: Site,
+        access: Access,
+        address: Term,
+        store: Option<Term>,
+        layout: io::Layout,
+    ) -> Result<Option<Term>> {
+        if self.s.width(address) != 64
+            || !access.width.bits().is_multiple_of(8)
+            || access.endian != Endian::Little
+        {
+            return Err(FinishError::InvalidAccess(site));
+        }
+        let count = u64::from(access.width.bits() / 8);
+        self.work
+            .charge(count as usize + self.side.span_count())
+            .map_err(|_| FinishError::Exhausted(Exhaustion::BudgetExceeded("memory transfers")))?;
+        let allowed = layout.permits(self.s, address, count, store.is_some(), self.side);
+        let aligned = self.s.aligned(address, access.align.into());
+        self.finish.access_checks.push(GuardedCheck {
+            site,
+            guard: frame.path,
+            condition: self.s.and2(allowed, aligned),
+        });
+        let ram = frame.memory.as_mut().expect("symbolic I/O RAM");
+        if let Some(value) = store {
+            for i in 0..count {
+                let offset = self.s.bv_u64(i, 64);
+                let at = self.s.bvadd(address, offset);
+                let shift = i as u32 * 8;
+                let byte = self.s.extract(value, shift + 7, shift);
+                *ram = self.s.store(*ram, at, byte);
+            }
+            Ok(None)
+        } else {
+            self.work
+                .read(
+                    self.s,
+                    address,
+                    *ram,
+                    access,
+                    Some(self.side),
+                    &mut self.roms,
+                )
+                .map(Some)
+                .map_err(|_| FinishError::Unsupported(site))
+        }
     }
 
     fn transfer(
@@ -656,11 +877,39 @@ impl Builder<'_, '_> {
         {
             return Err(FinishError::Unsupported(site));
         }
-        let sp = *frame.regs.get(&x86::RSP).ok_or(FinishError::InvalidCut)?;
+        let sp = *frame
+            .regs
+            .get(&self.cut.abi.stack_pointer)
+            .ok_or(FinishError::InvalidCut)?;
         let rax = *frame
             .regs
-            .get(&SYSV.results[0])
+            .get(&self.cut.abi.results[0])
             .ok_or(FinishError::InvalidCut)?;
+        if let Some(layout) = self.layout {
+            let mut valid = layout.returned(self.s, sp, context, target);
+            for (&reg, &initial) in self.saved {
+                let restored = io::restored(self.s, reg, initial, frame.regs[&reg]);
+                valid = self.s.and2(valid, restored);
+            }
+            self.finish.terminal_checks.push(GuardedCheck {
+                site,
+                guard: frame.path,
+                condition: valid,
+            });
+            self.finish.covered = self.s.or2(self.finish.covered, frame.path);
+            let io = self.finish.io.as_mut().expect("typed I/O observation");
+            io.rax = self.s.ite(frame.path, rax, io.rax);
+            self.finish.result = io.rax;
+            let bytes = layout.output_bytes(
+                self.s,
+                frame.memory.expect("I/O RAM"),
+                layout.domain.observation().output_bytes,
+            );
+            for (dst, src) in io.output.iter_mut().zip(bytes) {
+                *dst = self.s.ite(frame.path, src, *dst);
+            }
+            return Ok(());
+        }
         let eax = self.s.extract(rax, 31, 0);
         let one = self.s.bv_u64(1, 32);
         let result = self.s.eq(eax, one);
@@ -694,12 +943,21 @@ impl Builder<'_, '_> {
             let ok = self.s.implies(check.guard, check.condition);
             valid = self.s.and2(valid, ok);
         }
-        let bad = self.s.not(valid);
+        let guard = self
+            .finish
+            .io
+            .as_ref()
+            .map_or_else(|| self.s.tt(), |io| io.guard);
+        let invalid = self.s.not(valid);
+        let bad = self.s.and2(guard, invalid);
         charge(self.s, self.budget, before)?;
         reject_if_possible(self.s, self.budget, bad, FinishError::UndefinedTerminal)?;
         // Syntactic independence is sufficient, not necessary. Fall back to
         // a two-copy miter if the simplifying arena retained any suspect slot.
-        let roots = [self.finish.result];
+        if self.finish.arbitrary.is_empty() {
+            return Ok(());
+        }
+        let roots = self.finish.roots();
         let arbitrary: BTreeSet<_> = self.finish.arbitrary.iter().copied().collect();
         let before = self.s.len();
         let mut pairs = Vec::new();
@@ -710,9 +968,14 @@ impl Builder<'_, '_> {
             }
         }
         if !pairs.is_empty() {
-            let other = self.s.substitute_pairs(&roots, &pairs)[0];
-            let same = self.s.eq(roots[0], other);
-            let differs = self.s.not(same);
+            let other = self.s.substitute_pairs(&roots, &pairs);
+            let mut same = self.s.tt();
+            for (&a, b) in roots.iter().zip(other) {
+                let equal = self.s.eq(a, b);
+                same = self.s.and2(same, equal);
+            }
+            let changed = self.s.not(same);
+            let differs = self.s.and2(guard, changed);
             charge(self.s, self.budget, before)?;
             reject_if_possible(
                 self.s,

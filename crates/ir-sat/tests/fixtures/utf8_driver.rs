@@ -505,6 +505,8 @@ fn signatures(image: &Image, program: &Program, dfa: &FrozenDfa, arena: &WordAre
             );
         }
         slots = compiler.input_slots().clone();
+        let foreign = compiler.specialize(&[0x80, 0x80]).expect("same suffix");
+        assert!(foreign.at_remaining(&Solver::new(), 1).is_none());
         let sample = compiler
             .specialize(&[0x80, 0x80])
             .expect("re-use length two");
@@ -512,13 +514,13 @@ fn signatures(image: &Image, program: &Program, dfa: &FrozenDfa, arena: &WordAre
             sample.result(compiler.solver()),
             Some(classifier.results(compiler.solver()).expect("same arena")[2])
         );
-        let Experiment::Certified(checked) = sample.at_remaining(2) else {
+        let Some(Experiment::Certified(checked)) = sample.at_remaining(compiler.solver(), 2) else {
             panic!("not certified")
         };
         assert_eq!(checked.cut(), block);
         assert!(std::ptr::eq(checked.program(), program));
         assert_eq!(checked.suffix(), &[0x80, 0x80]);
-        let Experiment::Synthetic { result } = checked.at_remaining(1) else {
+        let Some(Experiment::Synthetic { result }) = checked.at_remaining(compiler.solver(), 1) else {
             panic!("a spliced length is not an original continuation")
         };
         assert_eq!(
@@ -526,7 +528,7 @@ fn signatures(image: &Image, program: &Program, dfa: &FrozenDfa, arena: &WordAre
             classifier.results(compiler.solver()).expect("same arena")[2]
         );
     }
-    assert_eq!(budget.spent().experiments, 7);
+    assert_eq!(budget.spent().experiments, 8);
     assert!(classifier.defined(&Solver::new()).is_none());
     let code = Executable::new(program.original().function()).expect("L0");
     for (q, &id) in dfa.dfa().access_words.iter().enumerate() {

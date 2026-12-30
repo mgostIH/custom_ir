@@ -9,6 +9,8 @@ use crate::compare::{CompareStats, Contract, Divergence, Observe, ProjectionPart
 use crate::proof::{self, Cut, Discharge, Goal, Product, Segment};
 
 mod align;
+pub(crate) mod differential;
+pub(crate) mod io;
 mod predicates;
 mod stream;
 pub use stream::{StreamSchedule, compare_stream};
@@ -77,23 +79,31 @@ struct EnginePlan<'a> {
     stats: &'a mut CompareStats,
 }
 
+/// Concrete witnesses and symbolic comparisons must bind the same owners and
+/// ABI register widths before either accepts an entry state.
+fn comparison_bank(fs: [&Function; 2], c: &Contract) -> Result<BTreeMap<RegId, Width>, String> {
+    let mut bank = register_widths(fs)?;
+    plan_registers(fs, c.calls, c.sides.each_ref().map(|side| receipt::RamHost::Comparison(c, side)), &mut bank)?;
+    for (&id, &width) in &c.entry_widths {
+        if bank.insert(id, width).is_some_and(|w| w != width) {
+            return Err(format!("contract: reg{} disagrees with ABI width", id.0));
+        }
+    }
+    if let Some(domain) = c.disjoint_io { io::plan(fs, c, domain, &mut bank)?; }
+    if let Some(id) = c.registers.iter().find(|id| !bank.contains_key(id)) {
+        return Err(format!("contract: reg{} has no declared width", id.0));
+    }
+    if let Some(stack) = c.private_stack
+        && (!bank.contains_key(&stack.sp) || !stack.alignment.is_power_of_two() || c.entry_stack_residue >= stack.alignment)
+    {
+        return Err("contract: expected a declared SP, power-of-two alignment, and residue < alignment".into());
+    }
+    Ok(bank)
+}
+
 impl<'a> EnginePlan<'a> {
     fn new(fs: [&'a Function; 2], c: &'a Contract<'a>, stats: &'a mut CompareStats) -> Result<Self, String> {
-        let mut bank = register_widths(fs)?;
-        plan_registers(fs, c.calls, c.sides.each_ref().map(|side| receipt::RamHost::Comparison(c, side)), &mut bank)?;
-        for (&id, &width) in &c.entry_widths {
-            if bank.insert(id, width).is_some_and(|w| w != width) {
-                return Err(format!("contract: reg{} disagrees with ABI width", id.0));
-            }
-        }
-        if let Some(id) = c.registers.iter().find(|id| !bank.contains_key(id)) {
-            return Err(format!("contract: reg{} has no declared width", id.0));
-        }
-        if let Some(stack) = c.private_stack
-            && (!bank.contains_key(&stack.sp) || !stack.alignment.is_power_of_two() || c.entry_stack_residue >= stack.alignment)
-        {
-            return Err("contract: expected a declared SP, power-of-two alignment, and residue < alignment".into());
-        }
+        let bank = comparison_bank(fs, c)?;
         Ok(Self { fs, contract: c, bank, config: Config::default(), stats })
     }
 
@@ -128,6 +138,7 @@ fn admit_domain(e: &mut Engine<'_>, c: &Contract) -> Result<(), RamError> {
     e.deps = None;
     e.canonical_48 = c.canonical_48;
     e.force_original = c.force_original;
+    if let Some(domain) = c.disjoint_io { return io::admit(e, c, domain); }
     for (&id, &bits) in &c.zero_extend {
         let Some(&word) = e.initial.get(&id) else { return Err(RamFailure::Contract.error(format!("contract: unknown reg{}", id.0))); };
         let width = e.s.width(word);
@@ -207,6 +218,10 @@ impl<'a> Engine<'a> {
         // propagate that as a state-local failure with a full term store.
         if self.s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
         let mut out = segment?;
+        if let Some(pair) = self.io {
+            io::project(self, pair[side_index], &mut out);
+            return Ok(out);
+        }
         out.registers = self.initial.keys().zip(&out.registers)
             .filter_map(|(id, &t)| c.registers.contains(id).then_some(t)).collect();
         if c.observe != Observe::Ram { out.memory = self.memory; }
@@ -324,7 +339,13 @@ pub(crate) fn complete(
             // the paths both sides finished, never infer equivalence from this query.
             let bad = segment.violation(&mut e.s);
             model = solve(&mut e.s, &[e.domain, bad, l.covered, r.covered])?
-                .ok_or_else(|| RamFailure::SegmentBudget.error("block or state budget exhausted"))?;
+                .ok_or_else(|| {
+                    if c.disjoint_io.is_some() && [l.clipped, r.clipped].iter().all(|&x| is_false(&e.s, x)) {
+                        RamFailure::Contract.error("disjoint I/O: not every path is a safe, restored ABI return")
+                    } else {
+                        RamFailure::SegmentBudget.error("block or state budget exhausted")
+                    }
+                })?;
         }
         replay(e, &model, fs, c, limits)
     })
@@ -1051,6 +1072,25 @@ mod tests {
             assert_eq!(remaining.max_gates, cap.saturating_sub(stats.gates));
             assert!(remaining.max_ticks < initial_ticks);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn io_replay_exhaustion_is_a_segment_budget_failure() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @entry() -> () { entry: ret }")?;
+        let fs = [&f; 2];
+        let c = Contract {
+            disjoint_io: Some(crate::compare::DisjointIoDomain::new(0, Some(0))?),
+            ..Contract::default()
+        };
+        let bank = comparison_bank(fs, &c)?;
+        let mut engine = Engine::new(Solver::new(), &f, &bank, None)?;
+        admit_domain(&mut engine, &c)?;
+        let model = solve(&mut engine.s, &[engine.domain])?.ok_or("empty domain")?;
+        let limits = RamLimits { max_blocks: 0, ..RamLimits::default() };
+        let error = engine.witness(&model, fs, c.calls, limits, Some(&c))
+            .err().ok_or("zero-block replay unexpectedly completed")?;
+        assert_eq!(error.failure, RamFailure::SegmentBudget, "{error:?}");
         Ok(())
     }
 
