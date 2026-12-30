@@ -4,6 +4,7 @@
 
 - [`README.md`](../README.md) — project overview, quick start, and workspace layout.
 - [`crates/ir-sdk/API.md`](../crates/ir-sdk/API.md) — public typed `ir-sdk` API reference.
+- [`docs/rounds/R103.md`](rounds/R103.md) — Round 103 completion report (`sat_solver` `2cc70425`, `custom_ir` `23cfaee5`), `C1` normative CNF parity, `H1`/`H2` solver hygiene & embedded substitution, `M1`/`A1` symbolic `Array` RAM & Path 1 array bridge (`v3r2`), `W2` `DisjointIoDomain` & 3-fill falsifier, and `21/21` V34 parity.
 - [`docs/rounds/R102.md`](rounds/R102.md) — Round 102 completion report (`sat_solver` `f0fdef39`, `custom_ir` `0b331bf1`), `T1`/`T2` telemetry, `ProofOrigin::RawTerms` & raw proof spine, `SLR1` `LratProfile::{RupOnly, RupRat}`, symbolic `theorem_v3`, W7 uniform contract v2, stripped-ELF admission, and `21/21` V34 parity.
 - [`docs/rounds/R101.md`](rounds/R101.md) — Round 101 completion report (`sat_solver` `9b28d49c`, `custom_ir` `0d700500`), `W6-A..F` (89+5 originals, 28/28 mutants), `W7` 12-family stripped-ELF blind corpus & honest 10-arm runner (`1,920/1,920` indexed, `0` false equivalences), and `21/21` V34 parity.
 - [`docs/rounds/R101-ablation.md`](rounds/R101-ablation.md) — Round 101 `W7` blind evaluation, 12-family proof/mutant matrix, and `§5.24` non-negotiable release criteria report.
