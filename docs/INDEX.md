@@ -4,6 +4,8 @@
 
 - [`README.md`](../README.md) — project overview, quick start, and workspace layout.
 - [`crates/ir-sdk/API.md`](../crates/ir-sdk/API.md) — public typed `ir-sdk` API reference.
+- [`docs/rounds/R101.md`](rounds/R101.md) — Round 101 completion report (`sat_solver` `9b28d49c`, `custom_ir` `0d700500`), `W6-A..F` (89+5 originals, 28/28 mutants), `W7` 12-family stripped-ELF blind corpus & honest 10-arm runner (`1,920/1,920` indexed, `0` false equivalences), and `21/21` V34 parity.
+- [`docs/rounds/R101-ablation.md`](rounds/R101-ablation.md) — Round 101 `W7` blind evaluation, 12-family proof/mutant matrix, and `§5.24` non-negotiable release criteria report.
 - [`docs/rounds/R100.md`](rounds/R100.md) — Round 100 completion report (`sat_solver` `9b28d49c`, `custom_ir` `3d0a72dd`), `15_simd_utf8_equivalence` (unbounded scalar ≡ SSSE3 UTF-8 + 100 finite `cert-v2` instances + 10/10 mutants), `W2-D1` differential discovery portfolio & scheduler, `W7 B0` blind stripped-binary harness, and `21/21` V34 parity.
 - [`docs/rounds/R99.md`](rounds/R99.md) — Round 99 completion report (`sat_solver` `9b28d49c`, `custom_ir` `889848a0`), standalone `custom-ir-theorem-cert-v2` checker, SSSE3 UTF-8 continuations & vector lemmas, relational ICE Stages 1–3 & Frozen-DFA coordinator, and `21/21` V34 parity.
 - [`docs/rounds/R98.md`](rounds/R98.md) — Round 98 completion report (`sat_solver` `9b28d49c`, `custom_ir` `b4259ba8`), standalone array/circuit/LRAT checker (`ir-cert-check`), `sat-proof-elab`, transition slicer, residual `L*`, `C7–C11` end-to-end verification, and `21/21` V34 parity.
