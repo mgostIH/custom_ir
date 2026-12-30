@@ -1605,6 +1605,10 @@ fn counterexample_query_exhaustion_routes_to_unsupported_not_candidate() {
         },
     );
     assert_eq!(report.metrics.membership_queries, 257);
+    assert_eq!(
+        report.metrics.failed_attempts, 1,
+        "counterexample Undefined must count as a single terminal failure"
+    );
     assert!(
         !report
             .milestones

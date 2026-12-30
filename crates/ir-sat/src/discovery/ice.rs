@@ -790,7 +790,23 @@ impl IceConstraintStore {
         if num_features > self.limits.max_features {
             return Err(IceError::CapacityExceeded("feature count exceeds limit"));
         }
+        let limit = max_work.min(self.limits.max_work);
+        let mut work = 0usize;
+        let charge = |work: &mut usize, n: usize| -> bool {
+            if let Some(next) = work.checked_add(n)
+                && next <= limit
+            {
+                *work = next;
+                true
+            } else {
+                false
+            }
+        };
+
         for &entry in classifier {
+            if !charge(&mut work, 1) {
+                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            }
             if let Some(st) = entry
                 && (st.0 as usize) >= self.num_states
             {
@@ -798,17 +814,13 @@ impl IceConstraintStore {
             }
         }
         for eval in feature_evals {
+            if !charge(&mut work, 1) {
+                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            }
             if eval.len_bits() != num_points {
                 return Err(IceError::MalformedClassifier);
             }
         }
-
-        let limit = max_work.min(self.limits.max_work);
-        let mut work = 0usize;
-        let charge = |work: &mut usize, n: usize| -> bool {
-            *work = work.saturating_add(n);
-            *work <= limit
-        };
 
         let mut excluded: BTreeMap<PointId, IceConstraintId> = BTreeMap::new();
         for &idx in &self.active_exclusions {
@@ -847,6 +859,9 @@ impl IceConstraintStore {
             BTreeMap::new();
         let mut phases = BTreeSet::new();
         for pt in &self.points {
+            if !charge(&mut work, 1) {
+                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            }
             phases.insert(pt.phase);
         }
         for &idx in &self.active_implications {

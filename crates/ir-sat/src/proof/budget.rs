@@ -216,7 +216,7 @@ impl AttemptBudget {
                 .retained_bytes
                 .saturating_sub(self.retained),
         };
-        let mut child = Self {
+        let child = Self {
             limits: child_limit,
             score_limit: child_score,
             peak_limits: child_peaks,
@@ -225,14 +225,33 @@ impl AttemptBudget {
             retained: 0,
             cancelled: Arc::clone(&self.cancelled),
         };
-        let out = f(&mut child);
-        let delta = child.spent;
-        self.spent = self.spent.add(delta);
-        self.peaks.live_nodes = self.peaks.live_nodes.max(child.peaks.live_nodes);
-        self.peaks.retained_bytes = self
-            .peaks
-            .retained_bytes
-            .max(self.retained.saturating_add(child.peaks.retained_bytes));
+        struct MergeChild<'a> {
+            parent: &'a mut AttemptBudget,
+            child: AttemptBudget,
+        }
+        impl Drop for MergeChild<'_> {
+            fn drop(&mut self) {
+                let delta = self.child.spent;
+                self.parent.spent = self.parent.spent.add(delta);
+                self.parent.peaks.live_nodes = self
+                    .parent
+                    .peaks
+                    .live_nodes
+                    .max(self.child.peaks.live_nodes);
+                self.parent.peaks.retained_bytes = self.parent.peaks.retained_bytes.max(
+                    self.parent
+                        .retained
+                        .saturating_add(self.child.peaks.retained_bytes),
+                );
+            }
+        }
+        let mut guard = MergeChild {
+            parent: self,
+            child,
+        };
+        let out = f(&mut guard.child);
+        let delta = guard.child.spent;
+        drop(guard);
         Ok((out, delta))
     }
 

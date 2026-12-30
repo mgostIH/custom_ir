@@ -288,6 +288,28 @@ pub fn refine_with_horn_and_widening_with_work(
     reachable_states: &[(PhaseKey, &[u8], &[u8])],
     config: RefinementConfig,
 ) -> Result<(Result<CandidateRelation, DiscoveryBlocker>, usize), IceError> {
+    let (res, used) = refine_with_horn_and_widening_measured(
+        store,
+        initial_features,
+        extra_byte_values,
+        reachable_states,
+        config,
+    );
+    res.map(|inner| (inner, used))
+}
+
+/// Internal variant returning accumulated measured work even when an `Err(IceError)`
+/// (such as `ExpressionDepthExceeded`) is raised after inspecting predicates.
+pub(crate) fn refine_with_horn_and_widening_measured(
+    store: &IceConstraintStore,
+    initial_features: &[PredicateExpr],
+    extra_byte_values: &[u8],
+    reachable_states: &[(PhaseKey, &[u8], &[u8])],
+    config: RefinementConfig,
+) -> (
+    Result<Result<CandidateRelation, DiscoveryBlocker>, IceError>,
+    usize,
+) {
     let mut remaining_work = config.horn.max_work;
     let res = refine_with_horn_and_widening_inner(
         store,
@@ -296,9 +318,9 @@ pub fn refine_with_horn_and_widening_with_work(
         reachable_states,
         config,
         &mut remaining_work,
-    )?;
+    );
     let used = config.horn.max_work.saturating_sub(remaining_work);
-    Ok((res, used))
+    (res, used)
 }
 
 fn refine_with_horn_and_widening_inner(
@@ -325,6 +347,7 @@ fn refine_with_horn_and_widening_inner(
     let mut feature_costs: Vec<usize> = Vec::with_capacity(initial_features.len());
     for expr in initial_features {
         let Some((depth, nodes)) = expr.depth_and_cost_bounded(*remaining_work) else {
+            *remaining_work = 0;
             return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                 component: "ice_vocabulary",
                 reason: "initial feature inspection work exhausted",
