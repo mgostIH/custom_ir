@@ -27,6 +27,10 @@ macro_rules! counters {
                 Self { $($field: self.$field.saturating_add(batch.$field)),+ }
             }
 
+            fn min_with(self, cap: Self) -> Self {
+                Self { $($field: self.$field.min(cap.$field)),+ }
+            }
+
             fn check(self, limit: Self) -> Result<(), Exhaustion> {
                 $(if self.$field > limit.$field {
                     return Err(Exhaustion::BudgetExceeded(stringify!($field)));
@@ -184,6 +188,71 @@ impl AttemptBudget {
     }
     pub fn cancellation(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancelled)
+    }
+
+    pub(crate) fn remaining_score(&self) -> u64 {
+        self.score_limit.saturating_sub(self.spent.score())
+    }
+
+    /// Runs `f` under a child budget whose remaining work/score allowance is
+    /// intersected with `work_cap` and `score_cap`, sharing the caller's
+    /// cancellation token and preserving prior `spent`, `limits`, `score_limit`,
+    /// and `peak_limits`. Merges delta `spent` and max `peaks` back on return.
+    pub(crate) fn run_capped<T>(
+        &mut self,
+        work_cap: Work,
+        score_cap: u64,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> Result<(T, Work), Exhaustion> {
+        self.check(self.spent)?;
+        let caller_rem = self.limits.delta_since(self.spent);
+        let caller_score_rem = self.remaining_score();
+        let child_limit = caller_rem.min_with(work_cap);
+        let child_score = caller_score_rem.min(score_cap);
+        let child_peaks = Peaks {
+            live_nodes: self.peak_limits.live_nodes,
+            retained_bytes: self
+                .peak_limits
+                .retained_bytes
+                .saturating_sub(self.retained),
+        };
+        let child = Self {
+            limits: child_limit,
+            score_limit: child_score,
+            peak_limits: child_peaks,
+            spent: Work::default(),
+            peaks: Peaks::default(),
+            retained: 0,
+            cancelled: Arc::clone(&self.cancelled),
+        };
+        struct MergeChild<'a> {
+            parent: &'a mut AttemptBudget,
+            child: AttemptBudget,
+        }
+        impl Drop for MergeChild<'_> {
+            fn drop(&mut self) {
+                let delta = self.child.spent;
+                self.parent.spent = self.parent.spent.add(delta);
+                self.parent.peaks.live_nodes = self
+                    .parent
+                    .peaks
+                    .live_nodes
+                    .max(self.child.peaks.live_nodes);
+                self.parent.peaks.retained_bytes = self.parent.peaks.retained_bytes.max(
+                    self.parent
+                        .retained
+                        .saturating_add(self.child.peaks.retained_bytes),
+                );
+            }
+        }
+        let mut guard = MergeChild {
+            parent: self,
+            child,
+        };
+        let out = f(&mut guard.child);
+        let delta = guard.child.spent;
+        drop(guard);
+        Ok((out, delta))
     }
 
     fn check(&self, work: Work) -> Result<(), Exhaustion> {
