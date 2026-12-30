@@ -22,7 +22,7 @@ use crate::proof::{AttemptBudget, Peaks, Work as ProofWork};
 use crate::receipt::Program;
 
 use super::continuation::{ContinuationInterface, ContinuationMemory, FinishError};
-use super::correlation::{FailureSignature, FeatureColumn, rank_features};
+use super::correlation::{CorrelationError, FailureSignature, FeatureColumn, rank_features};
 use super::dfa::StateId;
 use super::distinction::distinguishing_suffix;
 use super::evidence_bus::{
@@ -36,7 +36,8 @@ use super::membership::{MembershipCache, MembershipOutcome, ResetKey, UndefinedR
 use super::observation_table::{LearningBudget, LearningOutcome, ObservationTable};
 use super::portfolio::{CandidateKey, LawFailure};
 use super::refinement::{
-    DiscoveryBlocker, RefinementConfig, RelationMode, refine_stage1, refine_with_horn_and_widening,
+    DiscoveryBlocker, RefinementConfig, RelationMode, refine_stage1_with_work,
+    refine_with_horn_and_widening_with_work,
 };
 use super::scheduler::{
     AttemptKey, BatchProfile, Disposition, FamilyId, Limit, Pool, Progress, Resource,
@@ -527,6 +528,31 @@ fn flush_deferred_evidence(
     }
 }
 
+fn map_probe_family(family: FamilyId) -> Option<FamilyId> {
+    (family.0 < PROBE_FAMILY_TAG).then_some(FamilyId(family.0 | PROBE_FAMILY_TAG))
+}
+
+fn admissible_probe_total(
+    probes: &[ScheduledProbe],
+    pool_cap_base: u64,
+    global_cap: u64,
+) -> u64 {
+    let mut probe_total = 0u64;
+    for probe in probes {
+        if map_probe_family(probe.family).is_none() {
+            continue;
+        }
+        if probe.cost <= pool_cap_base
+            && probe.cost <= global_cap
+            && let Some(next) = probe_total.checked_add(probe.cost)
+            && next <= pool_cap_base
+        {
+            probe_total = next;
+        }
+    }
+    probe_total
+}
+
 fn proof_work_units(w: ProofWork) -> u64 {
     // Sum independent counters; omit `gf2_packed_work` (subset of `linear_work`).
     w.ir_steps
@@ -748,11 +774,19 @@ fn run_residual_step(
                     continue;
                 }
                 let actual = meter.query(cex, input.oracle);
-                let Some(expected_acc) = actual.as_bool() else {
-                    if meter.budget_stop.is_none() {
-                        cex_failures = cex_failures.saturating_add(1);
+                let expected_acc = match actual {
+                    MembershipOutcome::Accepted => true,
+                    MembershipOutcome::Rejected => false,
+                    MembershipOutcome::Undefined(reason) => {
+                        outcome = LearningOutcome::UndefinedMembership {
+                            word: cex.clone(),
+                            reason,
+                        };
+                        if meter.budget_stop.is_none() {
+                            cex_failures = cex_failures.saturating_add(1);
+                        }
+                        break;
                     }
-                    break;
                 };
                 if dfa.accepts(cex) == Some(expected_acc) {
                     continue;
@@ -770,7 +804,9 @@ fn run_residual_step(
                     stop @ (LearningOutcome::UndefinedMembership { .. }
                     | LearningOutcome::BudgetExceeded(_)) => {
                         outcome = stop;
-                        cex_failures = cex_failures.saturating_add(1);
+                        if meter.budget_stop.is_none() {
+                            cex_failures = cex_failures.saturating_add(1);
+                        }
                         break;
                     }
                 }
@@ -836,6 +872,14 @@ fn run_residual_step(
                 state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
                 state.milestone("residual_lstar_budget_exhausted");
                 Disposition::Exhausted(Resource::ConcreteSteps)
+            } else if state.wall_exceeded() {
+                state.note_failure(
+                    "wall_budget_exhausted",
+                    format!("elapsed time reached {} ms", state.config.max_wall_ms),
+                    0,
+                );
+                state.milestone("residual_lstar_budget_exhausted");
+                Disposition::Exhausted(Resource::ConcreteSteps)
             } else {
                 if !discovered_set.is_empty() {
                     progress_event = Some(Progress::Distinction(discovered_set.len() as u64));
@@ -898,7 +942,37 @@ fn run_residual_step(
 }
 
 fn finish_error_is_exhausted(err: &FinishError) -> bool {
-    matches!(err, FinishError::Exhausted(_) | FinishError::Solver(_))
+    matches!(
+        err,
+        FinishError::Exhausted(_)
+            | FinishError::Solver(
+                sat_smt::Reason::TickLimit
+                    | sat_smt::Reason::RefinementLimit
+                    | sat_smt::Reason::GateLimit
+                    | sat_smt::Reason::TermLimit
+            )
+    )
+}
+
+fn uniform_proof_work(cap: u64) -> ProofWork {
+    ProofWork {
+        ir_steps: cap,
+        cfg_edges: cap,
+        merge_cells: cap,
+        expression_nodes: cap,
+        normalized_bits: cap,
+        packed_words: cap,
+        algebra_work: cap,
+        sat_gates: cap,
+        cdcl_ticks: cap,
+        exhaustive_points: cap,
+        linear_work: cap,
+        gf2_packed_work: cap,
+        experiments: cap,
+        replay_steps: cap,
+        certificate_bytes: cap,
+        checker_work: cap,
+    }
 }
 
 fn run_continuation_step(
@@ -934,6 +1008,14 @@ fn run_continuation_step(
         );
         return Disposition::Exhausted(Resource::ConcreteSteps);
     }
+    if cont.attempt_budget.remaining_score() == 0 {
+        state.note_failure(
+            "continuation_budget_exhausted",
+            "caller continuation budget has zero remaining score".into(),
+            0,
+        );
+        return Disposition::Exhausted(Resource::ConcreteSteps);
+    }
     if let Err(exh) = cont
         .attempt_budget
         .reserve(ProofWork::default(), Peaks::default())
@@ -954,151 +1036,210 @@ fn run_continuation_step(
         return Disposition::Exhausted(Resource::ConcreteSteps);
     }
 
-    let budget = cont.attempt_budget;
-    let before_budget = budget.spent();
+    let step_rem = (*unit_rem).min(state.remaining_work());
+    let work_cap = uniform_proof_work(step_rem);
+    let score_cap = step_rem.saturating_mul(4);
     let mut solver = Solver::new();
     let before_gates = solver.stats().gates;
     let before_ticks = solver.stats().cdcl_ticks;
-    let iface = match ContinuationInterface::recover_io(
-        cont.program,
-        cont.cut_address,
-        cont.memory,
-        cont.output_pointer,
-        cont.domain,
-        cont.suffix_limit,
-        budget,
-    ) {
-        Ok(iface) => iface,
-        Err(err) => {
-            let spent = proof_work_units(budget.spent().delta_since(before_budget));
-            let _ = state.charge_work_within(spent, unit_rem);
-            state.note_failure(
-                if finish_error_is_exhausted(&err) {
-                    "continuation_budget_exhausted"
+    let capped_res = cont.attempt_budget.run_capped(work_cap, score_cap, |capped| {
+        let mut accounted = ProofWork::default();
+        let mut charge_delta = |state: &mut EngineState<'_, '_>,
+                                unit_rem: &mut u64,
+                                capped: &AttemptBudget|
+         -> bool {
+            let delta = capped.spent().delta_since(accounted);
+            accounted = capped.spent();
+            state.charge_work_within(proof_work_units(delta), unit_rem)
+        };
+
+        let iface = match ContinuationInterface::recover_io(
+            cont.program,
+            cont.cut_address,
+            cont.memory,
+            cont.output_pointer,
+            cont.domain,
+            cont.suffix_limit,
+            capped,
+        ) {
+            Ok(iface) => iface,
+            Err(err) => {
+                let budget_ok = charge_delta(state, unit_rem, capped);
+                let is_exh = finish_error_is_exhausted(&err) || !budget_ok;
+                state.note_failure(
+                    if is_exh {
+                        "continuation_budget_exhausted"
+                    } else {
+                        "continuation_recover_failed"
+                    },
+                    format!("continuation recovery failed: {err:?}"),
+                    0,
+                );
+                return if is_exh {
+                    Disposition::Exhausted(Resource::ConcreteSteps)
                 } else {
-                    "continuation_recover_failed"
-                },
-                format!("continuation recovery failed: {err:?}"),
-                0,
-            );
-            return if finish_error_is_exhausted(&err) {
-                Disposition::Exhausted(Resource::ConcreteSteps)
-            } else {
-                Disposition::Refuted
-            };
-        }
-    };
-    let recover_spent = proof_work_units(budget.spent().delta_since(before_budget));
-    let mut accounted_spent = budget.spent();
-    if !state.charge_work_within(recover_spent, unit_rem) {
-        state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
-        return Disposition::Exhausted(Resource::ConcreteSteps);
-    }
-    let mut compiler = match FinishCompiler::new(iface, &mut solver, budget) {
-        Ok(compiler) => compiler,
-        Err(err) => {
-            let spent = proof_work_units(budget.spent().delta_since(accounted_spent));
-            let _ = state.charge_work_within(spent, unit_rem);
-            state.note_failure(
-                if finish_error_is_exhausted(&err) {
-                    "continuation_budget_exhausted"
-                } else {
-                    "continuation_init_failed"
-                },
-                format!("finish compiler init failed: {err:?}"),
-                0,
-            );
-            return if finish_error_is_exhausted(&err) {
-                Disposition::Exhausted(Resource::ConcreteSteps)
-            } else {
-                Disposition::Refuted
-            };
-        }
-    };
-    let mut ok_count = 0usize;
-    let mut exhausted = false;
-    if cont.suffixes.is_empty() {
-        if state.wall_exceeded() || *unit_rem == 0 || state.remaining_work() == 0 {
-            exhausted = true;
-            state.note_failure(
-                "budget_exhausted",
-                "budget exhausted before continuation compile(0)".into(),
-                0,
-            );
-        } else {
-            match compiler.compile(0) {
-                Ok(_) => ok_count = 1,
-                Err(err) => {
-                    if finish_error_is_exhausted(&err) {
-                        exhausted = true;
-                    }
-                    state.note_failure(
-                        if finish_error_is_exhausted(&err) {
-                            "continuation_budget_exhausted"
-                        } else {
-                            "continuation_compile_failed"
-                        },
-                        format!("continuation compile(0) failed: {err:?}"),
-                        0,
-                    );
-                }
+                    Disposition::Refuted
+                };
             }
+        };
+        if !charge_delta(state, unit_rem, capped) {
+            state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+            return Disposition::Exhausted(Resource::ConcreteSteps);
         }
-    } else {
-        for suffix in cont.suffixes {
-            if !state.charge_work_within(1, unit_rem) {
+
+        let mut compiler = match FinishCompiler::new(iface, &mut solver, capped) {
+            Ok(compiler) => compiler,
+            Err(err) => {
+                let budget_ok = charge_delta(state, unit_rem, capped);
+                let is_exh = finish_error_is_exhausted(&err) || !budget_ok;
+                state.note_failure(
+                    if is_exh {
+                        "continuation_budget_exhausted"
+                    } else {
+                        "continuation_init_failed"
+                    },
+                    format!("finish compiler init failed: {err:?}"),
+                    0,
+                );
+                return if is_exh {
+                    Disposition::Exhausted(Resource::ConcreteSteps)
+                } else {
+                    Disposition::Refuted
+                };
+            }
+        };
+        if !charge_delta(state, unit_rem, compiler.budget) {
+            state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+            return Disposition::Exhausted(Resource::ConcreteSteps);
+        }
+
+        let mut ok_count = 0usize;
+        let mut had_non_exhausted_err = false;
+        let mut exhausted = false;
+        if cont.suffixes.is_empty() {
+            if state.wall_exceeded() || *unit_rem == 0 || state.remaining_work() == 0 {
                 exhausted = true;
-                break;
-            }
-            match compiler.specialize(suffix) {
-                Ok(_) => ok_count = ok_count.saturating_add(1),
-                Err(err) => {
-                    if finish_error_is_exhausted(&err) {
-                        exhausted = true;
+                state.note_failure(
+                    "budget_exhausted",
+                    "budget exhausted before continuation compile(0)".into(),
+                    0,
+                );
+            } else {
+                match compiler.compile(0) {
+                    Ok(_) => ok_count = 1,
+                    Err(err) => {
+                        if finish_error_is_exhausted(&err) {
+                            exhausted = true;
+                        } else {
+                            had_non_exhausted_err = true;
+                        }
                         state.note_failure(
-                            "continuation_budget_exhausted",
-                            format!("continuation specialize failed: {err:?}"),
+                            if finish_error_is_exhausted(&err) {
+                                "continuation_budget_exhausted"
+                            } else {
+                                "continuation_compile_failed"
+                            },
+                            format!("continuation compile(0) failed: {err:?}"),
                             0,
                         );
-                        break;
                     }
-                    state.note_failure(
-                        "continuation_specialize_failed",
-                        format!("continuation specialize failed: {err:?}"),
-                        0,
-                    );
+                }
+                if !charge_delta(state, unit_rem, compiler.budget) {
+                    if !exhausted {
+                        state.metrics.failed_attempts =
+                            state.metrics.failed_attempts.saturating_add(1);
+                    }
+                    exhausted = true;
+                }
+            }
+        } else {
+            for suffix in cont.suffixes {
+                if !state.charge_work_within(1, unit_rem) {
+                    state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+                    exhausted = true;
+                    break;
+                }
+                match compiler.specialize(suffix) {
+                    Ok(_) => ok_count = ok_count.saturating_add(1),
+                    Err(err) => {
+                        if finish_error_is_exhausted(&err) {
+                            exhausted = true;
+                            state.note_failure(
+                                "continuation_budget_exhausted",
+                                format!("continuation specialize failed: {err:?}"),
+                                0,
+                            );
+                        } else {
+                            had_non_exhausted_err = true;
+                            state.note_failure(
+                                "continuation_specialize_failed",
+                                format!("continuation specialize failed: {err:?}"),
+                                0,
+                            );
+                        }
+                    }
+                }
+                if !charge_delta(state, unit_rem, compiler.budget) {
+                    if !exhausted {
+                        state.metrics.failed_attempts =
+                            state.metrics.failed_attempts.saturating_add(1);
+                    }
+                    exhausted = true;
+                    break;
+                }
+                if exhausted {
+                    break;
                 }
             }
         }
-    }
-    let stats = compiler.solver().stats();
-    let d_gates = stats.gates.saturating_sub(before_gates);
-    let d_ticks = stats.cdcl_ticks.saturating_sub(before_ticks);
-    state.metrics.sat_gates = state.metrics.sat_gates.saturating_add(d_gates);
-    state.metrics.cdcl_ticks = state.metrics.cdcl_ticks.saturating_add(d_ticks);
-    let extra = proof_work_units(budget.spent().delta_since(accounted_spent))
-        .saturating_add(d_gates);
-    accounted_spent = budget.spent();
-    let _ = accounted_spent;
-    if !state.charge_work_within(extra, unit_rem) {
-        exhausted = true;
-    }
-    if state.wall_exceeded() {
-        state.note_failure(
-            "wall_budget_exhausted",
-            "wall budget exhausted during continuation compile".into(),
-            0,
-        );
-        return Disposition::Exhausted(Resource::ConcreteSteps);
-    }
-    if exhausted {
-        return Disposition::Exhausted(Resource::ConcreteSteps);
-    }
-    if ok_count > 0 {
-        state.milestone("continuation_compiled");
-        Disposition::Finished
-    } else {
-        Disposition::Refuted
+
+        drop(compiler);
+        // `proof_work_units` already includes `sat_gates` charged inside `AttemptBudget::query_inner`.
+        if !charge_delta(state, unit_rem, capped) {
+            if !exhausted {
+                state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+            }
+            exhausted = true;
+        }
+        if state.wall_exceeded() {
+            state.note_failure(
+                "wall_budget_exhausted",
+                "wall budget exhausted during continuation compile".into(),
+                0,
+            );
+            return Disposition::Exhausted(Resource::ConcreteSteps);
+        }
+        if exhausted {
+            return Disposition::Exhausted(Resource::ConcreteSteps);
+        }
+        if ok_count > 0 && !had_non_exhausted_err {
+            state.milestone("continuation_compiled");
+            Disposition::Finished
+        } else {
+            Disposition::Refuted
+        }
+    });
+
+    let stats = solver.stats();
+    state.metrics.sat_gates = state
+        .metrics
+        .sat_gates
+        .saturating_add(stats.gates.saturating_sub(before_gates));
+    state.metrics.cdcl_ticks = state
+        .metrics
+        .cdcl_ticks
+        .saturating_add(stats.cdcl_ticks.saturating_sub(before_ticks));
+
+    match capped_res {
+        Ok((disp, _delta)) => disp,
+        Err(exh) => {
+            state.note_failure(
+                "continuation_budget_exhausted",
+                format!("caller continuation budget exhausted: {exh:?}"),
+                0,
+            );
+            Disposition::Exhausted(Resource::ConcreteSteps)
+        }
     }
 }
 
@@ -1118,61 +1259,56 @@ fn run_ice_horn_step(
     let mut progress_event = None;
     let mut had_failure = false;
 
-    // 1. Optional Stage 1 conjunctive supporting-invariant closure.
+    // 1. Optional Stage 1 conjunctive supporting-invariant closure (bounded by unit budget).
     if let Some(classifier) = input.stage1_classifier {
-        let stage1_cap = input.store.limits().max_work as u64;
-        let avail = unit_rem.min(state.remaining_work());
-        if stage1_cap > avail {
-            state.note_failure(
-                "ice_stage1_budget_exhausted",
-                format!(
-                    "stage 1 store work limit {stage1_cap} exceeds available unit budget {avail}"
-                ),
-                0,
-            );
-            state.milestone("ice_stage1_budget_exhausted");
-            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
-        }
-        let est_cost = (input.store.points().len() as u64)
-            .saturating_mul((input.stage1_feature_evals.len() as u64).saturating_add(1))
-            .saturating_add(input.store.active_must_count() as u64)
-            .saturating_add(input.store.active_implication_count() as u64)
-            .saturating_add(input.store.active_forbidden_count() as u64)
-            .saturating_add(input.store.active_exclusion_count() as u64)
-            .max(1);
-        if !state.charge_work_within(est_cost, &mut unit_rem) {
-            state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
-            state.milestone("ice_stage1_budget_exhausted");
-            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
-        }
-        match refine_stage1(input.store, classifier, input.stage1_feature_evals) {
-            Ok(Ok(candidate)) => {
-                if let RelationMode::ConjunctiveFixed {
-                    kept_predicates, ..
-                } = candidate.mode
-                {
-                    let count: usize = kept_predicates.values().map(Vec::len).sum();
-                    state.learned_predicates = state.learned_predicates.max(count);
+        let rem_stage1 = usize::try_from(unit_rem.min(state.remaining_work())).unwrap_or(usize::MAX);
+        match refine_stage1_with_work(
+            input.store,
+            classifier,
+            input.stage1_feature_evals,
+            rem_stage1,
+        ) {
+            Ok((res, work)) => {
+                if let Err(DiscoveryBlocker::BudgetExceeded { component, reason }) = &res {
+                    state.note_failure(
+                        "ice_stage1_budget_exhausted",
+                        format!("{component}: {reason}"),
+                        0,
+                    );
+                    let _ = state.charge_work_within(work as u64, &mut unit_rem);
+                    state.milestone("ice_stage1_budget_exhausted");
+                    return (Disposition::Exhausted(Resource::ConcreteSteps), None);
                 }
-                state.milestone("ice_stage1_candidate");
-            }
-            Ok(Err(DiscoveryBlocker::BudgetExceeded { component, reason })) => {
-                let _ = state.charge_work_within(
-                    stage1_cap.saturating_sub(est_cost),
-                    &mut unit_rem,
-                );
-                state.note_failure(
-                    "ice_stage1_budget_exhausted",
-                    format!("{component}: {reason}"),
-                    0,
-                );
-                state.milestone("ice_stage1_budget_exhausted");
-                return (Disposition::Exhausted(Resource::ConcreteSteps), None);
-            }
-            Ok(Err(blocker)) => {
-                had_failure = true;
-                state.note_failure("ice_stage1_blocked", format!("{blocker:?}"), 0);
-                state.milestone("ice_stage1_blocked");
+                let debit_ok = state.charge_work_within(work as u64, &mut unit_rem);
+                match res {
+                    Ok(candidate) => {
+                        if !debit_ok {
+                            state.metrics.failed_attempts =
+                                state.metrics.failed_attempts.saturating_add(1);
+                            state.milestone("ice_stage1_budget_exhausted");
+                            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+                        }
+                        if let RelationMode::ConjunctiveFixed {
+                            kept_predicates, ..
+                        } = candidate.mode
+                        {
+                            let count: usize = kept_predicates.values().map(Vec::len).sum();
+                            state.learned_predicates = state.learned_predicates.max(count);
+                        }
+                        state.milestone("ice_stage1_candidate");
+                    }
+                    Err(DiscoveryBlocker::BudgetExceeded { .. }) => {
+                        return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+                    }
+                    Err(blocker) => {
+                        had_failure = true;
+                        state.note_failure("ice_stage1_blocked", format!("{blocker:?}"), 0);
+                        state.milestone("ice_stage1_blocked");
+                        if !debit_ok {
+                            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+                        }
+                    }
+                }
             }
             Err(err) => {
                 had_failure = true;
@@ -1193,7 +1329,18 @@ fn run_ice_horn_step(
     let mut evals: Vec<BitSet> = Vec::with_capacity(input.initial_features.len());
     let num_points = (input.store.points().len() as u64).max(1);
     for expr in input.initial_features {
-        if !state.charge_work_within(num_points, &mut unit_rem) {
+        let eval_rem = usize::try_from(unit_rem.min(state.remaining_work())).unwrap_or(usize::MAX);
+        let Some((_depth, nodes)) = expr.depth_and_cost_bounded(eval_rem) else {
+            state.note_failure(
+                "ice_horn_budget_exhausted",
+                "initial feature inspection work exhausted".into(),
+                0,
+            );
+            state.milestone("ice_horn_budget_exhausted");
+            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+        };
+        let eval_cost = (nodes as u64).saturating_mul(num_points).max(1);
+        if !state.charge_work_within(eval_cost, &mut unit_rem) {
             state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
             state.milestone("ice_horn_budget_exhausted");
             return (Disposition::Exhausted(Resource::ConcreteSteps), None);
@@ -1282,55 +1429,57 @@ fn run_ice_horn_step(
         }
         let mut widen_cfg = input.refinement_config;
         widen_cfg.horn.max_work = widen_cfg.horn.max_work.min(rem);
-        match refine_with_horn_and_widening(
+        match refine_with_horn_and_widening_with_work(
             input.store,
             input.initial_features,
             input.extra_byte_values,
             input.reachable_states,
             widen_cfg,
         ) {
-            Ok(Ok(candidate)) => {
-                let mut learned = active.len();
-                if let RelationMode::HornPartition { partition, .. } = candidate.mode {
-                    learned = partition.features.len();
-                    state.learned_predicates = state.learned_predicates.max(learned);
-                    if learned > active.len() {
-                        progress_event = Some(Progress::ResolvedConflict(learned as u64));
+            Ok((res, work)) => {
+                if let Err(DiscoveryBlocker::BudgetExceeded { component, reason }) = &res {
+                    state.note_failure(
+                        "ice_horn_budget_exhausted",
+                        format!("{component}: {reason}"),
+                        0,
+                    );
+                    let _ = state.charge_work_within(work as u64, &mut unit_rem);
+                    state.milestone("ice_horn_budget_exhausted");
+                    return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+                }
+                let debit_ok = state.charge_work_within(work as u64, &mut unit_rem);
+                match res {
+                    Ok(candidate) => {
+                        if !debit_ok {
+                            state.metrics.failed_attempts =
+                                state.metrics.failed_attempts.saturating_add(1);
+                            state.milestone("ice_horn_budget_exhausted");
+                            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+                        }
+                        if let RelationMode::HornPartition { partition, .. } = candidate.mode {
+                            let learned = partition.features.len();
+                            state.learned_predicates = state.learned_predicates.max(learned);
+                            if learned > active.len() {
+                                progress_event = Some(Progress::ResolvedConflict(learned as u64));
+                            }
+                        }
+                        state.milestone("ice_horn_widened_candidate");
+                        had_failure = false;
+                        unresolved_horn_reason = None;
+                    }
+                    Err(DiscoveryBlocker::BudgetExceeded { .. }) => {
+                        return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+                    }
+                    Err(blocker) => {
+                        had_failure = true;
+                        unresolved_horn_reason = None;
+                        state.note_failure("ice_horn_widening_blocked", format!("{blocker:?}"), 0);
+                        state.milestone("ice_horn_widening_blocked");
+                        if !debit_ok {
+                            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+                        }
                     }
                 }
-                let widen_cost = (input.store.points().len() as u64)
-                    .saturating_mul(learned.max(1) as u64)
-                    .saturating_add(input.reachable_states.len() as u64)
-                    .max(1);
-                if !state.charge_work_within(widen_cost, &mut unit_rem) {
-                    state.metrics.failed_attempts =
-                        state.metrics.failed_attempts.saturating_add(1);
-                    state.milestone("ice_horn_budget_exhausted");
-                    return (Disposition::Exhausted(Resource::ConcreteSteps), None);
-                }
-                state.milestone("ice_horn_widened_candidate");
-                had_failure = false;
-                unresolved_horn_reason = None;
-            }
-            Ok(Err(DiscoveryBlocker::BudgetExceeded { component, reason })) => {
-                let _ = state.charge_work_within(widen_cfg.horn.max_work as u64, &mut unit_rem);
-                state.note_failure(
-                    "ice_horn_budget_exhausted",
-                    format!("{component}: {reason}"),
-                    0,
-                );
-                state.milestone("ice_horn_budget_exhausted");
-                return (Disposition::Exhausted(Resource::ConcreteSteps), None);
-            }
-            Ok(Err(blocker)) => {
-                had_failure = true;
-                unresolved_horn_reason = None;
-                state.note_failure("ice_horn_widening_blocked", format!("{blocker:?}"), 0);
-                if !state.charge_work_within(1, &mut unit_rem) {
-                    state.milestone("ice_horn_budget_exhausted");
-                    return (Disposition::Exhausted(Resource::ConcreteSteps), None);
-                }
-                state.milestone("ice_horn_widening_blocked");
             }
             Err(err) => {
                 had_failure = true;
@@ -1385,6 +1534,15 @@ fn run_ice_horn_step(
                 } else if extreme_count > 0 {
                     state.milestone("diagnostic_signatures_recorded");
                 }
+            }
+            Err(CorrelationError::WorkLimit) => {
+                let _ = state.charge_work_within(corr_work as u64, &mut unit_rem);
+                state.note_failure(
+                    "correlation_budget_exhausted",
+                    "diagnostic correlation work limit exceeded".into(),
+                    0,
+                );
+                return (Disposition::Exhausted(Resource::ConcreteSteps), None);
             }
             Err(err) => {
                 had_failure = true;
@@ -1754,17 +1912,22 @@ pub fn run_advanced_engines(
     } else {
         config.max_work_units
     };
-    // Size engine quanta only from admissible probes (using saturating sums)
-    // so inadmissible or overflowing probe costs never shrink heavy engines to 1.
-    let mut probe_total = 0u64;
-    for probe in &ctx.scheduled_probes {
-        if probe.cost <= pool_cap_base
-            && probe_total.saturating_add(probe.cost) <= pool_cap_base
-            && probe.cost <= config.max_work_units
-        {
-            probe_total = probe_total.saturating_add(probe.cost);
-        }
+    // Validate reserved family IDs before sizing `probe_total`, and use
+    // `checked_add` so rejected or overflowing probes never shrink heavy engines.
+    let mut valid_probes: Vec<(usize, FamilyId, ScheduledProbe)> = Vec::new();
+    for (idx, probe) in ctx.scheduled_probes.into_iter().enumerate() {
+        let Some(mapped) = map_probe_family(probe.family) else {
+            state.note_failure(
+                "reserved_family_id",
+                format!("probe family {} uses reserved high bit", probe.family.0),
+                0,
+            );
+            continue;
+        };
+        valid_probes.push((idx, mapped, probe));
     }
+    let valid_slice: Vec<ScheduledProbe> = valid_probes.iter().map(|&(_, _, p)| p).collect();
+    let probe_total = admissible_probe_total(&valid_slice, pool_cap_base, config.max_work_units);
     let residual_runs_queries = has_residual && config.max_queries > 0;
     let heavy_count = (usize::from(residual_runs_queries)
         + usize::from(has_ice)
@@ -1842,16 +2005,7 @@ pub fn run_advanced_engines(
             TaskKind::IceHorn,
         );
     }
-    for (idx, probe) in ctx.scheduled_probes.into_iter().enumerate() {
-        if probe.family.0 >= PROBE_FAMILY_TAG {
-            state.note_failure(
-                "reserved_family_id",
-                format!("probe family {} uses reserved high bit", probe.family.0),
-                0,
-            );
-            continue;
-        }
-        let fam = FamilyId(probe.family.0 | PROBE_FAMILY_TAG);
+    for (idx, fam, probe) in valid_probes {
         push_task(
             fam,
             probe.candidate.0.saturating_add(idx as u64 + 100),
@@ -2398,6 +2552,93 @@ mod tests {
             sat_smt::Reason::TickLimit
         )));
         assert!(!finish_error_is_exhausted(&FinishError::InvalidCut));
+        assert!(!finish_error_is_exhausted(&FinishError::Solver(
+            sat_smt::Reason::Internal("boom".into())
+        )));
+        assert!(!finish_error_is_exhausted(&FinishError::Solver(
+            sat_smt::Reason::Incomplete("incomplete".into())
+        )));
+
+        // 4. Nested `AttemptBudget::run_capped` intersects generous caller budget
+        // with step cap and merges delta + max peaks back on return.
+        let mut parent = AttemptBudget::new(ProofWork::UNLIMITED, u64::MAX);
+        parent
+            .reserve(
+                ProofWork {
+                    checker_work: 5,
+                    ..ProofWork::default()
+                },
+                Peaks {
+                    live_nodes: 3,
+                    retained_bytes: 10,
+                },
+            )
+            .expect("prior reserve");
+        let (inner_err, delta) = parent
+            .run_capped(
+                ProofWork {
+                    sat_gates: 2,
+                    checker_work: 4,
+                    ..ProofWork::default()
+                },
+                12,
+                |child| {
+                    child
+                        .reserve(
+                            ProofWork {
+                                sat_gates: 2,
+                                ..ProofWork::default()
+                            },
+                            Peaks {
+                                live_nodes: 9,
+                                retained_bytes: 7,
+                            },
+                        )
+                        .expect("fits in child cap");
+                    // Exceeding capped sat_gates=2 must fail inside child even though parent is UNLIMITED.
+                    child.reserve(
+                        ProofWork {
+                            sat_gates: 1,
+                            ..ProofWork::default()
+                        },
+                        Peaks::default(),
+                    )
+                },
+            )
+            .expect("run_capped returns merged delta");
+        assert!(inner_err.is_err());
+        assert_eq!(delta.sat_gates, 2);
+        assert_eq!(proof_work_units(delta), 2); // sat_gates counted once
+        assert_eq!(parent.spent().checker_work, 5);
+        assert_eq!(parent.spent().sat_gates, 2);
+        assert_eq!(parent.peaks().live_nodes, 9);
+        assert_eq!(parent.peaks().retained_bytes, 10);
+
+        // 5. Unused zero-limit caller budget refuses before running continuation.
+        let mut unused_zero = AttemptBudget::new(ProofWork::default(), 0);
+        let mut st_uz = dummy_state(&cfg);
+        let mut rem_uz = 32u64;
+        let disp_uz = run_continuation_step(
+            &mut st_uz,
+            ContinuationSpec {
+                program: &program,
+                cut_address: addr,
+                memory,
+                output_pointer: 0x40_000,
+                domain,
+                suffix_limit: 4,
+                attempt_budget: &mut unused_zero,
+                suffixes: &[],
+            },
+            &mut rem_uz,
+        );
+        assert_eq!(disp_uz, Disposition::Exhausted(Resource::ConcreteSteps));
+        assert_eq!(st_uz.metrics.work_units, 0);
+        assert_eq!(
+            st_uz.stop_reason.as_ref().map(|(r, _)| *r),
+            Some("continuation_budget_exhausted")
+        );
+
         let mut tight = AttemptBudget::new(
             ProofWork {
                 checker_work: 1,
@@ -2424,5 +2665,49 @@ mod tests {
         assert_eq!(disp_tight, Disposition::Refuted);
         assert_eq!(st_tight.metrics.work_units, 1u64.saturating_add(tight.spent().checker_work));
         assert_eq!(rem_tight, 32 - st_tight.metrics.work_units);
+    }
+
+    #[test]
+    fn probe_family_bijection_and_checked_admissible_sum() {
+        assert_ne!(
+            map_probe_family(FamilyId(0)),
+            map_probe_family(FamilyId(16))
+        );
+        assert_ne!(map_probe_family(FamilyId(0)), Some(FAMILY_RESIDUAL));
+        assert_ne!(map_probe_family(FamilyId(1)), Some(FAMILY_ICE_HORN));
+        assert_ne!(map_probe_family(FamilyId(2)), Some(FAMILY_VERIFICATION));
+        assert_eq!(map_probe_family(FamilyId(PROBE_FAMILY_TAG)), None);
+
+        let probes = [
+            ScheduledProbe {
+                family: FamilyId(0),
+                candidate: CandidateKey(1),
+                stage: Stage::GenerateProbes,
+                complexity: 1,
+                cost: 2,
+                failed: false,
+                progress: None,
+            },
+            ScheduledProbe {
+                family: FamilyId(16),
+                candidate: CandidateKey(2),
+                stage: Stage::GenerateProbes,
+                complexity: 1,
+                cost: u64::MAX,
+                failed: false,
+                progress: None,
+            },
+            ScheduledProbe {
+                family: FamilyId(PROBE_FAMILY_TAG),
+                candidate: CandidateKey(3),
+                stage: Stage::GenerateProbes,
+                complexity: 1,
+                cost: 100,
+                failed: false,
+                progress: None,
+            },
+        ];
+        // Under u64::MAX cap, `2 + u64::MAX` overflows `checked_add` and rejects `u64::MAX`.
+        assert_eq!(admissible_probe_total(&probes, u64::MAX, u64::MAX), 2);
     }
 }

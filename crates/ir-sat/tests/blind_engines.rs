@@ -1111,24 +1111,34 @@ fn inadmissible_and_overflowing_probes_do_not_starve_engines_or_panic() {
 }
 
 #[test]
-fn probe_family_ids_zero_and_sixteen_stay_distinct_and_reserved_fails_closed() {
+fn rejected_family_probe_does_not_starve_heavy_engine_and_default_stage1_runs() {
     let key = EvidenceKey::new([0x89u8; 32], 2, 0);
     let scope = test_scope(2, 2);
+
+    // A rejected reserved-bit probe with cost=4096 under cap=4096 must not shrink +R.
     let cfg = BlindEngineConfig {
+        residual_lstar: true,
         adaptive_scheduler: false,
         sharing: SharingMode::S0Private,
-        max_work_units: 256,
-        max_queries: 0,
+        max_work_units: 4096,
+        max_queries: 4096,
         max_wall_ms: 5_000,
         ..BlindEngineConfig::default()
     };
-    let report = run_advanced_engines(
+    let cex = vec![vec![0x01, 0x02]];
+    let mut oracle = synthetic_pair_oracle;
+    let r_probe = run_advanced_engines(
         &cfg,
         BlindEngineContext {
             key,
             scope,
             shared_bus: None,
-            residual: None,
+            residual: Some(ResidualInput {
+                oracle: &mut oracle,
+                counterexamples: &cex,
+                learning_budget: tiny_learning_budget(),
+                continuation: None,
+            }),
             ice_horn: None,
             stream_obligation: None,
             scheduled_probes: vec![
@@ -1155,24 +1165,89 @@ fn probe_family_ids_zero_and_sixteen_stay_distinct_and_reserved_fails_closed() {
                     candidate: CandidateKey(3),
                     stage: Stage::GenerateProbes,
                     complexity: 1,
-                    cost: 2,
+                    cost: 4096,
                     failed: false,
                     progress: None,
                 },
             ],
         },
     );
-    // Both FamilyId(0) and FamilyId(16) ran without colliding, and reserved ID failed closed.
-    assert_eq!(report.scheduler_batches, 2);
-    assert_eq!(report.metrics.work_units, 4);
-    assert_eq!(report.metrics.failed_attempts, 1);
+    assert!(r_probe.discovered_suffixes >= 1);
+    assert_eq!(r_probe.metrics.failed_attempts, 1);
     assert!(matches!(
-        report.status,
+        r_probe.status,
         BlindEngineStatus::Incomplete {
             reason: "reserved_family_id",
             ..
         }
     ));
+
+    // Default store.limits().max_work (262_144) > max_work_units (2048) must still enter
+    // bounded Stage 1 closure, debit real measured work, and complete cleanly.
+    let dfa = DfaIdentity {
+        spec_id: 29,
+        content_hash: 0x9999,
+    };
+    let domain = 6u64;
+    let mut default_store =
+        IceConstraintStore::new(dfa, domain, 2, IceLimits::default()).expect("default store");
+    assert_eq!(default_store.limits().max_work, 262_144);
+    let p0 = default_store
+        .add_point(
+            PhaseKey(0),
+            None,
+            &[0x00, 0x01],
+            &[],
+            Some(true),
+            PointOrigin::EntryReplay(1),
+        )
+        .expect("p0");
+    let stamp = default_store.current_stamp();
+    default_store
+        .add_constraint(
+            stamp,
+            IceConstraint::MustContain {
+                point: p0,
+                class: StateId(0),
+                evidence_id: 1,
+            },
+        )
+        .expect("c0");
+    let s1_cfg = BlindEngineConfig {
+        ice_horn: true,
+        sharing: SharingMode::S1Default,
+        max_work_units: 2048,
+        max_queries: 0,
+        max_wall_ms: 5_000,
+        ..BlindEngineConfig::default()
+    };
+    let r_s1 = run_advanced_engines(
+        &s1_cfg,
+        BlindEngineContext {
+            key: EvidenceKey::new([0x93u8; 32], domain, 0),
+            scope: test_scope(6, domain),
+            shared_bus: None,
+            residual: None,
+            ice_horn: Some(IceHornInput {
+                store: &default_store,
+                stage1_classifier: Some(&[Some(StateId(0))]),
+                stage1_feature_evals: &[],
+                initial_features: &[],
+                extra_byte_values: &[],
+                reachable_states: &[],
+                refinement_config: RefinementConfig::default(),
+                correlation: None,
+            }),
+            stream_obligation: None,
+            scheduled_probes: Vec::new(),
+        },
+    );
+    assert!(
+        r_s1.milestones.iter().any(|(m, _)| *m == "ice_stage1_candidate"),
+        "default store max_work must run bounded Stage 1 closure: {r_s1:?}"
+    );
+    assert!(r_s1.metrics.work_units > 1);
+    assert!(r_s1.metrics.work_units <= s1_cfg.max_work_units);
 }
 
 #[test]
@@ -1185,17 +1260,8 @@ fn ice_stage1_and_widening_budget_exceeded_return_exhausted() {
     let scope = test_scope(6, domain);
     let key = EvidenceKey::new([0x90u8; 32], domain, 0);
 
-    // Stage 1 store limit larger than available unit budget must return Exhausted.
-    let mut big_store = IceConstraintStore::new(
-        dfa,
-        domain,
-        2,
-        IceLimits {
-            max_work: 50_000,
-            ..IceLimits::default()
-        },
-    )
-    .expect("big store");
+    // Stage 1 under very tight budget enters closure, hits BudgetExceeded, and skips trailing probe.
+    let mut big_store = IceConstraintStore::new(dfa, domain, 2, IceLimits::default()).expect("store");
     let p0 = big_store
         .add_point(
             PhaseKey(0),
@@ -1220,7 +1286,7 @@ fn ice_stage1_and_widening_budget_exceeded_return_exhausted() {
     let small_cfg = BlindEngineConfig {
         ice_horn: true,
         sharing: SharingMode::S1Default,
-        max_work_units: 64,
+        max_work_units: 4,
         max_queries: 0,
         max_wall_ms: 5_000,
         ..BlindEngineConfig::default()
@@ -1243,7 +1309,15 @@ fn ice_stage1_and_widening_budget_exceeded_return_exhausted() {
                 correlation: None,
             }),
             stream_obligation: None,
-            scheduled_probes: Vec::new(),
+            scheduled_probes: vec![ScheduledProbe {
+                family: FamilyId(0),
+                candidate: CandidateKey(9),
+                stage: Stage::GenerateProbes,
+                complexity: 1,
+                cost: 2,
+                failed: false,
+                progress: None,
+            }],
         },
     );
     assert!(matches!(
@@ -1254,6 +1328,80 @@ fn ice_stage1_and_widening_budget_exceeded_return_exhausted() {
         }
     ));
     assert!(r_s1.metrics.failed_attempts >= 1);
+    assert_eq!(r_s1.scheduler_batches, 1, "trailing probe must be skipped after Exhausted");
+
+    // Correlation WorkLimit must map to Exhausted rather than Refuted.
+    let width = WordWidth::new(8).expect("bv8");
+    let probe = DifferentialProbe::superposition(Algebra::Gf2, width, 0x01, 0x02);
+    let sample = probe.sample(|_| true, |v| v.wrapping_mul(v)).expect("sample");
+    let failure = LawFailure::new(scope, CandidateKey(7), sample).expect("failure");
+    let col = FeatureColumn::new(
+        DiagnosticFeature::BranchArm {
+            site: 1,
+            ordinal: 0,
+        },
+        RepairCost {
+            expression: 1,
+            splits: 1,
+            proof: 1,
+        },
+        &[Some(true)],
+        16,
+    )
+    .expect("col");
+    let cols = [col];
+    let fails = [failure];
+    let corr_cfg = BlindEngineConfig {
+        ice_horn: true,
+        sharing: SharingMode::S1Default,
+        max_work_units: 128,
+        max_queries: 0,
+        max_wall_ms: 5_000,
+        ..BlindEngineConfig::default()
+    };
+    let r_corr = run_advanced_engines(
+        &corr_cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: None,
+            ice_horn: Some(IceHornInput {
+                store: &big_store,
+                stage1_classifier: None,
+                stage1_feature_evals: &[],
+                initial_features: &[],
+                extra_byte_values: &[],
+                reachable_states: &[],
+                refinement_config: RefinementConfig::default(),
+                correlation: Some(CorrelationInput {
+                    categories: &[0],
+                    columns: &cols,
+                    failures: &fails,
+                    algebra: Algebra::Gf2,
+                    work_limit: 0,
+                }),
+            }),
+            stream_obligation: None,
+            scheduled_probes: vec![ScheduledProbe {
+                family: FamilyId(0),
+                candidate: CandidateKey(9),
+                stage: Stage::GenerateProbes,
+                complexity: 1,
+                cost: 2,
+                failed: false,
+                progress: None,
+            }],
+        },
+    );
+    assert!(matches!(
+        r_corr.status,
+        BlindEngineStatus::Incomplete {
+            reason: "correlation_budget_exhausted",
+            ..
+        }
+    ));
+    assert_eq!(r_corr.scheduler_batches, 1);
 
     // Widening BudgetExceeded must return Exhausted rather than falling through as Refuted.
     let mut widen_store = IceConstraintStore::new(
@@ -1360,18 +1508,21 @@ fn ice_stage1_and_widening_budget_exceeded_return_exhausted() {
 fn one_state_learner_crossing_wall_deadline_never_finishes() {
     let key = EvidenceKey::new([0x91u8; 32], 5, 0);
     let scope = test_scope(5, 5);
+    let mut bus = ScopedEvidenceBus::new(key, scope, 4096, 1024 * 1024).expect("bus");
     let cfg = BlindEngineConfig {
         residual_lstar: true,
-        sharing: SharingMode::S0Private,
+        sharing: SharingMode::S2Scoped,
         max_work_units: 4096,
         max_queries: 4096,
         max_wall_ms: 10,
         ..BlindEngineConfig::default()
     };
     let mut calls = 0usize;
+    let mut sleep_hit = false;
     let mut slow_oracle = |_w: &[u8]| {
         calls += 1;
-        if calls == 256 {
+        if calls == 257 {
+            sleep_hit = true;
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         MembershipOutcome::Rejected
@@ -1381,7 +1532,7 @@ fn one_state_learner_crossing_wall_deadline_never_finishes() {
         BlindEngineContext {
             key,
             scope,
-            shared_bus: None,
+            shared_bus: Some(&mut bus),
             residual: Some(ResidualInput {
                 oracle: &mut slow_oracle,
                 counterexamples: &[],
@@ -1393,6 +1544,7 @@ fn one_state_learner_crossing_wall_deadline_never_finishes() {
             scheduled_probes: Vec::new(),
         },
     );
+    assert!(sleep_hit, "must sleep on final cache miss (query 257)");
     assert!(
         !report
             .milestones
@@ -1408,6 +1560,65 @@ fn one_state_learner_crossing_wall_deadline_never_finishes() {
         }
     ));
     assert!(report.metrics.failed_attempts >= 1);
+    // Query 257 (`[0xFF]`) crossed the deadline and must not be memoized in the bus.
+    let cached_ff = bus.store().view().records().any(|(_, ev)| {
+        matches!(
+            ev,
+            ir_sat::discovery::evidence_bus::Evidence::Word(bytes) if bytes.as_ref() == [0xFF]
+        )
+    });
+    assert!(!cached_ff, "post-deadline oracle answer must not be memoized");
+}
+
+#[test]
+fn counterexample_query_exhaustion_routes_to_unsupported_not_candidate() {
+    let key = EvidenceKey::new([0x94u8; 32], 5, 0);
+    let scope = test_scope(5, 5);
+    // 1-state all-reject learner issues 257 queries (`ε` + 256 single bytes),
+    // leaving 0 queries for the uncached 2-byte counterexample.
+    let cfg = BlindEngineConfig {
+        residual_lstar: true,
+        ice_horn: false,
+        adaptive_scheduler: false,
+        sharing: SharingMode::S0Private,
+        max_work_units: 4096,
+        max_queries: 257,
+        max_wall_ms: 5_000,
+    };
+    let cex = vec![vec![0x01, 0x02]];
+    let mut reject_all = |_w: &[u8]| MembershipOutcome::Rejected;
+    let report = run_advanced_engines(
+        &cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: Some(ResidualInput {
+                oracle: &mut reject_all,
+                counterexamples: &cex,
+                learning_budget: tiny_learning_budget(),
+                continuation: None,
+            }),
+            ice_horn: None,
+            stream_obligation: None,
+            scheduled_probes: Vec::new(),
+        },
+    );
+    assert_eq!(report.metrics.membership_queries, 257);
+    assert!(
+        !report
+            .milestones
+            .iter()
+            .any(|(m, _)| *m == "residual_lstar_candidate"),
+        "counterexample Undefined must not log residual_lstar_candidate: {report:?}"
+    );
+    assert!(matches!(
+        report.status,
+        BlindEngineStatus::Incomplete {
+            reason: "query_budget_exhausted",
+            ..
+        }
+    ));
 }
 
 #[test]

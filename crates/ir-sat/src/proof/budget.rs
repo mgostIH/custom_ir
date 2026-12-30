@@ -27,6 +27,10 @@ macro_rules! counters {
                 Self { $($field: self.$field.saturating_add(batch.$field)),+ }
             }
 
+            fn min_with(self, cap: Self) -> Self {
+                Self { $($field: self.$field.min(cap.$field)),+ }
+            }
+
             fn check(self, limit: Self) -> Result<(), Exhaustion> {
                 $(if self.$field > limit.$field {
                     return Err(Exhaustion::BudgetExceeded(stringify!($field)));
@@ -184,6 +188,52 @@ impl AttemptBudget {
     }
     pub fn cancellation(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancelled)
+    }
+
+    pub(crate) fn remaining_score(&self) -> u64 {
+        self.score_limit.saturating_sub(self.spent.score())
+    }
+
+    /// Runs `f` under a child budget whose remaining work/score allowance is
+    /// intersected with `work_cap` and `score_cap`, sharing the caller's
+    /// cancellation token and preserving prior `spent`, `limits`, `score_limit`,
+    /// and `peak_limits`. Merges delta `spent` and max `peaks` back on return.
+    pub(crate) fn run_capped<T>(
+        &mut self,
+        work_cap: Work,
+        score_cap: u64,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> Result<(T, Work), Exhaustion> {
+        self.check(self.spent)?;
+        let caller_rem = self.limits.delta_since(self.spent);
+        let caller_score_rem = self.remaining_score();
+        let child_limit = caller_rem.min_with(work_cap);
+        let child_score = caller_score_rem.min(score_cap);
+        let child_peaks = Peaks {
+            live_nodes: self.peak_limits.live_nodes,
+            retained_bytes: self
+                .peak_limits
+                .retained_bytes
+                .saturating_sub(self.retained),
+        };
+        let mut child = Self {
+            limits: child_limit,
+            score_limit: child_score,
+            peak_limits: child_peaks,
+            spent: Work::default(),
+            peaks: Peaks::default(),
+            retained: 0,
+            cancelled: Arc::clone(&self.cancelled),
+        };
+        let out = f(&mut child);
+        let delta = child.spent;
+        self.spent = self.spent.add(delta);
+        self.peaks.live_nodes = self.peaks.live_nodes.max(child.peaks.live_nodes);
+        self.peaks.retained_bytes = self
+            .peaks
+            .retained_bytes
+            .max(self.retained.saturating_add(child.peaks.retained_bytes));
+        Ok((out, delta))
     }
 
     fn check(&self, work: Work) -> Result<(), Exhaustion> {

@@ -176,12 +176,25 @@ pub fn refine_stage1(
     classifier: &[Option<StateId>],
     feature_evals: &[BitSet],
 ) -> Result<Result<CandidateRelation, DiscoveryBlocker>, IceError> {
-    match store.stage1_close(classifier, feature_evals)? {
+    refine_stage1_with_work(store, classifier, feature_evals, store.limits().max_work)
+        .map(|(res, _)| res)
+}
+
+/// Runs Stage 1 conjunctive closure bounded by `max_work.min(store.limits().max_work)`
+/// and returns both the outcome and the exact measured work count.
+pub fn refine_stage1_with_work(
+    store: &IceConstraintStore,
+    classifier: &[Option<StateId>],
+    feature_evals: &[BitSet],
+    max_work: usize,
+) -> Result<(Result<CandidateRelation, DiscoveryBlocker>, usize), IceError> {
+    let (outcome, work) = store.stage1_close_with_work(classifier, feature_evals, max_work)?;
+    let res = match outcome {
         Stage1Outcome::Closed {
             kept_predicates,
             accepted_memberships,
             ..
-        } => Ok(Ok(CandidateRelation {
+        } => Ok(CandidateRelation {
             dfa: store.dfa(),
             invariant_epoch: store.invariant_epoch(),
             suffix_epoch: store.suffix_epoch(),
@@ -192,31 +205,31 @@ pub fn refine_stage1(
                 accepted_memberships,
             },
             unclassified_is_bottom: true,
-        })),
+        }),
         Stage1Outcome::ClassifierConflict {
             constraint,
             point,
             class,
             phase,
-        } => Ok(Err(DiscoveryBlocker::ClassifierConflict {
+        } => Err(DiscoveryBlocker::ClassifierConflict {
             constraint,
             point,
             class,
             phase,
-        })),
+        }),
         Stage1Outcome::ExcludedConflict {
             constraint,
             exclusion,
             point,
             class,
             phase,
-        } => Ok(Err(DiscoveryBlocker::ExcludedConflict {
+        } => Err(DiscoveryBlocker::ExcludedConflict {
             constraint,
             exclusion,
             phase,
             point,
             class,
-        })),
+        }),
         Stage1Outcome::ForbiddenConflict {
             forbidden,
             point,
@@ -224,19 +237,20 @@ pub fn refine_stage1(
             derivation,
         } => {
             let phase = store.point(point).map_or(PhaseKey(0), |p| p.phase);
-            Ok(Err(DiscoveryBlocker::Stage1ForbiddenConflict {
+            Err(DiscoveryBlocker::Stage1ForbiddenConflict {
                 forbidden,
                 phase,
                 point,
                 class,
                 derivation,
-            }))
+            })
         }
-        Stage1Outcome::BudgetExhausted { .. } => Ok(Err(DiscoveryBlocker::BudgetExceeded {
+        Stage1Outcome::BudgetExhausted { .. } => Err(DiscoveryBlocker::BudgetExceeded {
             component: "ice_stage1",
             reason: "stage 1 work budget exhausted",
-        })),
-    }
+        }),
+    };
+    Ok((res, work))
 }
 
 /// Runs Stage 2 observed-cell Horn partitioning backed by Stage 3 bounded
@@ -254,10 +268,50 @@ pub fn refine_with_horn_and_widening(
     reachable_states: &[(PhaseKey, &[u8], &[u8])],
     config: RefinementConfig,
 ) -> Result<Result<CandidateRelation, DiscoveryBlocker>, IceError> {
+    refine_with_horn_and_widening_with_work(
+        store,
+        initial_features,
+        extra_byte_values,
+        reachable_states,
+        config,
+    )
+    .map(|(res, _)| res)
+}
+
+/// Runs [`refine_with_horn_and_widening`] and returns the exact measured work
+/// consumed across vocabulary enumeration, feature evaluation, Horn solving,
+/// widening, and reachable coverage checks.
+pub fn refine_with_horn_and_widening_with_work(
+    store: &IceConstraintStore,
+    initial_features: &[PredicateExpr],
+    extra_byte_values: &[u8],
+    reachable_states: &[(PhaseKey, &[u8], &[u8])],
+    config: RefinementConfig,
+) -> Result<(Result<CandidateRelation, DiscoveryBlocker>, usize), IceError> {
+    let mut remaining_work = config.horn.max_work;
+    let res = refine_with_horn_and_widening_inner(
+        store,
+        initial_features,
+        extra_byte_values,
+        reachable_states,
+        config,
+        &mut remaining_work,
+    )?;
+    let used = config.horn.max_work.saturating_sub(remaining_work);
+    Ok((res, used))
+}
+
+fn refine_with_horn_and_widening_inner(
+    store: &IceConstraintStore,
+    initial_features: &[PredicateExpr],
+    extra_byte_values: &[u8],
+    reachable_states: &[(PhaseKey, &[u8], &[u8])],
+    config: RefinementConfig,
+    remaining_work: &mut usize,
+) -> Result<Result<CandidateRelation, DiscoveryBlocker>, IceError> {
     if initial_features.len() > store.limits().max_features {
         return Err(IceError::CapacityExceeded("initial feature count exceeds limit"));
     }
-    let mut remaining_work = config.horn.max_work;
     let charge_work = |rem: &mut usize, cost: usize| -> bool {
         if *rem < cost {
             *rem = 0;
@@ -270,13 +324,13 @@ pub fn refine_with_horn_and_widening(
 
     let mut feature_costs: Vec<usize> = Vec::with_capacity(initial_features.len());
     for expr in initial_features {
-        let Some((depth, nodes)) = expr.depth_and_cost_bounded(remaining_work) else {
+        let Some((depth, nodes)) = expr.depth_and_cost_bounded(*remaining_work) else {
             return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                 component: "ice_vocabulary",
                 reason: "initial feature inspection work exhausted",
             }));
         };
-        if !charge_work(&mut remaining_work, nodes) {
+        if !charge_work(remaining_work, nodes) {
             return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                 component: "ice_vocabulary",
                 reason: "initial feature inspection work exhausted",
@@ -288,7 +342,7 @@ pub fn refine_with_horn_and_widening(
         feature_costs.push(nodes);
     }
     let mut catalog = VocabularyCatalog::new(config.widening);
-    if !catalog.populate_with_work(store.points(), extra_byte_values, &mut remaining_work) {
+    if !catalog.populate_with_work(store.points(), extra_byte_values, remaining_work) {
         return Ok(Err(DiscoveryBlocker::BudgetExceeded {
             component: "ice_vocabulary",
             reason: "grammar enumeration work exhausted",
@@ -297,7 +351,7 @@ pub fn refine_with_horn_and_widening(
     let catalog_truncated = catalog.is_truncated();
 
     let retained = catalog.retained_ordered();
-    if !charge_work(&mut remaining_work, retained.len()) {
+    if !charge_work(remaining_work, retained.len()) {
         return Ok(Err(DiscoveryBlocker::BudgetExceeded {
             component: "ice_vocabulary",
             reason: "vocabulary merge work exhausted",
@@ -311,7 +365,7 @@ pub fn refine_with_horn_and_widening(
         let expr_cost = expr.node_cost();
         let mut duplicate = false;
         for existing in &feature_exprs {
-            if !charge_work(&mut remaining_work, expr_cost) {
+            if !charge_work(remaining_work, expr_cost) {
                 return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                     component: "ice_vocabulary",
                     reason: "vocabulary merge work exhausted",
@@ -331,7 +385,7 @@ pub fn refine_with_horn_and_widening(
     let mut feature_evals: Vec<BitSet> = Vec::with_capacity(feature_exprs.len());
     for (expr, &cost) in feature_exprs.iter().zip(feature_costs.iter()) {
         let eval_work = 1usize.saturating_add(store.points().len().saturating_mul(cost));
-        if !charge_work(&mut remaining_work, eval_work) {
+        if !charge_work(remaining_work, eval_work) {
             return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                 component: "ice_vocabulary",
                 reason: "initial feature evaluation work exhausted",
@@ -351,12 +405,12 @@ pub fn refine_with_horn_and_widening(
 
     for step in 0..=config.max_feature_additions {
         let horn_cfg = HornConfig {
-            max_work: remaining_work,
+            max_work: *remaining_work,
             ..config.horn
         };
         match solve_horn_partition(store, &active, &feature_evals, horn_cfg)? {
             HornOutcome::Consistent { partition, work } => {
-                remaining_work = remaining_work.saturating_sub(work);
+                *remaining_work = remaining_work.saturating_sub(work);
                 let per_state_cost = active
                     .iter()
                     .fold(1usize, |acc, fid| acc.saturating_add(feature_costs[fid.0 as usize]));
@@ -364,7 +418,7 @@ pub fn refine_with_horn_and_widening(
                     let state_work = per_state_cost
                         .saturating_add(machine.len())
                         .saturating_add(imports.len());
-                    if !charge_work(&mut remaining_work, state_work) {
+                    if !charge_work(remaining_work, state_work) {
                         return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                             component: "ice_horn",
                             reason: "reachable coverage check work exhausted",
@@ -414,12 +468,12 @@ pub fn refine_with_horn_and_widening(
                 }));
             }
             HornOutcome::Conflict { conflict, work } => {
-                remaining_work = remaining_work.saturating_sub(work);
+                *remaining_work = remaining_work.saturating_sub(work);
                 let Some(next_opt) = select_separating_feature_with_work(
                     &conflict,
                     &active,
                     &feature_evals,
-                    &mut remaining_work,
+                    remaining_work,
                 ) else {
                     return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                         component: "ice_widening",
@@ -451,13 +505,13 @@ pub fn refine_with_horn_and_widening(
                 recoverable,
                 work,
             } => {
-                remaining_work = remaining_work.saturating_sub(work);
+                *remaining_work = remaining_work.saturating_sub(work);
                 if let Some(conflict) = recoverable {
                     let Some(next_opt) = select_separating_feature_with_work(
                         &conflict,
                         &active,
                         &feature_evals,
-                        &mut remaining_work,
+                        remaining_work,
                     ) else {
                         return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                             component: "ice_widening",
@@ -485,7 +539,8 @@ pub fn refine_with_horn_and_widening(
                     class,
                 }));
             }
-            HornOutcome::BudgetExhausted { reason, .. } => {
+            HornOutcome::BudgetExhausted { reason, work } => {
+                *remaining_work = remaining_work.saturating_sub(work);
                 return Ok(Err(DiscoveryBlocker::BudgetExceeded {
                     component: "ice_horn",
                     reason,
