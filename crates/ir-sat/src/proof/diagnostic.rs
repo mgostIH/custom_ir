@@ -220,7 +220,7 @@ impl Failure {
                 Candidate::Cursor(_) => "cursor",
                 Candidate::Explicit(name, _) => name,
             };
-            if let Some(v) = value(s, model, candidate.term()) {
+            if let Some(v) = value(s, model, candidate.key_term(s)) {
                 hints.push(format!("check lo <= {kind}({v}) < hi"));
             }
         }
