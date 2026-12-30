@@ -19,8 +19,9 @@ NON_ALLOC_METADATA_SECTIONS = (
     ".gnu_debuglink",
     ".gnu_debugaltlink",
 )
+# Match readelf -SW columns strictly; Flg may be blank (only [WAXMSILGTExOop] chars).
 _SECTION_LINE_RE = re.compile(
-    r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+\S+\s+(\S*)"
+    r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([WAXMSILGTExOop]*)\s+\d+"
 )
 
 

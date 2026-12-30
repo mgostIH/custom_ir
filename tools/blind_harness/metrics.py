@@ -87,18 +87,7 @@ def compute_metrics(
 
     per_family_success: dict[str, float] = {}
     for fam, items in sorted(families.items()):
-        ok = sum(
-            1
-            for r in items
-            if (
-                r.expected == ExpectedOutcome.EQUIVALENT
-                and r.outcome in (OutcomeKind.PORTABLE_THEOREM, OutcomeKind.LIVE_THEOREM_ONLY)
-            )
-            or (
-                r.expected == ExpectedOutcome.DIFFERENT
-                and r.outcome == OutcomeKind.REPLAYED_DIFFERENCE
-            )
-        )
+        ok = sum(1 for r in items if _is_correct_outcome(r))
         per_family_success[fam] = ok / len(items)
 
     macro_success = (
@@ -224,18 +213,7 @@ def family_bootstrap_rate_ci(
         fam_rates = []
         for fk in picked:
             items = by_family[fk]
-            ok = sum(
-                1
-                for r in items
-                if (
-                    r.expected == ExpectedOutcome.EQUIVALENT
-                    and r.outcome in (OutcomeKind.PORTABLE_THEOREM, OutcomeKind.LIVE_THEOREM_ONLY)
-                )
-                or (
-                    r.expected == ExpectedOutcome.DIFFERENT
-                    and r.outcome == OutcomeKind.REPLAYED_DIFFERENCE
-                )
-            )
+            ok = sum(1 for r in items if _is_correct_outcome(r))
             fam_rates.append(ok / len(items))
         scores.append(sum(fam_rates) / len(fam_rates))
     scores.sort()

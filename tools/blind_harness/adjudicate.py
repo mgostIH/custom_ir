@@ -30,6 +30,7 @@ from .strip import sha256_file
 
 
 _OPAQUE_ID_RE = re.compile(r"\Atask-[0-9a-f]{12,32}\Z")
+_STRICT_HEX_RE = re.compile(r"\A(?:[0-9a-fA-F]{2})*\Z")
 _TOTAL_POSITIVE_SCOPES = frozenset(
     {TheoremScope.PORTABLE_MACHINE, TheoremScope.PORTABLE_ORIGINAL_IR}
 )
@@ -159,12 +160,9 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 def _validate_witness(binding: EvaluationBinding, witness: PrivateWitness) -> str | None:
-    try:
-        raw = bytes.fromhex(witness.input_bytes_hex)
-    except ValueError:
+    if not _STRICT_HEX_RE.match(witness.input_bytes_hex):
         return "invalid_witness_hex"
-    if len(witness.input_bytes_hex) % 2 != 0:
-        return "invalid_witness_hex"
+    raw = bytes.fromhex(witness.input_bytes_hex)
     if len(raw) < binding.requested_domain_min_len:
         return "witness_below_domain_min_len"
     if (
