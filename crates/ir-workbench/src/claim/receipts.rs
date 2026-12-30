@@ -141,8 +141,9 @@ pub fn x86_program(
     mxcsr: MxcsrAssumption,
     budget: usize,
 ) -> Result<Program, Refusal> {
-    let len = image.extent(at)
-        .ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {} has no executable function extent", fmt_addr(at))))?;
+    let Some(len) = image.extent(at) else {
+        return stripped_x86_program(image, raw, at, mxcsr, budget);
+    };
     let mappings = image.mappings();
     let mapping = mappings.iter().find(|m| {
         m.guest.context == at.context && at.pc >= m.guest.pc
@@ -185,6 +186,114 @@ pub fn x86_program(
         base, (raw, image.base, bytes), at, &sites,
     )?;
     if allowed.len() == 1 { Ok(program) } else { Ok(program.restrict_code(allowed)?) }
+}
+
+/// Without a symbol or FDE, only e_entry and direct callees reached from it
+/// are authenticated roots. Rebuild the same reachable permission union for
+/// every root; the selected body's extents never include its callees.
+fn stripped_x86_program(
+    image: &elf::Executable,
+    raw: &[u8],
+    requested: Address,
+    mxcsr: MxcsrAssumption,
+    budget: usize,
+) -> Result<Program, Refusal> {
+    use arch_common::registers::x86::LONG;
+    use ir_core::ast::{Operand, Term};
+    use std::collections::BTreeMap;
+
+    if ir_image::hex_digest(arch_common::image_sha1(raw)) != image.digest {
+        return Err(Refusal::ImageMismatch);
+    }
+    let entry = raw.get(24..32).and_then(|b| b.try_into().ok())
+        .map(u64::from_le_bytes).and_then(|pc| image.base.checked_add(pc));
+    if image.entry.context != LONG || entry != Some(image.entry.pc) || requested.context != LONG {
+        return Err(Refusal::MappingMismatch);
+    }
+    let mappings = image.mappings();
+    let mapping = mappings.iter().find(|m| {
+        m.guest.context == LONG && image.entry.pc.checked_sub(m.guest.pc).is_some_and(|off| off < m.len)
+    }).ok_or(Refusal::MappingMismatch)?;
+    let start = mapping.guest.pc;
+    let limit = start.checked_add(mapping.len).ok_or(Refusal::MappingMismatch)?;
+    if !(start..limit).contains(&requested.pc) {
+        return Err(Refusal::MappingMismatch);
+    }
+    let backing = file_slice(raw, &mappings, mapping.guest, mapping.len)?;
+    let lifter = elf::proof_lifter(mxcsr == MxcsrAssumption::DefaultControlsAtOpSites);
+    let known = image.decode_scopes();
+    let mut pending = VecDeque::from([image.entry]);
+    let mut roots = BTreeSet::from([image.entry]);
+    let mut admitted = BTreeMap::<Address, u64>::new();
+    let mut selected = None;
+
+    while let Some(root) = pending.pop_front() {
+        let sites = windows(root, budget - admitted.len(), Width::B64, |at| {
+            if at.context != LONG || !(start..limit).contains(&at.pc) {
+                return Ok(None);
+            }
+            // The mapping bounds the fetch, not the function. Guard both the
+            // first byte and the actual instruction, not the entire lookahead.
+            let forbidden = |len: usize| {
+                let Some(end) = at.pc.checked_add(len as u64) else { return true };
+                let overlaps = |ranges: &[(u64, u64)]| {
+                    ranges.get(ranges.partition_point(|&(_, hi)| hi <= at.pc))
+                        .is_some_and(|&(lo, _)| lo < end)
+                };
+                end > limit || !image.immutable_bytes(at.pc, len)
+                    || image.overlaps_unverified_bytes(at.pc, len)
+                    || overlaps(image.relocation_spans()) || overlaps(image.data_ranges())
+                    || image.linkage_stub(at.pc)
+                    || known.iter().any(|&(_, lo, hi)| lo < end && at.pc < hi)
+            };
+            let Some(unit) = ir_image::guard_instruction(
+                forbidden,
+                || image.decode(at, Some(limit.min(at.pc.saturating_add(15))), &lifter),
+                |_| Err(format!("unverified or foreign ELF window at {}", fmt_addr(at))),
+            )? else { return Ok(None) };
+            let end = at.pc.checked_add(unit.len as u64).ok_or("ELF window overflow")?;
+            let past = Address { pc: end, ..at };
+            // Reject overlapping instruction streams and shared ownership of
+            // the same instruction (e.g. a call into its own continuation).
+            if admitted.range(..past).next_back().is_some_and(|(_, &hi)| hi > at.pc)
+                || image.functions.range(at..past).any(|(&owner, _)| owner != root)
+            {
+                return Err(format!("conflicting ELF window ownership at {}", fmt_addr(at)));
+            }
+            let loaded = image.bytes(at.pc).and_then(|b| b.get(..unit.len)).ok_or("truncated ELF window")?;
+            let bytes = file_body(raw, std::slice::from_ref(mapping), at, unit.len as u64, loaded)?;
+            if unit.facts.traps.values().any(|t| *t != arch_common::TrapClass::Architectural) {
+                return Err(format!("unsupported ELF instruction at {}", fmt_addr(at)));
+            }
+            // window_exits follows constant edges only. A computed jump must
+            // not silently become a leaf; an actual ordinary RET is the one
+            // permitted dynamic exit. Calls keep their original resume edge.
+            if !lifter.is_ordinary_near_return(bytes) && unit.function.blocks.iter().any(|bb| {
+                matches!(bb.term, Term::IndirectJump { target: Operand::Value(_), .. }
+                    | Term::IndirectJump { context: Operand::Value(_), .. })
+            }) {
+                return Err(format!("unresolved ELF transfer at {}", fmt_addr(at)));
+            }
+            if unit.exits.call_site().is_some() {
+                let call = unit.exits.direct_call().ok_or("unresolved ELF call")?;
+                if roots.insert(call.target) {
+                    pending.push_back(call.target);
+                }
+            }
+            admitted.insert(at, end);
+            Ok(Some(unit))
+        })?;
+        if root == requested {
+            selected = Some(sites);
+        }
+    }
+
+    let sites = selected.ok_or(Refusal::UnresolvedTarget)?;
+    let program = Program::mapped(
+        MachineKind::X86SysVElf64, &arch_common::abi::SYSV, &lifter,
+        start, (raw, image.base, backing), requested, &sites,
+    )?;
+    Ok(program.restrict_code(admitted)?)
 }
 
 /// Local discharge describes the guard on the lifted continuation. Only
@@ -849,5 +958,179 @@ impl<'a> Session<'a> {
         subject.provenance = body.provenance.clone();
         subject.trampolines.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stripped_elf_tests {
+    use super::*;
+    use arch_common::registers::x86::LONG;
+    use ir_analysis::receipt::Origin;
+    use ir_core::ast::ContextId;
+
+    const TEXT: u64 = 0x401000;
+    const FILE: usize = 0x1000;
+
+    fn at(offset: u64) -> Address {
+        Address { context: LONG, pc: TEXT + offset }
+    }
+
+    fn put(raw: &mut [u8], offset: usize, value: u64) {
+        raw[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    // Sectionless ET_EXEC with one RX load and a non-file-backed tail.
+    fn stripped(code: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0; FILE + code.len()];
+        raw[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        raw[16..24].copy_from_slice(&[2, 0, 62, 0, 1, 0, 0, 0]);
+        put(&mut raw, 24, TEXT);
+        put(&mut raw, 32, 64);
+        raw[52..60].copy_from_slice(&[64, 0, 56, 0, 1, 0, 64, 0]);
+        raw[64] = 1;
+        raw[68] = 5;
+        put(&mut raw, 72, FILE as u64);
+        put(&mut raw, 80, TEXT);
+        put(&mut raw, 88, TEXT);
+        put(&mut raw, 96, code.len() as u64);
+        put(&mut raw, 104, code.len() as u64 + 64);
+        put(&mut raw, 112, 0x1000);
+        raw[FILE..].copy_from_slice(code);
+        raw
+    }
+
+    fn lift(image: &elf::Executable, raw: &[u8], entry: Address) -> Result<Program, Refusal> {
+        x86_program(image, raw, entry, MxcsrAssumption::Checked, 32)
+    }
+
+    fn extents(program: &Program) -> Vec<(u64, u64)> {
+        let Origin::Machine(body) = program.origin() else { panic!("expected machine subject") };
+        assert_eq!(body.policy, arch_x86::AnalysisView::LOSSLESS.x86_policy());
+        body.extents.iter().map(|e| (e.start.pc - TEXT, e.bytes.get())).collect()
+    }
+
+    #[test]
+    fn stripped_leaf_keeps_only_reachable_instructions_and_original_backing() {
+        // Jump over an unrelated RET and unsupported bytes into xor eax,eax; ret.
+        let raw = stripped(&[0xeb, 4, 0xc3, 0x0f, 0x0b, 0x90, 0x31, 0xc0, 0xc3]);
+        let image = elf::Executable::load(&raw, None).expect("ELF");
+        assert_eq!(image.extent(at(0)), None);
+        let program = lift(&image, &raw, at(0)).expect("reachable leaf");
+        assert_eq!(extents(&program), [(0, 2), (6, 2), (8, 1)]);
+        let body = program.machine_body().expect("machine");
+        assert_eq!((body.mapped_start, body.file_offset, body.mapped_len), (TEXT, FILE as u64, 9));
+        assert!(body.calls.is_empty());
+        assert!(!body.ordinary_rets().is_empty());
+        assert!(matches!(lift(&image, &raw, at(2)), Err(Refusal::UnresolvedTarget)));
+        assert!(matches!(lift(&image, &raw, at(6)), Err(Refusal::UnresolvedTarget)));
+    }
+
+    #[test]
+    fn stripped_call_and_resume_have_distinct_owners_and_shared_policy() {
+        // call +3; ret; [gap]; mov eax,42; ret
+        let raw = stripped(&[0xe8, 3, 0, 0, 0, 0xc3, 0x0f, 0x0b, 0xb8, 42, 0, 0, 0, 0xc3]);
+        let image = elf::Executable::load(&raw, None).expect("ELF");
+        let caller = lift(&image, &raw, at(0)).expect("caller");
+        let callee = lift(&image, &raw, at(8)).expect("callee");
+        assert_eq!(extents(&caller), [(0, 5), (5, 1)]);
+        assert_eq!(extents(&callee), [(8, 5), (13, 1)]);
+        let calls = &caller.machine_body().expect("machine").calls;
+        assert_eq!(calls.len(), 1);
+        let call = calls.values().next().expect("direct call");
+        assert_eq!(call.source(), at(0));
+        assert_eq!(call.direct_targets(), Some((at(8), None)));
+        assert_eq!(call.resume(), at(5));
+        assert!(callee.machine_body().expect("machine").calls.is_empty());
+        assert!(caller.same_executable_policy(&callee));
+        let unrestricted = Program::mapped(
+            MachineKind::X86SysVElf64, &arch_common::abi::SYSV, &arch_x86::AnalysisView::LOSSLESS,
+            TEXT, (&raw, 0, &raw[FILE..]), at(0), &[at(0), at(5)],
+        ).expect("raw mapping");
+        assert!(!caller.same_executable_policy(&unrestricted));
+        let union = unrestricted.restrict_code([(at(0), TEXT + 6), (at(8), TEXT + 14)]).expect("union");
+        assert!(caller.same_executable_policy(&union));
+        assert!(x86_program(&image, &raw, at(0), MxcsrAssumption::Checked, 3).is_err());
+    }
+
+    #[test]
+    fn stripped_rejects_bad_entries_and_substituted_bytes() {
+        let mut raw = stripped(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        let mut image = elf::Executable::load(&raw, None).expect("ELF");
+        for bad in [at(6), Address { context: ContextId(LONG.0 ^ 1), pc: TEXT }] {
+            assert!(matches!(lift(&image, &raw, bad), Err(Refusal::MappingMismatch)));
+        }
+        image.entry = at(5);
+        assert!(matches!(lift(&image, &raw, at(5)), Err(Refusal::MappingMismatch)));
+        image.entry = at(0);
+        raw[9] ^= 1; // Even a change outside the code invalidates the image.
+        assert!(matches!(lift(&image, &raw, at(0)), Err(Refusal::ImageMismatch)));
+        raw[9] ^= 1;
+        raw[FILE + 1] ^= 1;
+        // A matching digest alone must not bypass the independent loaded-byte comparison.
+        image.digest = ir_image::hex_digest(arch_common::image_sha1(&raw));
+        assert!(matches!(lift(&image, &raw, at(0)), Err(Refusal::Invalid(s)) if s.contains("loaded bytes")));
+    }
+
+    #[test]
+    fn stripped_refuses_crossings_holes_and_unresolved_transfers() {
+        for code in [
+            &[0xb8, 1, 2, 3][..],                     // mov immediate crosses into zero fill
+            &[0xeb, 1],                               // jump into zero fill
+            &[0xff, 0xe0],                            // jmp rax
+            &[0xff, 0xd0, 0xc3],                      // call rax
+            &[0xe8, 1, 0, 0, 0, 0xc3, 0xff, 0xe0],    // unresolved callee
+            &[0xe8, 0, 0, 0, 0, 0xc3],                // callee aliases caller resume
+            &[0xe8, 8, 0, 0, 0, 0xc3],                // callee outside file mapping
+            &[0x75, 1, 0xb8, 0xc3, 0, 0, 0, 0xc3],    // conditional edge into immediate
+            &[0x0f, 0x05],                            // unsupported syscall
+        ] {
+            let raw = stripped(code);
+            let image = elf::Executable::load(&raw, None).expect("ELF");
+            assert!(lift(&image, &raw, at(0)).is_err(), "admitted {code:x?}");
+        }
+        let mut raw = stripped(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        let mut image = elf::Executable::load(&raw, None).expect("ELF");
+        image.unwind.insert(TEXT + 2, 4);
+        assert!(lift(&image, &raw, at(0)).is_err());
+        for flags in [4, 7] {
+            raw[68] = flags;
+            let image = elf::Executable::load(&raw, None).expect("ELF");
+            assert!(lift(&image, &raw, at(0)).is_err());
+        }
+    }
+
+    #[test]
+    fn stripped_checks_full_instruction_against_loader_and_relocation_holes() {
+        let mut raw = stripped(&[0; 0x200]);
+        raw[FILE..FILE + 6].copy_from_slice(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        raw[56] = 2;
+        raw[120] = 2; // PT_DYNAMIC
+        raw[124] = 4;
+        put(&mut raw, 128, FILE as u64 + 0x100);
+        put(&mut raw, 136, TEXT + 0x100);
+        put(&mut raw, 152, 64);
+        put(&mut raw, 160, 64);
+        put(&mut raw, 168, 8);
+        for (i, word) in [7, TEXT + 0x180, 8, 24, 9, 24].into_iter().enumerate() {
+            put(&mut raw, FILE + 0x100 + i * 8, word);
+        }
+        // IRELATIVE is unresolved. RELATIVE writes exactly the original bytes:
+        // byte equality alone is insufficient to admit either slot.
+        for kind in [37, 8] {
+            put(&mut raw, FILE + 0x180, TEXT + 1);
+            put(&mut raw, FILE + 0x188, kind);
+            put(&mut raw, FILE + 0x190, 0xc3_0000_002a);
+            let image = elf::Executable::load(&raw, None).expect("ELF relocation");
+            assert_eq!(image.relocation_spans(), [(TEXT + 1, TEXT + 9)]);
+            assert_eq!(image.overlaps_unverified_bytes(TEXT, 5), kind == 37);
+            assert!(matches!(lift(&image, &raw, at(0)), Err(Refusal::Invalid(s)) if s.contains("unverified")));
+            put(&mut raw, FILE + 0x180, TEXT + 6);
+            let image = elf::Executable::load(&raw, None).expect("outside code");
+            assert_eq!(extents(&lift(&image, &raw, at(0)).expect("unrelated hole")), [(0, 5), (5, 1)]);
+        }
+        put(&mut raw, 24, TEXT + 0x100);
+        let image = elf::Executable::load(&raw, None).expect("ELF loader metadata");
+        assert!(image.overlaps_unverified_bytes(TEXT + 0x100, 1));
+        assert!(lift(&image, &raw, at(0x100)).is_err());
     }
 }
