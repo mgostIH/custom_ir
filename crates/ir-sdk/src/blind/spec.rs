@@ -7,7 +7,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     str::FromStr,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arch_common::{hex_bytes, sha256};
@@ -23,7 +23,7 @@ pub const DEFAULT_TARGET_ARCH: &str = "x86_64";
 pub const DEFAULT_OBSERVATION_NAME: &str = "RAX,out[0..64];initial_out=shared_arbitrary:v2";
 pub const DEFAULT_SPEC_NAME: &str = "total_disjoint_io_equiv";
 pub const DEFAULT_ENV_POLICY: &str = DisjointIoDomain::POLICY;
-pub const DEFAULT_INSTRUCTION_POLICY: &str = "x86_64_lossless_v1";
+pub const DEFAULT_INSTRUCTION_POLICY: &str = "x86_64_fixed_fetch_v1";
 pub const DEFAULT_MEMORY_MODEL: &str = "flat_byte_ram_disjoint_io_v1";
 pub const DEFAULT_ADDRESS_GUARD_POLICY: &str = "canonical48_no_overread_v1";
 pub const DEFAULT_LIFTING_POLICY: &str = "x86_64_fixed_fetch_v1";
@@ -393,6 +393,13 @@ struct RawSubjectDescriptor {
     address_guard_policy: String,
 }
 
+fn deserialize_required_option_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEvaluationBinding {
@@ -407,6 +414,7 @@ struct RawEvaluationBinding {
     subject_memory_models: Vec<String>,
     target_arch: String,
     requested_domain_min_len: u64,
+    #[serde(deserialize_with = "deserialize_required_option_u64")]
     requested_domain_max_len: Option<u64>,
     observation_digest: String,
     observation_name: String,
@@ -537,7 +545,44 @@ fn check_regular_non_symlink(path: &Path, label: &str) -> Result<(), BlindSpecEr
     Ok(())
 }
 
+fn check_no_ancestor_symlinks(path: &Path, label: &str) -> Result<(), BlindSpecError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| BlindSpecError::new(format!("cannot resolve cwd for {label}: {e}")))?
+            .join(path)
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp);
+        if matches!(comp, std::path::Component::RootDir) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BlindSpecError::new(format!(
+                        "refusing symlink component {} in {label} {}",
+                        cur.display(),
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(BlindSpecError::new(format!(
+                    "cannot stat {} in {label}: {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_cache_dir_safe(dir: &Path) -> Result<(), BlindSpecError> {
+    check_no_ancestor_symlinks(dir, "cache_dir")?;
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
             return Err(BlindSpecError::new(format!(
@@ -555,6 +600,22 @@ fn check_cache_dir_safe(dir: &Path) -> Result<(), BlindSpecError> {
     Ok(())
 }
 
+fn create_private_dir_all(dir: &Path) -> Result<(), BlindSpecError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|e| {
+        BlindSpecError::new(format!(
+            "cannot create cache_dir {}: {e}",
+            dir.display()
+        ))
+    })
+}
+
 /// Atomically persist certificate or live-kernel evidence bytes as `cache/certificate.bin`.
 ///
 /// On Linux, `ir_core::io::write_atomic_bytes` pins the parent directory descriptor via
@@ -562,6 +623,16 @@ fn check_cache_dir_safe(dir: &Path) -> Result<(), BlindSpecError> {
 /// require `/proc/self/fd` to be mounted (matching `pinned_output=True` on Wave 2's
 /// `make_blind_equiv_driver` and `custom-ir index elf`).
 pub fn write_certificate_atomic(cache_dir: &Path, bytes: &[u8]) -> Result<String, BlindSpecError> {
+    write_certificate_atomic_for_inputs(cache_dir, bytes, &[])
+}
+
+/// Same as [`write_certificate_atomic`], also rejecting any destination that aliases
+/// one of `protected_inputs` (by canonical path or Unix `(dev, ino)`).
+pub fn write_certificate_atomic_for_inputs(
+    cache_dir: &Path,
+    bytes: &[u8],
+    protected_inputs: &[&Path],
+) -> Result<String, BlindSpecError> {
     if bytes.is_empty() {
         return Err(BlindSpecError::new("refusing to write empty certificate"));
     }
@@ -570,6 +641,7 @@ pub fn write_certificate_atomic(cache_dir: &Path, bytes: &[u8]) -> Result<String
             "certificate exceeds {MAX_CERTIFICATE_BYTES}-byte limit"
         )));
     }
+    check_no_ancestor_symlinks(cache_dir, "cache_dir")?;
     match fs::symlink_metadata(cache_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -586,22 +658,7 @@ pub fn write_certificate_atomic(cache_dir: &Path, bytes: &[u8]) -> Result<String
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(cache_dir).map_err(|e| {
-                BlindSpecError::new(format!(
-                    "cannot create cache_dir {}: {e}",
-                    cache_dir.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                    BlindSpecError::new(format!(
-                        "cannot set mode 0700 on cache_dir {}: {e}",
-                        cache_dir.display()
-                    ))
-                })?;
-            }
+            create_private_dir_all(cache_dir)?;
         }
         Err(err) => {
             return Err(BlindSpecError::new(format!(
@@ -619,6 +676,15 @@ pub fn write_certificate_atomic(cache_dir: &Path, bytes: &[u8]) -> Result<String
             "refusing unsafe certificate target {}",
             dest.display()
         )));
+    }
+    for input in protected_inputs {
+        if ir_core::io::paths_alias(&dest, input) {
+            return Err(BlindSpecError::new(format!(
+                "certificate path {} aliases subject input {}",
+                dest.display(),
+                input.display()
+            )));
+        }
     }
     ir_core::io::write_atomic_bytes(&dest, WritePolicy::Replace, bytes)
         .map_err(|e| BlindSpecError::new(format!("cannot write {}: {e}", dest.display())))?;
@@ -936,13 +1002,27 @@ impl BlindTaskSpec {
                 self.task_id
             )));
         }
-        if self.contract_version.is_empty()
-            || self.observation_name.is_empty()
-            || self.spec_name.is_empty()
-        {
-            return Err(BlindSpecError::new(
-                "contract_version, observation_name, and spec_name must be non-empty",
-            ));
+        if self.contract_version != DEFAULT_CONTRACT_VERSION {
+            return Err(BlindSpecError::new(format!(
+                "unsupported contract_version {:?}, expected {DEFAULT_CONTRACT_VERSION:?}",
+                self.contract_version
+            )));
+        }
+        if self.spec_name.is_empty() {
+            return Err(BlindSpecError::new("spec_name must be non-empty"));
+        }
+        if self.observation_name != DEFAULT_OBSERVATION_NAME {
+            return Err(BlindSpecError::new(format!(
+                "unsupported observation_name {:?}, expected {DEFAULT_OBSERVATION_NAME:?}",
+                self.observation_name
+            )));
+        }
+        let expected_obs_digest = hex_bytes(&sha256::digest(DEFAULT_OBSERVATION_NAME.as_bytes()));
+        if self.observation_digest != expected_obs_digest {
+            return Err(BlindSpecError::new(format!(
+                "observation_digest mismatch: got {:?}, expected {expected_obs_digest:?}",
+                self.observation_digest
+            )));
         }
         if self.target_arch != DEFAULT_TARGET_ARCH {
             return Err(BlindSpecError::new(format!(
@@ -962,6 +1042,24 @@ impl BlindTaskSpec {
                 self.environment_policy
             )));
         }
+        if self.address_guard_policy != DEFAULT_ADDRESS_GUARD_POLICY {
+            return Err(BlindSpecError::new(format!(
+                "unsupported address_guard_policy {:?}, expected {DEFAULT_ADDRESS_GUARD_POLICY:?}",
+                self.address_guard_policy
+            )));
+        }
+        if self.lifting_policy != DEFAULT_LIFTING_POLICY {
+            return Err(BlindSpecError::new(format!(
+                "unsupported lifting_policy {:?}, expected {DEFAULT_LIFTING_POLICY:?}",
+                self.lifting_policy
+            )));
+        }
+        if self.supported_fragment != DEFAULT_SUPPORTED_FRAGMENT {
+            return Err(BlindSpecError::new(format!(
+                "unsupported supported_fragment {:?}, expected {DEFAULT_SUPPORTED_FRAGMENT:?}",
+                self.supported_fragment
+            )));
+        }
         if self.max_len.is_some_and(|max| max < self.min_len) {
             return Err(BlindSpecError::new(format!(
                 "max_len {:?} is less than min_len {}",
@@ -975,16 +1073,18 @@ impl BlindTaskSpec {
                 "max_wall_s must be finite and strictly positive",
             ));
         }
-        Duration::try_from_secs_f64(self.max_wall_s).map_err(|e| {
+        let timeout = Duration::try_from_secs_f64(self.max_wall_s).map_err(|e| {
             BlindSpecError::new(format!(
                 "max_wall_s exceeds supported Duration range: {e}"
             ))
         })?;
+        if Instant::now().checked_add(timeout).is_none() {
+            return Err(BlindSpecError::new(
+                "max_wall_s exceeds supported Instant deadline range",
+            ));
+        }
         if self.max_work_units == 0 {
             return Err(BlindSpecError::new("max_work_units must be > 0"));
-        }
-        if !is_lower_hex(&self.observation_digest, 64) {
-            return Err(BlindSpecError::new("observation_digest must be 64 lowercase hex chars"));
         }
         if !is_lower_hex(&self.spec_digest, 64) {
             return Err(BlindSpecError::new("spec_digest must be 64 lowercase hex chars"));
@@ -1002,6 +1102,24 @@ impl BlindTaskSpec {
                 return Err(BlindSpecError::new(format!(
                     "subject {i} has unsupported ABI {:?}",
                     subj.abi
+                )));
+            }
+            if subj.instruction_policy != DEFAULT_LIFTING_POLICY {
+                return Err(BlindSpecError::new(format!(
+                    "subject {i} has unsupported instruction_policy {:?}, expected {DEFAULT_LIFTING_POLICY:?}",
+                    subj.instruction_policy
+                )));
+            }
+            if subj.memory_model != DEFAULT_MEMORY_MODEL {
+                return Err(BlindSpecError::new(format!(
+                    "subject {i} has unsupported memory_model {:?}, expected {DEFAULT_MEMORY_MODEL:?}",
+                    subj.memory_model
+                )));
+            }
+            if subj.address_guard_policy != DEFAULT_ADDRESS_GUARD_POLICY {
+                return Err(BlindSpecError::new(format!(
+                    "subject {i} has unsupported address_guard_policy {:?}, expected {DEFAULT_ADDRESS_GUARD_POLICY:?}",
+                    subj.address_guard_policy
                 )));
             }
             if !is_lower_hex(&subj.image_sha256, 64) {
@@ -1143,12 +1261,50 @@ mod tests {
         bad.abi = "other_abi".to_owned();
         assert!(bad.validate().is_err());
 
-        // Non-finite, non-positive, and Duration-overflow wall budgets.
-        for wall in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e20, f64::MAX] {
+        // Non-finite, non-positive, Duration-overflow, and Instant-overflow wall budgets.
+        for wall in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e19, 1e20, f64::MAX] {
             let mut bad = spec.clone();
             bad.max_wall_s = wall;
             assert!(bad.validate().is_err(), "wall={wall}");
         }
+
+        // Wrong observation_digest, observation_name, and policies.
+        let mut bad = spec.clone();
+        bad.observation_digest = "0".repeat(64);
+        assert!(bad.validate().is_err());
+        let mut bad = spec.clone();
+        bad.observation_name = "RAX".to_owned();
+        assert!(bad.validate().is_err());
+        let mut bad = spec.clone();
+        bad.lifting_policy = "other".to_owned();
+        assert!(bad.validate().is_err());
+        let mut bad = spec.clone();
+        bad.supported_fragment = "other".to_owned();
+        assert!(bad.validate().is_err());
+        let mut bad = spec.clone();
+        bad.subjects[0].memory_model = "other".to_owned();
+        assert!(bad.validate().is_err());
+
+        // Certificate output aliasing an input subject file must be rejected.
+        let alias_target = dir.join(CERTIFICATE_FILENAME);
+        fs::write(&alias_target, b"original-subject").expect("write alias input");
+        assert!(write_certificate_atomic_for_inputs(&dir, b"overwrite", &[&alias_target]).is_err());
+        assert_eq!(fs::read(&alias_target).expect("read"), b"original-subject");
+
+        // Omitted requested_domain_max_len must be rejected (explicit null stays allowed).
+        let raw_t1 = fs::read_to_string(&path).expect("read t1");
+        let mut omitted_max: serde_json::Value = serde_json::from_str(&raw_t1).expect("parse t1");
+        omitted_max["binding"]
+            .as_object_mut()
+            .expect("binding obj")
+            .remove("requested_domain_max_len");
+        let omitted_path = dir.join("omitted_max.json");
+        fs::write(
+            &omitted_path,
+            serde_json::to_vec(&omitted_max).expect("json"),
+        )
+        .expect("write");
+        assert!(BlindTaskSpec::from_public_task(&omitted_path, None).is_err());
 
         // Bad target_arch, environment_policy, and duplicate image_filename.
         let mut bad = spec.clone();

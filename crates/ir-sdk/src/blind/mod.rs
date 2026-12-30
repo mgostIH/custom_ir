@@ -6,9 +6,9 @@ pub mod manifest;
 pub mod spec;
 
 pub use arms_abc::{
-    AdmittedPair, AdmittedSide, AlgebraSummary, BOUNDED_COMPLETE_MAX_LEN, StageInput,
-    TransitionSummary, admit_and_lift, analyze_pair_transitions, default_seeds, run_arm_a_core,
-    run_arm_b_core, run_arm_c_probes, select_placement,
+    AdmittedPair, AdmittedSide, AlgebraSummary, BOUNDED_COMPLETE_MAX_LEN, RawAdmittedPair,
+    StageInput, TransitionSummary, admit_and_lift, admit_pair, analyze_pair_transitions,
+    default_seeds, lift_pair, run_arm_a_core, run_arm_b_core, run_arm_c_probes, select_placement,
 };
 pub use driver::{
     BlindEngineHook, BlindHookContext, BlindHookOutcome, BlindHookResult, run_blind_equiv,
@@ -19,7 +19,7 @@ pub use spec::{
     BlindArm, BlindCliArgs, BlindMetrics, BlindMilestone, BlindOutcome, BlindSpecError,
     BlindSubject, BlindSubmission, BlindTaskSpec, BlindTrack, BlindWitness, CERTIFICATE_FILENAME,
     IncompleteReason, PUBLIC_TASK_SCHEMA, SUBMISSION_SCHEMA, SUPPORTED_ABI, TheoremScope,
-    write_certificate_atomic,
+    write_certificate_atomic, write_certificate_atomic_for_inputs,
 };
 
 #[cfg(test)]
@@ -168,15 +168,19 @@ mod tests {
             ranges: [&[], &[]],
             placement,
         };
-        let (eq_outcome, eq_stats) = run_arm_a_core(&eq_input, deadline, 500);
+        let (eq_outcome, eq_stats) = run_arm_a_core(&eq_input, deadline, 15_000_000);
         assert!(eq_stats.work_units > 0);
-        assert!(matches!(
-            eq_outcome,
-            arms_abc::StageOutcome::LiveTheorem {
-                theorem_scope: TheoremScope::PortableMachine,
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                eq_outcome,
+                arms_abc::StageOutcome::LiveTheorem {
+                    theorem_scope: TheoremScope::PortableMachine,
+                    ..
+                }
+            ),
+            "got {:?} with stats={eq_stats:?}",
+            arms_abc::stage_to_fields(eq_outcome)
+        );
 
         // Unbounded identical pair must NOT narrow domain: returns Incomplete.
         let unb_domain = DisjointIoDomain::new(1, None).expect("unbounded");
@@ -250,10 +254,34 @@ mod tests {
         assert!(trap_stats.inconclusive_replays > 0);
         assert!(trap_stats.membership_queries >= 3);
 
-        // Tight budget (remaining_work = 12) must not fabricate affine_fit_matched when basis misses.
-        let (short_summary, _, _, short_timed_out) = run_arm_c_probes(&input, deadline, 12);
-        assert!(short_timed_out);
+        // Tight budget that completes probes (cache hits keep distinct points bounded)
+        // or aborts during basis collection must never fabricate affine_fit_matched when basis misses.
+        let (short_summary, _, short_stats, short_budget_hit) =
+            run_arm_c_probes(&input, deadline, 12);
+        assert!(short_budget_hit);
+        assert!(short_stats.work_units <= 12);
         assert_eq!(short_summary.affine_fit_matched, None);
+        // Probe with enough budget to finish structured probes and enter basis fitting,
+        // still below full GF(2) basis completion on a distinct affine function.
+        let shift_fn = synth_io_fn(
+            "%b:bv8 = read_mem[bv8, le, align=1] %in
+             %s:bv8 = xor %b, 0x55:bv8
+             %z:bv64 = zext[bv64] %s
+             write_reg[0,bv64] %z",
+        );
+        let shift_input = StageInput {
+            spec: &spec,
+            functions: [&shift_fn, &shift_fn],
+            domain,
+            ranges: [&[], &[]],
+            placement,
+        };
+        let (mid_summary, _, _, _) = run_arm_c_probes(&shift_input, deadline, 60);
+        assert!(mid_summary.probes_run > 0);
+        assert_eq!(mid_summary.gf2_linear_left, Some(true));
+        if mid_summary.affine_fit_matched.is_some() {
+            assert_eq!(mid_summary.affine_fit_matched, Some(true));
+        }
     }
 
     #[test]
@@ -307,7 +335,7 @@ mod tests {
             sub_tight.incomplete_reason,
             Some(IncompleteReason::SolverBudget)
         );
-        assert_eq!(sub_tight.first_failed_milestone.as_deref(), Some("probe"));
+        assert_eq!(sub_tight.first_failed_milestone.as_deref(), Some("recover"));
 
         // Zero budget passed directly to Arm A / Arm B does not clamp upward.
         let domain = DisjointIoDomain::new(0, Some(4)).expect("domain");
@@ -430,6 +458,104 @@ mod tests {
                 assert_eq!(sub.first_failed_milestone.as_deref(), Some("verify"));
             }
         }
+
+        // 4. Hook over-budget work units (and overflow) must be rejected before accepting/persisting.
+        struct OverBudgetHook(u64);
+        impl BlindEngineHook for OverBudgetHook {
+            fn run(&mut self, _: &BlindHookContext<'_>) -> BlindHookResult {
+                BlindHookResult {
+                    outcome: BlindHookOutcome::PortableTheorem {
+                        theorem_scope: TheoremScope::PortableMachine,
+                        certificate_bytes: b"should-not-write".to_vec(),
+                        notes: "over budget".to_owned(),
+                    },
+                    extra_milestones: vec![
+                        BlindMilestone {
+                            name: "m1".to_owned(),
+                            wall_seconds: 0.0,
+                            work_units: self.0,
+                        },
+                        BlindMilestone {
+                            name: "m2".to_owned(),
+                            wall_seconds: 0.0,
+                            work_units: 10,
+                        },
+                    ],
+                    extra_membership_queries: 0,
+                    extra_sat_gates: 0,
+                    extra_cdcl_ticks: 0,
+                    extra_checker_work: 0,
+                    extra_inconclusive_replays: 0,
+                    extra_unsupported_replays: 0,
+                    extra_budget_exhausted_replays: 0,
+                    extra_out_of_domain_models: 0,
+                }
+            }
+        }
+        let over_cache = dir.join("cache_over");
+        let over_spec = BlindTaskSpec::from_cli(BlindCliArgs {
+            ref_path: cached_spec.subjects[0].path.clone(),
+            ref_entry: Some(entry),
+            cand_path: cached_spec.subjects[1].path.clone(),
+            cand_entry: Some(entry),
+            min_len: 0,
+            max_len: None,
+            abi: SUPPORTED_ABI.to_owned(),
+            max_wall_s: 15.0,
+            max_work_units: 2_000,
+            cache_dir: Some(over_cache.clone()),
+        })
+        .expect("over spec");
+        for work in [5_000, u64::MAX] {
+            let mut h = OverBudgetHook(work);
+            let sub = run_blind_equiv_with_hook(&over_spec, BlindArm::D, Some(&mut h));
+            assert_eq!(sub.claimed_outcome, BlindOutcome::Incomplete);
+            assert_eq!(sub.incomplete_reason, Some(IncompleteReason::SolverBudget));
+            assert_eq!(sub.first_failed_milestone.as_deref(), Some("verify"));
+            assert!(!over_cache.join(CERTIFICATE_FILENAME).exists());
+        }
+
+        // 5. Non-diverging hook witness must fail independent multi-fill replay.
+        struct BogusWitnessHook;
+        impl BlindEngineHook for BogusWitnessHook {
+            fn run(&mut self, ctx: &BlindHookContext<'_>) -> BlindHookResult {
+                BlindHookResult {
+                    outcome: BlindHookOutcome::ReplayedDifference {
+                        witness: BlindWitness {
+                            input_bytes_hex: "0102".to_owned(),
+                            environment_choices: vec![(
+                                "environment_policy".to_owned(),
+                                ctx.spec.environment_policy.clone(),
+                            )],
+                            expected_disagreement: "fake".to_owned(),
+                        },
+                        notes: "bogus".to_owned(),
+                    },
+                    extra_milestones: Vec::new(),
+                    extra_membership_queries: 0,
+                    extra_sat_gates: 0,
+                    extra_cdcl_ticks: 0,
+                    extra_checker_work: 0,
+                    extra_inconclusive_replays: 0,
+                    extra_unsupported_replays: 0,
+                    extra_budget_exhausted_replays: 0,
+                    extra_out_of_domain_models: 0,
+                }
+            }
+        }
+        let mut bogus = BogusWitnessHook;
+        let sub_bogus = run_blind_equiv_with_hook(&cached_spec, BlindArm::D, Some(&mut bogus));
+        assert_eq!(sub_bogus.claimed_outcome, BlindOutcome::Incomplete);
+        assert_eq!(
+            sub_bogus.incomplete_reason,
+            Some(IncompleteReason::ReplayInconclusive)
+        );
+        assert_eq!(sub_bogus.first_failed_milestone.as_deref(), Some("replay"));
+
+        // 6. ram_limits_for_budget stays 1:1 with remaining_work (no 200x inflation).
+        let lim = arms_abc::ram_limits_for_budget(17);
+        assert!(lim.max_gates <= 17);
+        assert!(lim.max_ticks <= 17);
 
         let _ = fs::remove_dir_all(&dir);
     }

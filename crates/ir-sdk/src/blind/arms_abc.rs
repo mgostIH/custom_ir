@@ -358,9 +358,18 @@ fn admit_one_elf(subject: &BlindSubject) -> Result<AdmittedElf, AdmitFailure> {
     })
 }
 
-/// Authenticate both ELF64 files and lift them under strict `MxcsrAssumption::Checked`.
-/// Returns `(admitted_pair, admit_work, recover_work)`.
-pub fn admit_and_lift(spec: &BlindTaskSpec) -> Result<(AdmittedPair, u64, u64), AdmitFailure> {
+/// Authenticated raw ELF64 pair prior to lifting/recovery.
+pub struct RawAdmittedPair {
+    raw: [Vec<u8>; 2],
+    sha256: [String; 2],
+    readonly_ranges: [Vec<(u64, Vec<u8>)>; 2],
+    pub domain: DisjointIoDomain,
+    pub placement: IoPlacement,
+}
+
+/// Authenticate both ELF64 files without lifting yet so admission and recovery
+/// are timed and budgeted separately.
+pub fn admit_pair(spec: &BlindTaskSpec) -> Result<(RawAdmittedPair, u64), AdmitFailure> {
     let domain = DisjointIoDomain::new(spec.min_len, spec.max_len).map_err(|e| AdmitFailure {
         reason: IncompleteReason::UnsupportedEnvironment,
         milestone: "admit",
@@ -369,9 +378,37 @@ pub fn admit_and_lift(spec: &BlindTaskSpec) -> Result<(AdmittedPair, u64, u64), 
     })?;
 
     let elf0 = admit_one_elf(&spec.subjects[0])?;
-    let elf1 = admit_one_elf(&spec.subjects[1])?;
+    let elf1 = admit_one_elf(&spec.subjects[1]).map_err(|mut err| {
+        err.work_units = err.work_units.saturating_add(elf0.work_units);
+        err
+    })?;
     let admit_work = elf0.work_units.saturating_add(elf1.work_units);
 
+    let placement = select_placement(domain, [&elf0.readonly_ranges, &elf1.readonly_ranges])
+        .map_err(|e| AdmitFailure {
+            reason: IncompleteReason::UnsupportedEnvironment,
+            milestone: "admit",
+            work_units: admit_work,
+            detail: e,
+        })?;
+
+    Ok((
+        RawAdmittedPair {
+            raw: [elf0.raw, elf1.raw],
+            sha256: [elf0.sha256, elf1.sha256],
+            readonly_ranges: [elf0.readonly_ranges, elf1.readonly_ranges],
+            domain,
+            placement,
+        },
+        admit_work,
+    ))
+}
+
+/// Lift both authenticated ELF64 files under strict `MxcsrAssumption::Checked`.
+pub fn lift_pair(
+    spec: &BlindTaskSpec,
+    raw_pair: RawAdmittedPair,
+) -> Result<(AdmittedPair, u64), AdmitFailure> {
     let (Some(pc0), Some(pc1)) = (spec.subjects[0].entry_pc, spec.subjects[1].entry_pc) else {
         return Err(AdmitFailure {
             reason: IncompleteReason::TransitionRecovery,
@@ -416,44 +453,48 @@ pub fn admit_and_lift(spec: &BlindTaskSpec) -> Result<(AdmittedPair, u64, u64), 
         })
     };
 
-    let prog0 = lift_one(&elf0.raw, pc0)?;
-    let prog1 = lift_one(&elf1.raw, pc1)?;
-    let recover_work = (prog0.original().function().blocks.len()
-        + prog1.original().function().blocks.len())
-    .max(1) as u64;
-
-    let placement = select_placement(domain, [&elf0.readonly_ranges, &elf1.readonly_ranges])
-        .map_err(|e| AdmitFailure {
-            reason: IncompleteReason::UnsupportedEnvironment,
-            milestone: "admit",
-            work_units: admit_work,
-            detail: e,
-        })?;
+    let [raw0, raw1] = raw_pair.raw;
+    let [sha0, sha1] = raw_pair.sha256;
+    let [ro0, ro1] = raw_pair.readonly_ranges;
+    let prog0 = lift_one(&raw0, pc0)?;
+    let w0 = prog0.original().function().blocks.len().max(1) as u64;
+    let prog1 = lift_one(&raw1, pc1).map_err(|mut err| {
+        err.work_units = err.work_units.saturating_add(w0);
+        err
+    })?;
+    let recover_work = w0.saturating_add(prog1.original().function().blocks.len().max(1) as u64);
 
     Ok((
         AdmittedPair {
             sides: [
                 AdmittedSide {
                     path: spec.subjects[0].path.clone(),
-                    sha256: elf0.sha256,
+                    sha256: sha0,
                     entry_pc: pc0,
                     program: prog0,
-                    readonly_ranges: elf0.readonly_ranges,
+                    readonly_ranges: ro0,
                 },
                 AdmittedSide {
                     path: spec.subjects[1].path.clone(),
-                    sha256: elf1.sha256,
+                    sha256: sha1,
                     entry_pc: pc1,
                     program: prog1,
-                    readonly_ranges: elf1.readonly_ranges,
+                    readonly_ranges: ro1,
                 },
             ],
-            domain,
-            placement,
+            domain: raw_pair.domain,
+            placement: raw_pair.placement,
         },
-        admit_work,
         recover_work,
     ))
+}
+
+/// Authenticate both ELF64 files and lift them under strict `MxcsrAssumption::Checked`.
+/// Returns `(admitted_pair, admit_work, recover_work)`.
+pub fn admit_and_lift(spec: &BlindTaskSpec) -> Result<(AdmittedPair, u64, u64), AdmitFailure> {
+    let (raw_pair, admit_work) = admit_pair(spec)?;
+    let (pair, recover_work) = lift_pair(spec, raw_pair)?;
+    Ok((pair, admit_work, recover_work))
 }
 
 /// Build deterministic, domain-respecting seed inputs without family-specific literals.
@@ -496,7 +537,7 @@ fn live_evidence(
     serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-fn verify_and_build_replay_witness(
+pub(crate) fn verify_and_build_replay_witness(
     input: &StageInput<'_>,
     candidate_input: &[u8],
     steps_per_run: usize,
@@ -542,10 +583,10 @@ fn extract_divergence_input(
     Some(bytes)
 }
 
-fn ram_limits_for_budget(remaining_work: u64) -> RamLimits {
+pub(crate) fn ram_limits_for_budget(remaining_work: u64) -> RamLimits {
     RamLimits {
-        max_ticks: remaining_work.saturating_mul(25_000).min(20_000_000),
-        max_gates: remaining_work.saturating_mul(200).min(200_000),
+        max_ticks: remaining_work.min(20_000_000),
+        max_gates: remaining_work.min(200_000),
         ..RamLimits::default()
     }
 }
@@ -577,8 +618,16 @@ pub fn run_arm_a_core(
             stats,
         );
     }
-    let max_cases = remaining_work.min(DEFAULT_MAX_CASES as u64) as usize;
-    let max_branch_runs = (remaining_work / 4).min(DEFAULT_MAX_BRANCH_RUNS as u64) as usize;
+    // Partition remaining_work so cases + branch_runs never exceed the allowance.
+    // Proposals are also gated by remaining_work in `IoDifferential::falsify` slots.
+    let (max_cases, max_branch_runs) = if remaining_work < 4 {
+        (remaining_work as usize, 0)
+    } else {
+        (
+            (remaining_work / 2).min(DEFAULT_MAX_CASES as u64) as usize,
+            (remaining_work / 4).min(DEFAULT_MAX_BRANCH_RUNS as u64) as usize,
+        )
+    };
     let limits = IoSearchLimits {
         max_cases,
         max_input_len: DEFAULT_MAX_INPUT_LEN,
@@ -1213,7 +1262,7 @@ pub fn run_arm_c_probes(
             let replay = match diff.replay(&probe_bytes, DEFAULT_STEPS_PER_RUN) {
                 Ok(replay) => replay,
                 Err(_) => {
-                    stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
+                    stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(3);
                     return None;
                 }
             };
@@ -1223,8 +1272,17 @@ pub fn run_arm_c_probes(
                 }
                 return None;
             }
+            let mut trial_errs = 0u64;
+            for trial in &replay.trials {
+                if trial.is_err() {
+                    trial_errs = trial_errs.saturating_add(1);
+                }
+            }
+            if trial_errs > 0 {
+                stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(trial_errs);
+                return None;
+            }
             let Ok([a, b]) = replay.trials[0].as_ref() else {
-                stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
                 return None;
             };
             let fold_obs = |o: &ir_sat::compare::IoOutcome| -> u64 {
@@ -1391,7 +1449,7 @@ pub fn run_arm_c_probes(
 /// Format an outcome note when Arm `C` finishes without a proof or counterexample.
 pub fn algebra_incomplete_note(summary: &AlgebraSummary) -> String {
     format!(
-        "arm C generic probes: probes={}, gf2=({:?},{:?}), mod=({:?},{:?}), affine_match={:?}, monoid_splits={}, monoid_declined={:?}",
+        "arm C generic probes (heuristic projection=rax^out[0..8], not full out[0..64]): probes={}, gf2=({:?},{:?}), mod=({:?},{:?}), affine_match={:?}, monoid_splits={}, monoid_declined={:?}",
         summary.probes_run,
         summary.gf2_linear_left,
         summary.gf2_linear_right,

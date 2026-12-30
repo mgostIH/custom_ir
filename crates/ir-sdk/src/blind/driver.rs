@@ -6,14 +6,15 @@ use ir_sat::compare::{DisjointIoDomain, IoPlacement};
 
 use crate::blind::{
     arms_abc::{
-        AdmittedPair, AlgebraSummary, StageInput, StageOutcome, TransitionSummary, admit_and_lift,
-        algebra_incomplete_note, analyze_pair_transitions, run_arm_a_core, run_arm_b_core,
-        run_arm_c_probes,
+        AdmittedPair, AlgebraSummary, StageInput, StageOutcome, StageStats, TransitionSummary,
+        admit_pair, algebra_incomplete_note, analyze_pair_transitions, lift_pair, run_arm_a_core,
+        run_arm_b_core, run_arm_c_probes, verify_and_build_replay_witness,
     },
     manifest::{ArmManifest, arm_manifest},
     spec::{
         BlindArm, BlindMilestone, BlindOutcome, BlindSubmission, BlindTaskSpec, BlindWitness,
-        IncompleteReason, TheoremScope, validate_witness_against_spec, write_certificate_atomic,
+        IncompleteReason, TheoremScope, validate_witness_against_spec,
+        write_certificate_atomic_for_inputs,
     },
 };
 
@@ -189,16 +190,26 @@ impl DriverState {
                         "refusing live_theorem_only with empty evidence bytes",
                     );
                 }
-                let rel = match write_certificate_atomic(cache_dir, &evidence_bytes) {
-                    Ok(rel) => rel,
-                    Err(err) => {
-                        return self.finish_incomplete(
-                            IncompleteReason::CertificateBudget,
-                            "export",
-                            format!("failed to persist live evidence: {err}"),
-                        );
-                    }
-                };
+                let protected = [spec.subjects[0].path.as_path(), spec.subjects[1].path.as_path()];
+                let rel =
+                    match write_certificate_atomic_for_inputs(cache_dir, &evidence_bytes, &protected)
+                    {
+                        Ok(rel) => rel,
+                        Err(err) => {
+                            return self.finish_incomplete(
+                                IncompleteReason::CertificateBudget,
+                                "export",
+                                format!("failed to persist live evidence: {err}"),
+                            );
+                        }
+                    };
+                if self.timed_out() {
+                    return self.finish_incomplete(
+                        IncompleteReason::Timeout,
+                        "export",
+                        "deadline reached after persisting live evidence",
+                    );
+                }
                 self.sub.claimed_outcome = BlindOutcome::LiveTheoremOnly;
                 self.sub.proof_origin = "live_kernel".to_owned();
                 self.sub.theorem_scope = Some(theorem_scope);
@@ -256,19 +267,54 @@ pub fn run_blind_equiv_with_hook(
         );
     }
 
-    // 1–2. Admit & Recover.
+    // 1. Admit (separate timing and budget accounting).
     let admit_t0 = Instant::now();
-    let (admitted, admit_work, recover_work) = match admit_and_lift(spec) {
+    let (raw_pair, admit_work) = match admit_pair(spec) {
         Ok(tuple) => tuple,
         Err(fail) => {
-            let wall = admit_t0.elapsed().as_secs_f64();
-            state.push_milestone(fail.milestone, wall, fail.work_units.max(1));
+            state.push_milestone(
+                fail.milestone,
+                admit_t0.elapsed().as_secs_f64(),
+                fail.work_units.max(1),
+            );
             return state.finish_incomplete(fail.reason, fail.milestone, fail.detail);
         }
     };
-    let admit_wall = admit_t0.elapsed().as_secs_f64();
-    state.push_milestone("admit", admit_wall * 0.5, admit_work.max(1));
-    state.push_milestone("recover", admit_wall * 0.5, recover_work.max(1));
+    state.push_milestone("admit", admit_t0.elapsed().as_secs_f64(), admit_work.max(1));
+
+    if state.timed_out() {
+        return state.finish_incomplete(
+            IncompleteReason::Timeout,
+            "recover",
+            "deadline reached after admission",
+        );
+    }
+    if state.out_of_work() {
+        return state.finish_incomplete(
+            IncompleteReason::SolverBudget,
+            "recover",
+            "work unit budget exhausted after admission",
+        );
+    }
+
+    // 2. Recover / Lift (separate timing and budget accounting).
+    let recover_t0 = Instant::now();
+    let (admitted, recover_work) = match lift_pair(spec, raw_pair) {
+        Ok(tuple) => tuple,
+        Err(fail) => {
+            state.push_milestone(
+                fail.milestone,
+                recover_t0.elapsed().as_secs_f64(),
+                fail.work_units.max(1),
+            );
+            return state.finish_incomplete(fail.reason, fail.milestone, fail.detail);
+        }
+    };
+    state.push_milestone(
+        "recover",
+        recover_t0.elapsed().as_secs_f64(),
+        recover_work.max(1),
+    );
 
     if state.timed_out() {
         return state.finish_incomplete(
@@ -326,6 +372,13 @@ pub fn run_blind_equiv_with_hook(
         stats_a.work_units.max(1),
     );
 
+    if state.timed_out() {
+        return state.finish_incomplete(
+            IncompleteReason::Timeout,
+            "probe",
+            "deadline reached during Arm A",
+        );
+    }
     if matches!(
         outcome_a,
         StageOutcome::ReplayedDifference { .. } | StageOutcome::LiveTheorem { .. }
@@ -407,6 +460,13 @@ pub fn run_blind_equiv_with_hook(
         stats_b.work_units.max(1),
     );
 
+    if state.timed_out() {
+        return state.finish_incomplete(
+            IncompleteReason::Timeout,
+            "construct",
+            "deadline reached during Arm B",
+        );
+    }
     if matches!(
         outcome_b,
         StageOutcome::ReplayedDifference { .. } | StageOutcome::LiveTheorem { .. }
@@ -432,7 +492,7 @@ pub fn run_blind_equiv_with_hook(
 
     // 8. Generic algebraic probes (`+L`).
     let alg_t0 = Instant::now();
-    let (algebra, alg_witness, stats_c, alg_timed_out) =
+    let (algebra, alg_witness, stats_c, alg_budget_or_time) =
         run_arm_c_probes(&stage_input, state.deadline, state.remaining_work());
     state.sub.metrics.membership_queries = state
         .sub
@@ -450,6 +510,13 @@ pub fn run_blind_equiv_with_hook(
         stats_c.work_units.max(1),
     );
 
+    if state.timed_out() {
+        return state.finish_incomplete(
+            IncompleteReason::Timeout,
+            "check",
+            "deadline reached during Arm C probes",
+        );
+    }
     if let Some(witness) = alg_witness {
         return state.finish_stage(
             spec,
@@ -461,7 +528,7 @@ pub fn run_blind_equiv_with_hook(
     }
 
     if !manifest.requires_engine_hook() {
-        let reason = if alg_timed_out {
+        let reason = if alg_budget_or_time {
             IncompleteReason::AlgebraBudget
         } else {
             IncompleteReason::NoApplicableTheory
@@ -471,8 +538,8 @@ pub fn run_blind_equiv_with_hook(
 
     // Arms D, E, F, E0, E1, F0, F1 delegate to Wave 2 hook when installed.
     let Some(engine_hook) = hook else {
-        let reason = if alg_timed_out {
-            IncompleteReason::Timeout
+        let reason = if alg_budget_or_time {
+            IncompleteReason::AlgebraBudget
         } else {
             IncompleteReason::NoApplicableTheory
         };
@@ -502,6 +569,7 @@ pub fn run_blind_equiv_with_hook(
         );
     }
 
+    let remaining_for_hook = state.remaining_work();
     let hook_ctx = BlindHookContext {
         spec,
         arm,
@@ -512,12 +580,20 @@ pub fn run_blind_equiv_with_hook(
         transitions: Some(&transitions),
         algebra: Some(&algebra),
         deadline: state.deadline,
-        remaining_work_units: state.remaining_work(),
+        remaining_work_units: remaining_for_hook,
     };
     let hook_t0 = Instant::now();
     let result = engine_hook.run(&hook_ctx);
     let hook_wall = hook_t0.elapsed().as_secs_f64();
 
+    let hook_work: Option<u64> = if result.extra_milestones.is_empty() {
+        Some(1)
+    } else {
+        result
+            .extra_milestones
+            .iter()
+            .try_fold(0u64, |acc, m| acc.checked_add(m.work_units))
+    };
     if result.extra_milestones.is_empty() {
         state.push_milestone("verify", hook_wall, 1);
     } else {
@@ -566,6 +642,24 @@ pub fn run_blind_equiv_with_hook(
         .out_of_domain_models
         .saturating_add(result.extra_out_of_domain_models);
 
+    match hook_work {
+        None => {
+            return state.finish_incomplete(
+                IncompleteReason::SolverBudget,
+                "verify",
+                "hook work units overflowed u64",
+            );
+        }
+        Some(used) if used > remaining_for_hook => {
+            return state.finish_incomplete(
+                IncompleteReason::SolverBudget,
+                "verify",
+                format!("hook exceeded remaining work budget ({used} > {remaining_for_hook})"),
+            );
+        }
+        Some(_) => {}
+    }
+
     if state.timed_out() {
         return state.finish_incomplete(
             IncompleteReason::Timeout,
@@ -601,7 +695,12 @@ pub fn run_blind_equiv_with_hook(
                     "cannot emit portable_theorem without cache_dir for certificate persistence",
                 );
             };
-            let rel = match write_certificate_atomic(cache_dir, &certificate_bytes) {
+            let protected = [spec.subjects[0].path.as_path(), spec.subjects[1].path.as_path()];
+            let rel = match write_certificate_atomic_for_inputs(
+                cache_dir,
+                &certificate_bytes,
+                &protected,
+            ) {
                 Ok(rel) => rel,
                 Err(err) => {
                     return state.finish_incomplete(
@@ -611,6 +710,13 @@ pub fn run_blind_equiv_with_hook(
                     );
                 }
             };
+            if state.timed_out() {
+                return state.finish_incomplete(
+                    IncompleteReason::Timeout,
+                    "export",
+                    "deadline reached after persisting portable certificate",
+                );
+            }
             state.sub.claimed_outcome = BlindOutcome::PortableTheorem;
             state.sub.proof_origin = "independent_checker".to_owned();
             state.sub.theorem_scope = Some(theorem_scope);
@@ -632,12 +738,106 @@ pub fn run_blind_equiv_with_hook(
             },
         ),
         BlindHookOutcome::ReplayedDifference { witness, notes } => {
-            state.finish_stage(spec, StageOutcome::ReplayedDifference { witness, notes })
+            if let Err(err) = validate_witness_against_spec(spec, &witness) {
+                state.sub.metrics.out_of_domain_models =
+                    state.sub.metrics.out_of_domain_models.saturating_add(1);
+                return state.finish_incomplete(
+                    IncompleteReason::ReplayInconclusive,
+                    "replay",
+                    format!("hook witness rejected by contract validator: {err}"),
+                );
+            }
+            if state.remaining_work() < 3 {
+                return state.finish_incomplete(
+                    IncompleteReason::ReplayBudget,
+                    "replay",
+                    "insufficient remaining work units to replay hook witness",
+                );
+            }
+            let Some(bytes) = decode_hex_bytes(&witness.input_bytes_hex) else {
+                return state.finish_incomplete(
+                    IncompleteReason::ReplayInconclusive,
+                    "replay",
+                    "hook witness hex failed to decode",
+                );
+            };
+            let replay_t0 = Instant::now();
+            let mut replay_stats = StageStats::default();
+            let verified = verify_and_build_replay_witness(
+                &stage_input,
+                &bytes,
+                200_000,
+                &mut replay_stats,
+            );
+            state.sub.metrics.membership_queries = state
+                .sub
+                .metrics
+                .membership_queries
+                .saturating_add(replay_stats.membership_queries);
+            state.sub.metrics.inconclusive_replays = state
+                .sub
+                .metrics
+                .inconclusive_replays
+                .saturating_add(replay_stats.inconclusive_replays);
+            state.sub.metrics.out_of_domain_models = state
+                .sub
+                .metrics
+                .out_of_domain_models
+                .saturating_add(replay_stats.out_of_domain_models);
+            state.push_milestone(
+                "replay",
+                replay_t0.elapsed().as_secs_f64(),
+                replay_stats.work_units.max(1),
+            );
+            if state.timed_out() {
+                return state.finish_incomplete(
+                    IncompleteReason::Timeout,
+                    "replay",
+                    "deadline reached while replaying hook witness",
+                );
+            }
+            let Some(replayed_witness) = verified else {
+                return state.finish_incomplete(
+                    IncompleteReason::ReplayInconclusive,
+                    "replay",
+                    "hook witness failed independent multi-fill replay",
+                );
+            };
+            state.finish_stage(
+                spec,
+                StageOutcome::ReplayedDifference {
+                    witness: replayed_witness,
+                    notes,
+                },
+            )
         }
         BlindHookOutcome::Incomplete {
             reason,
             first_failed_milestone,
             notes,
         } => state.finish_incomplete(reason, first_failed_milestone, notes),
+    }
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
