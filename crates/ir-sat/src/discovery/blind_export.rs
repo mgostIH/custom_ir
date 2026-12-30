@@ -11,6 +11,9 @@ use crate::proof::{
     export_v2::symbolic::{LratProfile, Packet, Standalone},
 };
 
+/// Wire length of the `LE64(expected.len())` frame header piped to `ir-cert-check`.
+const FRAME_HEADER_BYTES: usize = size_of::<u64>();
+
 /// Selects which standalone `ir-cert-check` grade must accept a packet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketGrade {
@@ -22,8 +25,9 @@ pub enum PacketGrade {
 
 /// Honest portability classification of a proved live theorem.
 ///
-/// `sha256` hashes the exact standalone framed input:
-/// `LE64(packet.expected.len()) || packet.expected || packet.certificate`.
+/// `sha256` hashes and `checker_work` counts the exact standalone framed input:
+/// `LE64(packet.expected.len()) || packet.expected || packet.certificate`
+/// (`8 + expected.len() + certificate.len()` bytes).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExportClassification {
     PortableMath {
@@ -53,8 +57,9 @@ fn framed_digest(packet: &Packet) -> [u8; 32] {
 /// Verifies an already-exported symbolic `Packet` via the standalone
 /// `ir-cert-check` process.
 ///
-/// `checker_work` records the exact wire byte count (expected + certificate)
-/// accepted by the standalone verifier process.
+/// `checker_work` records and `max_packet_bytes` bounds the exact framed wire
+/// byte count (`8 + expected.len() + certificate.len()`) accepted by the
+/// standalone verifier process.
 /// `sha256` hashes the exact framed stream (`LE64(expected.len()) || expected || certificate`).
 /// Pass a cached `Some(&Standalone)` across multiple tasks to avoid rebuilding
 /// the standalone checker binary per task.
@@ -74,7 +79,14 @@ pub fn verify_packet_standalone(
             reason: "empty symbolic packet".into(),
         };
     }
-    let total_bytes = packet.expected.len().saturating_add(packet.certificate.len());
+    let Some(total_bytes) = FRAME_HEADER_BYTES
+        .checked_add(packet.expected.len())
+        .and_then(|n| n.checked_add(packet.certificate.len()))
+    else {
+        return ExportClassification::LiveTheoremOnly {
+            reason: "packet size overflows usize".into(),
+        };
+    };
     if total_bytes > max_packet_bytes {
         return ExportClassification::LiveTheoremOnly {
             reason: format!("packet size {total_bytes} exceeds budget {max_packet_bytes}"),

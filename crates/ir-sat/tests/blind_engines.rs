@@ -531,7 +531,16 @@ fn ice_horn_refines_and_correlates_without_claiming_proved_live() {
     let domain = 5u64;
     let scope = test_scope(5, domain);
     let key = EvidenceKey::new([0x55u8; 32], domain, 0);
-    let mut store = IceConstraintStore::new(dfa, domain, 2, IceLimits::default()).expect("store");
+    let mut store = IceConstraintStore::new(
+        dfa,
+        domain,
+        2,
+        IceLimits {
+            max_work: 4096,
+            ..IceLimits::default()
+        },
+    )
+    .expect("store");
     let phase = PhaseKey(0);
     let p0 = store
         .add_point(phase, None, &[0x00, 0x01], &[], Some(true), PointOrigin::EntryReplay(1))
@@ -780,7 +789,16 @@ fn residual_query_exhaustion_does_not_starve_non_query_engines_and_s0_stops_on_e
     let domain = 8u64;
     let key = EvidenceKey::new([0x77u8; 32], domain, 0);
     let scope = test_scope(8, domain);
-    let mut store = IceConstraintStore::new(dfa, domain, 2, IceLimits::default()).expect("store");
+    let mut store = IceConstraintStore::new(
+        dfa,
+        domain,
+        2,
+        IceLimits {
+            max_work: 4096,
+            ..IceLimits::default()
+        },
+    )
+    .expect("store");
     let p0 = store
         .add_point(
             PhaseKey(0),
@@ -988,7 +1006,7 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
             assert_eq!(sha256, expected_digest);
             assert_eq!(
                 checker_work,
-                (raw_pkt.expected.len() + raw_pkt.certificate.len()) as u64
+                (8 + raw_pkt.expected.len() + raw_pkt.certificate.len()) as u64
             );
         }
         other @ (ExportClassification::PortableMachine { .. }
@@ -996,6 +1014,18 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
             panic!("expected PortableMath, got {other:?}")
         }
     }
+
+    // Budget excluding the 8-byte frame header must downgrade cleanly.
+    let short_by_header = verify_packet_standalone(
+        PacketGrade::Math,
+        &raw_pkt,
+        Some(&checker),
+        raw_pkt.expected.len() + raw_pkt.certificate.len(),
+    );
+    assert!(matches!(
+        short_by_header,
+        ExportClassification::LiveTheoremOnly { .. }
+    ));
 
     // Wrong grade must be rejected by standalone ir-cert-check and downgrade honestly.
     let wrong_grade = try_export_and_verify_standalone(
@@ -1018,4 +1048,409 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
     }
     let corrupted = verify_packet_standalone(PacketGrade::Math, &bad_pkt, Some(&checker), 1 << 20);
     assert!(matches!(corrupted, ExportClassification::LiveTheoremOnly { .. }));
+}
+
+#[test]
+fn inadmissible_and_overflowing_probes_do_not_starve_engines_or_panic() {
+    let key = EvidenceKey::new([0x88u8; 32], 4, 0);
+    let scope = test_scope(4, 4);
+    let cfg = BlindEngineConfig {
+        residual_lstar: true,
+        adaptive_scheduler: false,
+        sharing: SharingMode::S0Private,
+        max_work_units: 4096,
+        max_queries: 4096,
+        max_wall_ms: 5_000,
+        ..BlindEngineConfig::default()
+    };
+    let cex = vec![vec![0x01, 0x02]];
+    let mut oracle = synthetic_pair_oracle;
+    let report = run_advanced_engines(
+        &cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: Some(ResidualInput {
+                oracle: &mut oracle,
+                counterexamples: &cex,
+                learning_budget: tiny_learning_budget(),
+                continuation: None,
+            }),
+            ice_horn: None,
+            stream_obligation: None,
+            scheduled_probes: vec![
+                ScheduledProbe {
+                    family: FamilyId(0),
+                    candidate: CandidateKey(1),
+                    stage: Stage::GenerateProbes,
+                    complexity: 1,
+                    cost: 4097, // inadmissible under max_work_units = 4096
+                    failed: false,
+                    progress: None,
+                },
+                ScheduledProbe {
+                    family: FamilyId(16),
+                    candidate: CandidateKey(2),
+                    stage: Stage::GenerateProbes,
+                    complexity: 1,
+                    cost: u64::MAX, // overflow guard + distinct from FamilyId(0)
+                    failed: false,
+                    progress: None,
+                },
+            ],
+        },
+    );
+    // +R must still discover the suffix rather than being crushed to allowance=1.
+    assert!(
+        report.discovered_suffixes >= 1,
+        "inadmissible probes must not shrink +R allowance: {report:?}"
+    );
+    assert!(report.metrics.failed_attempts >= 1);
+    assert!(report.metrics.work_units <= cfg.max_work_units);
+}
+
+#[test]
+fn probe_family_ids_zero_and_sixteen_stay_distinct_and_reserved_fails_closed() {
+    let key = EvidenceKey::new([0x89u8; 32], 2, 0);
+    let scope = test_scope(2, 2);
+    let cfg = BlindEngineConfig {
+        adaptive_scheduler: false,
+        sharing: SharingMode::S0Private,
+        max_work_units: 256,
+        max_queries: 0,
+        max_wall_ms: 5_000,
+        ..BlindEngineConfig::default()
+    };
+    let report = run_advanced_engines(
+        &cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: None,
+            ice_horn: None,
+            stream_obligation: None,
+            scheduled_probes: vec![
+                ScheduledProbe {
+                    family: FamilyId(0),
+                    candidate: CandidateKey(1),
+                    stage: Stage::GenerateProbes,
+                    complexity: 1,
+                    cost: 2,
+                    failed: false,
+                    progress: None,
+                },
+                ScheduledProbe {
+                    family: FamilyId(16),
+                    candidate: CandidateKey(2),
+                    stage: Stage::GenerateProbes,
+                    complexity: 1,
+                    cost: 2,
+                    failed: false,
+                    progress: None,
+                },
+                ScheduledProbe {
+                    family: FamilyId(1 << 31),
+                    candidate: CandidateKey(3),
+                    stage: Stage::GenerateProbes,
+                    complexity: 1,
+                    cost: 2,
+                    failed: false,
+                    progress: None,
+                },
+            ],
+        },
+    );
+    // Both FamilyId(0) and FamilyId(16) ran without colliding, and reserved ID failed closed.
+    assert_eq!(report.scheduler_batches, 2);
+    assert_eq!(report.metrics.work_units, 4);
+    assert_eq!(report.metrics.failed_attempts, 1);
+    assert!(matches!(
+        report.status,
+        BlindEngineStatus::Incomplete {
+            reason: "reserved_family_id",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn ice_stage1_and_widening_budget_exceeded_return_exhausted() {
+    let dfa = DfaIdentity {
+        spec_id: 21,
+        content_hash: 0x5678,
+    };
+    let domain = 6u64;
+    let scope = test_scope(6, domain);
+    let key = EvidenceKey::new([0x90u8; 32], domain, 0);
+
+    // Stage 1 store limit larger than available unit budget must return Exhausted.
+    let mut big_store = IceConstraintStore::new(
+        dfa,
+        domain,
+        2,
+        IceLimits {
+            max_work: 50_000,
+            ..IceLimits::default()
+        },
+    )
+    .expect("big store");
+    let p0 = big_store
+        .add_point(
+            PhaseKey(0),
+            None,
+            &[0x00, 0x01],
+            &[],
+            Some(true),
+            PointOrigin::EntryReplay(1),
+        )
+        .expect("p0");
+    let stamp = big_store.current_stamp();
+    big_store
+        .add_constraint(
+            stamp,
+            IceConstraint::MustContain {
+                point: p0,
+                class: StateId(0),
+                evidence_id: 1,
+            },
+        )
+        .expect("c0");
+    let small_cfg = BlindEngineConfig {
+        ice_horn: true,
+        sharing: SharingMode::S1Default,
+        max_work_units: 64,
+        max_queries: 0,
+        max_wall_ms: 5_000,
+        ..BlindEngineConfig::default()
+    };
+    let r_s1 = run_advanced_engines(
+        &small_cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: None,
+            ice_horn: Some(IceHornInput {
+                store: &big_store,
+                stage1_classifier: Some(&[Some(StateId(0))]),
+                stage1_feature_evals: &[],
+                initial_features: &[],
+                extra_byte_values: &[],
+                reachable_states: &[],
+                refinement_config: RefinementConfig::default(),
+                correlation: None,
+            }),
+            stream_obligation: None,
+            scheduled_probes: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        r_s1.status,
+        BlindEngineStatus::Incomplete {
+            reason: "ice_stage1_budget_exhausted",
+            ..
+        }
+    ));
+    assert!(r_s1.metrics.failed_attempts >= 1);
+
+    // Widening BudgetExceeded must return Exhausted rather than falling through as Refuted.
+    let mut widen_store = IceConstraintStore::new(
+        dfa,
+        domain,
+        2,
+        IceLimits {
+            max_work: 1024,
+            ..IceLimits::default()
+        },
+    )
+    .expect("widen store");
+    let q0 = widen_store
+        .add_point(
+            PhaseKey(0),
+            None,
+            &[0x00, 0x01],
+            &[],
+            Some(true),
+            PointOrigin::EntryReplay(1),
+        )
+        .expect("q0");
+    let q1 = widen_store
+        .add_point(
+            PhaseKey(0),
+            None,
+            &[0x00, 0x02],
+            &[],
+            Some(false),
+            PointOrigin::EntryReplay(2),
+        )
+        .expect("q1");
+    let ws = widen_store.current_stamp();
+    widen_store
+        .add_constraint(
+            ws,
+            IceConstraint::MustContain {
+                point: q0,
+                class: StateId(0),
+                evidence_id: 1,
+            },
+        )
+        .expect("wc0");
+    widen_store
+        .add_constraint(
+            ws,
+            IceConstraint::MustContain {
+                point: q1,
+                class: StateId(1),
+                evidence_id: 2,
+            },
+        )
+        .expect("wc1");
+    let cfg_w = BlindEngineConfig {
+        ice_horn: true,
+        sharing: SharingMode::S1Default,
+        max_work_units: 128,
+        max_queries: 0,
+        max_wall_ms: 5_000,
+        ..BlindEngineConfig::default()
+    };
+    let mut rc = RefinementConfig::default();
+    rc.horn.max_work = 64;
+    let r_w = run_advanced_engines(
+        &cfg_w,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: None,
+            ice_horn: Some(IceHornInput {
+                store: &widen_store,
+                stage1_classifier: None,
+                stage1_feature_evals: &[],
+                initial_features: &[PredicateExpr::ByteZero { slot: 0 }],
+                extra_byte_values: &[0x01, 0x02],
+                reachable_states: &[],
+                refinement_config: rc,
+                correlation: None,
+            }),
+            stream_obligation: None,
+            scheduled_probes: vec![ScheduledProbe {
+                family: FamilyId(0),
+                candidate: CandidateKey(9),
+                stage: Stage::GenerateProbes,
+                complexity: 1,
+                cost: 2,
+                failed: false,
+                progress: None,
+            }],
+        },
+    );
+    assert!(matches!(
+        r_w.status,
+        BlindEngineStatus::Incomplete {
+            reason: "ice_horn_budget_exhausted",
+            ..
+        }
+    ));
+    assert!(r_w.milestones.iter().any(|(m, _)| *m == "ice_horn_budget_exhausted"));
+}
+
+#[test]
+fn one_state_learner_crossing_wall_deadline_never_finishes() {
+    let key = EvidenceKey::new([0x91u8; 32], 5, 0);
+    let scope = test_scope(5, 5);
+    let cfg = BlindEngineConfig {
+        residual_lstar: true,
+        sharing: SharingMode::S0Private,
+        max_work_units: 4096,
+        max_queries: 4096,
+        max_wall_ms: 10,
+        ..BlindEngineConfig::default()
+    };
+    let mut calls = 0usize;
+    let mut slow_oracle = |_w: &[u8]| {
+        calls += 1;
+        if calls == 256 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        MembershipOutcome::Rejected
+    };
+    let report = run_advanced_engines(
+        &cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: Some(ResidualInput {
+                oracle: &mut slow_oracle,
+                counterexamples: &[],
+                learning_budget: tiny_learning_budget(),
+                continuation: None,
+            }),
+            ice_horn: None,
+            stream_obligation: None,
+            scheduled_probes: Vec::new(),
+        },
+    );
+    assert!(
+        !report
+            .milestones
+            .iter()
+            .any(|(m, _)| *m == "residual_lstar_candidate"),
+        "post-deadline 1-state learner must never log residual_lstar_candidate"
+    );
+    assert!(matches!(
+        report.status,
+        BlindEngineStatus::Incomplete {
+            reason: "wall_budget_exhausted",
+            ..
+        }
+    ));
+    assert!(report.metrics.failed_attempts >= 1);
+}
+
+#[test]
+fn empty_counterexamples_stop_at_work_budget_without_spinning() {
+    let key = EvidenceKey::new([0x92u8; 32], 5, 0);
+    let scope = test_scope(5, 5);
+    // A 1-state all-rejecting learner issues exactly 257 distinct oracle queries
+    // (`ε` + 256 single-byte extensions), leaving 1 work unit for the first empty cex.
+    let cfg = BlindEngineConfig {
+        residual_lstar: true,
+        sharing: SharingMode::S0Private,
+        max_work_units: 258,
+        max_queries: 4096,
+        max_wall_ms: 5_000,
+        ..BlindEngineConfig::default()
+    };
+    let empty_cex = vec![Vec::new(); 10];
+    let mut reject_all = |_w: &[u8]| MembershipOutcome::Rejected;
+    let report = run_advanced_engines(
+        &cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: Some(ResidualInput {
+                oracle: &mut reject_all,
+                counterexamples: &empty_cex,
+                learning_budget: tiny_learning_budget(),
+                continuation: None,
+            }),
+            ice_horn: None,
+            stream_obligation: None,
+            scheduled_probes: Vec::new(),
+        },
+    );
+    assert_eq!(report.metrics.work_units, 258);
+    // Exactly 1 empty counterexample fit in budget, and the 2nd triggered Exhausted immediately.
+    assert_eq!(report.metrics.failed_attempts, 2);
+    assert!(matches!(
+        report.status,
+        BlindEngineStatus::Incomplete {
+            reason: "work_budget_exhausted",
+            ..
+        }
+    ));
 }
