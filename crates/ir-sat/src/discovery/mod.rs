@@ -4,14 +4,20 @@
 //! Intentionally separate from the existing 4-cell machine learner in `crate::machine::learning`.
 pub mod continuation;
 pub mod coordinator;
+pub mod correlation;
 pub mod dfa;
 pub mod distinction;
+pub mod evidence_bus;
+pub mod fingerprints;
 pub mod horn;
 pub mod ice;
 pub mod membership;
+pub mod monoid;
 pub mod observation_table;
+pub mod portfolio;
 pub mod reachability;
 pub mod refinement;
+pub mod scheduler;
 pub mod signature;
 pub mod suffix;
 pub mod vocabulary;
@@ -25,8 +31,14 @@ pub use coordinator::{
     FrozenReference, ObligationChecklist, RefinementRequest, SealError, SealedSimulationPlan,
     VerifiedPairedMismatch, VerifiedScalarReplay,
 };
+pub use correlation::{DiagnosticFeature, FailureSignature, FeatureColumn, Remedy, RepairCost};
 pub use dfa::{CandidateDfa, FrozenDfa, StateId, Utf8Reference, canonical_utf8_suffixes, strict_utf8_dfa};
 pub use distinction::distinguishing_suffix;
+pub use evidence_bus::{
+    Evidence, EvidenceId, EvidenceScope, EvidenceStore, EvidenceView, ExperimentScope, Retention,
+    ScopedExclusionProof,
+};
+pub use fingerprints::{AffineFit, Algebra, DifferentialProbe, HankelCache, LawSample, WordWidth};
 pub use horn::{
     CellId, FeatureKey, HornConfig, HornConflict, HornConflictKind, HornOutcome, HornPartition,
     HornReason, HornStep, select_separating_feature, solve_horn_partition,
@@ -41,7 +53,12 @@ pub use membership::{
     MembershipCache, MembershipKey, MembershipOutcome, ObservationKey, ProblemId, ResetKey,
     UndefinedReason,
 };
+pub use monoid::{SummaryAction, probe_action};
 pub use observation_table::{LearningBudget, LearningOutcome, ObservationTable, Signature};
+pub use portfolio::{
+    AffineFamily, CandidateKey, Compatibility, DiscoveryReport, ExpectedProblem, HypothesisFamily,
+    LawFailure, ObligationPlan, ProbeBatch, ProbeBudget, Proposal, ProposalBatch, ProposalError,
+};
 pub use reachability::{
     ExclusionProof, ExclusionWitness, PhaseDomainKey, ReachabilityOutcome, ReachabilityQuery,
     bounded_reachability,
@@ -50,6 +67,7 @@ pub use refinement::{
     CandidateRelation, DiscoveryBlocker, RefinementConfig, RelationMode, refine_stage1,
     refine_with_horn_and_widening,
 };
+pub use scheduler::{BatchProfile, Ledger, Resource, Scheduler, Work, WorkResult, WorkUnit};
 pub use signature::{SignatureClassifier, SignatureError, SignatureTable};
 pub use suffix::{CertifiedContinuation, CompiledFinish, Experiment, FinishCompiler};
 pub use vocabulary::{GrammarTier, MAX_EXPR_DEPTH, PredicateExpr, VocabularyCatalog, WideningLimits};
