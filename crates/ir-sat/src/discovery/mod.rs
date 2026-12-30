@@ -2,6 +2,8 @@
 //! DFA references, pair-product distinguishers, and 3-way reachability (§4a.2–4a.3, §4a.11, §5.14).
 //!
 //! Intentionally separate from the existing 4-cell machine learner in `crate::machine::learning`.
+pub mod blind_engines;
+pub mod blind_export;
 pub mod continuation;
 pub mod coordinator;
 pub mod correlation;
@@ -23,6 +25,15 @@ pub mod suffix;
 pub mod vocabulary;
 pub mod word;
 
+pub use blind_engines::{
+    BlindEngineConfig, BlindEngineContext, BlindEngineMetrics, BlindEngineReport,
+    BlindEngineStatus, CorrelationInput, ContinuationSpec, EvidenceKey, IceHornInput,
+    ResidualInput, ScheduledProbe, ScopedEvidenceBus, SharingMode, StreamObligation,
+    run_advanced_engines, run_scheduler_probes,
+};
+pub use blind_export::{
+    ExportClassification, PacketGrade, try_export_and_verify_standalone, verify_packet_standalone,
+};
 pub use continuation::{
     ContinuationInterface, ContinuationMemory, ExtraByteTreatment, FinishError, PaddingPolicy,
 };
