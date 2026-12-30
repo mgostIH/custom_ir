@@ -1626,6 +1626,62 @@ fn counterexample_query_exhaustion_routes_to_unsupported_not_candidate() {
 }
 
 #[test]
+fn counterexample_replay_failure_counts_single_failure() {
+    use ir_sat::discovery::membership::UndefinedReason;
+
+    let key = EvidenceKey::new([0x95u8; 32], 5, 0);
+    let scope = test_scope(5, 5);
+    let cfg = BlindEngineConfig {
+        residual_lstar: true,
+        ice_horn: false,
+        adaptive_scheduler: false,
+        sharing: SharingMode::S0Private,
+        max_work_units: 4096,
+        max_queries: 4096,
+        max_wall_ms: 5_000,
+    };
+    let cex = vec![vec![0x01, 0x02]];
+    let mut oracle = |w: &[u8]| {
+        if w == [0x01, 0x02] {
+            MembershipOutcome::Undefined(UndefinedReason::ReplayFailure)
+        } else {
+            MembershipOutcome::Rejected
+        }
+    };
+    let report = run_advanced_engines(
+        &cfg,
+        BlindEngineContext {
+            key,
+            scope,
+            shared_bus: None,
+            residual: Some(ResidualInput {
+                oracle: &mut oracle,
+                counterexamples: &cex,
+                learning_budget: tiny_learning_budget(),
+                continuation: None,
+            }),
+            ice_horn: None,
+            stream_obligation: None,
+            scheduled_probes: Vec::new(),
+        },
+    );
+    assert_eq!(report.metrics.failed_attempts, 1);
+    assert!(
+        !report
+            .milestones
+            .iter()
+            .any(|(m, _)| *m == "residual_lstar_candidate")
+    );
+    assert!(matches!(
+        report.status,
+        BlindEngineStatus::Incomplete {
+            reason: "undefined_membership",
+            ..
+        }
+    ));
+}
+
+#[test]
 fn empty_counterexamples_stop_at_work_budget_without_spinning() {
     let key = EvidenceKey::new([0x92u8; 32], 5, 0);
     let scope = test_scope(5, 5);

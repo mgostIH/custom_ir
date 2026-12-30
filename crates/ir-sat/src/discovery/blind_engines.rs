@@ -36,7 +36,7 @@ use super::membership::{MembershipCache, MembershipOutcome, ResetKey, UndefinedR
 use super::observation_table::{LearningBudget, LearningOutcome, ObservationTable};
 use super::portfolio::{CandidateKey, LawFailure};
 use super::refinement::{
-    DiscoveryBlocker, RefinementConfig, RelationMode, refine_stage1_with_work,
+    DiscoveryBlocker, RefinementConfig, RelationMode, refine_stage1_measured,
     refine_with_horn_and_widening_measured,
 };
 use super::scheduler::{
@@ -1113,7 +1113,7 @@ fn run_continuation_step(
     let before_ticks = solver.stats().cdcl_ticks;
     let capped_res = cont.attempt_budget.run_capped(work_cap, score_cap, |capped| {
         let mut accounted = ProofWork::default();
-        let mut failure_recorded = false;
+        let mut terminal_failure_recorded = false;
         let mut settle_delta = |state: &mut EngineState<'_, '_>,
                                 unit_rem: &mut u64,
                                 capped: &AttemptBudget|
@@ -1155,13 +1155,16 @@ fn run_continuation_step(
         if cont.suffixes.is_empty() {
             if !continuation_stage_ready(state, unit_rem, "continuation compile(0)") {
                 exhausted = true;
-                failure_recorded = true;
+                terminal_failure_recorded = true;
             } else {
+                let mut compile_failed = false;
                 match compiler.compile(0) {
                     Ok(_) => ok_count = 1,
                     Err(err) => {
+                        compile_failed = true;
                         if finish_error_is_exhausted(&err) {
                             exhausted = true;
+                            terminal_failure_recorded = true;
                         } else {
                             had_non_exhausted_err = true;
                         }
@@ -1174,14 +1177,13 @@ fn run_continuation_step(
                             format!("continuation compile(0) failed: {err:?}"),
                             0,
                         );
-                        failure_recorded = true;
                     }
                 }
                 if !settle_delta(state, unit_rem, compiler.budget) {
-                    if !failure_recorded {
+                    if !compile_failed && !terminal_failure_recorded {
                         state.metrics.failed_attempts =
                             state.metrics.failed_attempts.saturating_add(1);
-                        failure_recorded = true;
+                        terminal_failure_recorded = true;
                     }
                     exhausted = true;
                 }
@@ -1190,20 +1192,29 @@ fn run_continuation_step(
             for suffix in cont.suffixes {
                 if !continuation_stage_ready(state, unit_rem, "continuation specialize") {
                     exhausted = true;
-                    failure_recorded = true;
+                    terminal_failure_recorded = true;
                     break;
                 }
                 if !state.charge_work_within(1, unit_rem) {
                     state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
                     exhausted = true;
-                    failure_recorded = true;
+                    terminal_failure_recorded = true;
                     break;
                 }
+                // Re-check after debiting per-suffix overhead so specialize never runs at 0 left.
+                if !continuation_stage_ready(state, unit_rem, "continuation specialize") {
+                    exhausted = true;
+                    terminal_failure_recorded = true;
+                    break;
+                }
+                let mut suffix_failed = false;
                 match compiler.specialize(suffix) {
                     Ok(_) => ok_count = ok_count.saturating_add(1),
                     Err(err) => {
+                        suffix_failed = true;
                         if finish_error_is_exhausted(&err) {
                             exhausted = true;
+                            terminal_failure_recorded = true;
                             state.note_failure(
                                 "continuation_budget_exhausted",
                                 format!("continuation specialize failed: {err:?}"),
@@ -1217,14 +1228,13 @@ fn run_continuation_step(
                                 0,
                             );
                         }
-                        failure_recorded = true;
                     }
                 }
                 if !settle_delta(state, unit_rem, compiler.budget) {
-                    if !failure_recorded {
+                    if !suffix_failed && !terminal_failure_recorded {
                         state.metrics.failed_attempts =
                             state.metrics.failed_attempts.saturating_add(1);
-                        failure_recorded = true;
+                        terminal_failure_recorded = true;
                     }
                     exhausted = true;
                     break;
@@ -1238,14 +1248,14 @@ fn run_continuation_step(
         drop(compiler);
         // `proof_work_units` already includes `sat_gates` charged inside `AttemptBudget::query_inner`.
         if !settle_delta(state, unit_rem, capped) {
-            if !failure_recorded {
+            if !terminal_failure_recorded {
                 state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
-                failure_recorded = true;
+                terminal_failure_recorded = true;
             }
             exhausted = true;
         }
         if state.wall_exceeded() {
-            if !failure_recorded {
+            if !terminal_failure_recorded {
                 state.note_failure(
                     "wall_budget_exhausted",
                     "wall budget exhausted during continuation compile".into(),
@@ -1307,14 +1317,15 @@ fn run_ice_horn_step(
     // 1. Optional Stage 1 conjunctive supporting-invariant closure (bounded by unit budget).
     if let Some(classifier) = input.stage1_classifier {
         let rem_stage1 = usize::try_from(unit_rem.min(state.remaining_work())).unwrap_or(usize::MAX);
-        match refine_stage1_with_work(
+        let (res, work) = refine_stage1_measured(
             input.store,
             classifier,
             input.stage1_feature_evals,
             rem_stage1,
-        ) {
-            Ok((res, work)) => {
-                if let Err(DiscoveryBlocker::BudgetExceeded { component, reason }) = &res {
+        );
+        match res {
+            Ok(inner) => {
+                if let Err(DiscoveryBlocker::BudgetExceeded { component, reason }) = &inner {
                     state.note_failure(
                         "ice_stage1_budget_exhausted",
                         format!("{component}: {reason}"),
@@ -1325,7 +1336,7 @@ fn run_ice_horn_step(
                     return (Disposition::Exhausted(Resource::ConcreteSteps), None);
                 }
                 let debit_ok = state.settle_work_within(work as u64, &mut unit_rem);
-                match res {
+                match inner {
                     Ok(candidate) => {
                         if !debit_ok {
                             state.metrics.failed_attempts =
@@ -1358,6 +1369,9 @@ fn run_ice_horn_step(
             Err(err) => {
                 had_failure = true;
                 state.note_failure("ice_stage1_error", format!("{err:?}"), 0);
+                if !state.settle_work_within(work as u64, &mut unit_rem) {
+                    return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+                }
             }
         }
         if state.wall_exceeded() {
@@ -1372,7 +1386,7 @@ fn run_ice_horn_step(
 
     // 2. Evaluate initial features under strict per-unit and global work budget.
     let mut evals: Vec<BitSet> = Vec::with_capacity(input.initial_features.len());
-    let num_points = (input.store.points().len() as u64).max(1);
+    let actual_points = input.store.points().len() as u64;
     for expr in input.initial_features {
         let eval_rem = usize::try_from(unit_rem.min(state.remaining_work())).unwrap_or(usize::MAX);
         let Some((_depth, nodes)) = expr.depth_and_cost_bounded(eval_rem) else {
@@ -1386,11 +1400,14 @@ fn run_ice_horn_step(
             return (Disposition::Exhausted(Resource::ConcreteSteps), None);
         };
         let nodes_u64 = nodes as u64;
-        // Charge both `depth_and_cost_bounded` inspection visits and `eval_all` work.
-        let eval_cost = nodes_u64
-            .saturating_add(nodes_u64.saturating_mul(num_points))
-            .max(1);
-        if !state.charge_work_within(eval_cost, &mut unit_rem) {
+        // Settle completed inspection visits immediately before admitting `eval_all`.
+        if !state.settle_work_within(nodes_u64, &mut unit_rem) {
+            state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+            state.milestone("ice_horn_budget_exhausted");
+            return (Disposition::Exhausted(Resource::ConcreteSteps), None);
+        }
+        let eval_cost = nodes_u64.saturating_mul(actual_points);
+        if eval_cost > 0 && !state.charge_work_within(eval_cost, &mut unit_rem) {
             state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
             state.milestone("ice_horn_budget_exhausted");
             return (Disposition::Exhausted(Resource::ConcreteSteps), None);
@@ -2899,5 +2916,38 @@ mod tests {
             Err(super::super::ice::IceError::ExpressionDepthExceeded)
         ));
         assert!(used > 0);
+
+        // Stage 1 validation error path retains measured work rather than discarding it.
+        let (err_res, err_work) = refine_stage1_measured(&store, &[Some(StateId(9))], &[], 100);
+        assert!(matches!(
+            err_res,
+            Err(super::super::ice::IceError::StateOutOfRange(StateId(9)))
+        ));
+        assert_eq!(err_work, 1);
+
+        // Empty-store Stage 2 charges only inspection `nodes` (no artificial `.max(1)` point floor).
+        let empty_store = IceConstraintStore::new(dfa, 1, 2, IceLimits::default()).expect("empty");
+        let empty_cfg = BlindEngineConfig {
+            ice_horn: true,
+            max_work_units: 100,
+            max_wall_ms: 5_000,
+            ..BlindEngineConfig::default()
+        };
+        let mut st_empty = dummy_state(&empty_cfg);
+        let empty_features = [PredicateExpr::ByteZero { slot: 0 }];
+        st_empty.ice_horn = Some(IceHornInput {
+            store: &empty_store,
+            stage1_classifier: None,
+            stage1_feature_evals: &[],
+            initial_features: &empty_features,
+            extra_byte_values: &[],
+            reachable_states: &[],
+            refinement_config: RefinementConfig::default(),
+            correlation: None,
+        });
+        let (empty_disp, _) = run_ice_horn_step(&mut st_empty, false, 100);
+        assert_eq!(empty_disp, Disposition::Finished);
+        // 1 (entry) + 1 (inspection node; 0 points * 1 = 0) + 2 (Horn: 1 eval + 1 active).
+        assert_eq!(st_empty.metrics.work_units, 4);
     }
 }

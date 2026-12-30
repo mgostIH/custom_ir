@@ -188,7 +188,26 @@ pub fn refine_stage1_with_work(
     feature_evals: &[BitSet],
     max_work: usize,
 ) -> Result<(Result<CandidateRelation, DiscoveryBlocker>, usize), IceError> {
-    let (outcome, work) = store.stage1_close_with_work(classifier, feature_evals, max_work)?;
+    let (res, work) = refine_stage1_measured(store, classifier, feature_evals, max_work);
+    res.map(|inner| (inner, work))
+}
+
+/// Internal variant returning accumulated measured work even on validation
+/// errors (`StateOutOfRange` / `MalformedClassifier`).
+pub(crate) fn refine_stage1_measured(
+    store: &IceConstraintStore,
+    classifier: &[Option<StateId>],
+    feature_evals: &[BitSet],
+    max_work: usize,
+) -> (
+    Result<Result<CandidateRelation, DiscoveryBlocker>, IceError>,
+    usize,
+) {
+    let (outcome_res, work) = store.stage1_close_measured(classifier, feature_evals, max_work);
+    let outcome = match outcome_res {
+        Ok(outcome) => outcome,
+        Err(err) => return (Err(err), work),
+    };
     let res = match outcome {
         Stage1Outcome::Closed {
             kept_predicates,
@@ -250,7 +269,7 @@ pub fn refine_stage1_with_work(
             reason: "stage 1 work budget exhausted",
         }),
     };
-    Ok((res, work))
+    (Ok(res), work)
 }
 
 /// Runs Stage 2 observed-cell Horn partitioning backed by Stage 3 bounded

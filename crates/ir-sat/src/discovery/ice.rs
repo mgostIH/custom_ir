@@ -782,6 +782,30 @@ impl IceConstraintStore {
         feature_evals: &[BitSet],
         max_work: usize,
     ) -> Result<(Stage1Outcome, usize), IceError> {
+        let (res, work) = self.stage1_close_measured(classifier, feature_evals, max_work);
+        res.map(|outcome| (outcome, work))
+    }
+
+    /// Internal variant returning accumulated measured work even on validation
+    /// errors (`StateOutOfRange` / `MalformedClassifier`).
+    pub(crate) fn stage1_close_measured(
+        &self,
+        classifier: &[Option<StateId>],
+        feature_evals: &[BitSet],
+        max_work: usize,
+    ) -> (Result<Stage1Outcome, IceError>, usize) {
+        let mut work = 0usize;
+        let res = self.stage1_close_inner(classifier, feature_evals, max_work, &mut work);
+        (res, work)
+    }
+
+    fn stage1_close_inner(
+        &self,
+        classifier: &[Option<StateId>],
+        feature_evals: &[BitSet],
+        max_work: usize,
+        work: &mut usize,
+    ) -> Result<Stage1Outcome, IceError> {
         let num_points = self.points.len();
         let num_features = feature_evals.len();
         if classifier.len() != num_points {
@@ -791,7 +815,6 @@ impl IceConstraintStore {
             return Err(IceError::CapacityExceeded("feature count exceeds limit"));
         }
         let limit = max_work.min(self.limits.max_work);
-        let mut work = 0usize;
         let charge = |work: &mut usize, n: usize| -> bool {
             if let Some(next) = work.checked_add(n)
                 && next <= limit
@@ -804,8 +827,8 @@ impl IceConstraintStore {
         };
 
         for &entry in classifier {
-            if !charge(&mut work, 1) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, 1) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             if let Some(st) = entry
                 && (st.0 as usize) >= self.num_states
@@ -814,8 +837,8 @@ impl IceConstraintStore {
             }
         }
         for eval in feature_evals {
-            if !charge(&mut work, 1) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, 1) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             if eval.len_bits() != num_points {
                 return Err(IceError::MalformedClassifier);
@@ -824,8 +847,8 @@ impl IceConstraintStore {
 
         let mut excluded: BTreeMap<PointId, IceConstraintId> = BTreeMap::new();
         for &idx in &self.active_exclusions {
-            if !charge(&mut work, 1) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, 1) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             let stored = &self.constraints[idx];
             if let IceConstraint::MayExclude { point, exclusion } = &stored.constraint {
@@ -843,8 +866,8 @@ impl IceConstraintStore {
 
         let mut forbidden: BTreeMap<(PointId, StateId), IceConstraintId> = BTreeMap::new();
         for &idx in &self.active_forbidden {
-            if !charge(&mut work, 1) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, 1) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             let stored = &self.constraints[idx];
             if let IceConstraint::Forbidden { point, class, .. } = stored.constraint {
@@ -859,14 +882,14 @@ impl IceConstraintStore {
             BTreeMap::new();
         let mut phases = BTreeSet::new();
         for pt in &self.points {
-            if !charge(&mut work, 1) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, 1) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             phases.insert(pt.phase);
         }
         for &idx in &self.active_implications {
-            if !charge(&mut work, 1) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, 1) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             let stored = &self.constraints[idx];
             if let IceConstraint::Implies(edge) = stored.constraint {
@@ -882,8 +905,8 @@ impl IceConstraintStore {
         let mut kept: BTreeMap<(PhaseKey, StateId), BitSet> = BTreeMap::new();
         for &phase in &phases {
             for q in 0..self.num_states {
-                if !charge(&mut work, num_features.saturating_add(1)) {
-                    return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                if !charge(work, num_features.saturating_add(1)) {
+                    return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                 }
                 let q_id = StateId(
                     u32::try_from(q)
@@ -900,8 +923,8 @@ impl IceConstraintStore {
         let mut removals: Vec<PredicateRemoval> = Vec::new();
 
         for &idx in &self.active_must {
-            if !charge(&mut work, 1) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, 1) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             let stored = &self.constraints[idx];
             let IceConstraint::MustContain { point, class, .. } = stored.constraint else {
@@ -909,27 +932,21 @@ impl IceConstraintStore {
             };
             let phase = self.points[point.0 as usize].phase;
             if let Some(&excl_id) = excluded.get(&point) {
-                return Ok((
-                    Stage1Outcome::ExcludedConflict {
-                        constraint: stored.id,
-                        exclusion: excl_id,
-                        point,
-                        class,
-                        phase,
-                    },
-                    work,
-                ));
+                return Ok(Stage1Outcome::ExcludedConflict {
+                    constraint: stored.id,
+                    exclusion: excl_id,
+                    point,
+                    class,
+                    phase,
+                });
             }
             if classifier[point.0 as usize] != Some(class) {
-                return Ok((
-                    Stage1Outcome::ClassifierConflict {
-                        constraint: stored.id,
-                        point,
-                        class,
-                        phase,
-                    },
-                    work,
-                ));
+                return Ok(Stage1Outcome::ClassifierConflict {
+                    constraint: stored.id,
+                    point,
+                    class,
+                    phase,
+                });
             }
             let node_idx = nodes.len();
             nodes.push(DerivationStep {
@@ -948,21 +965,21 @@ impl IceConstraintStore {
             let Some(kset) = kept.get(&(phase, class)) else {
                 continue;
             };
-            if !charge(&mut work, kset.word_count()) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, kset.word_count()) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             let remaining = kset.iter_ones();
             for &src_pt in src_points {
-                if !charge(&mut work, 1) {
-                    return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                if !charge(work, 1) {
+                    return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                 }
                 if excluded.contains_key(&src_pt) || classifier[src_pt.0 as usize] != Some(class) {
                     continue;
                 }
                 let mut satisfies_all = true;
                 for &fid in &remaining {
-                    if !charge(&mut work, 1) {
-                        return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                    if !charge(work, 1) {
+                        return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                     }
                     if !feature_evals[fid].get(src_pt.0 as usize) {
                         satisfies_all = false;
@@ -987,8 +1004,8 @@ impl IceConstraintStore {
         }
 
         while let Some(node_idx) = queue.pop_front() {
-            if !charge(&mut work, 1) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, 1) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             let step = nodes[node_idx].clone();
             if accepted.contains_key(&(step.point, step.class)) {
@@ -1003,27 +1020,21 @@ impl IceConstraintStore {
                     ActivationReason::WidenedSupport { .. } => IceConstraintId(0),
                     ActivationReason::ForbiddenSupportMatch { forbidden } => forbidden,
                 };
-                return Ok((
-                    Stage1Outcome::ClassifierConflict {
-                        constraint,
-                        point: step.point,
-                        class: step.class,
-                        phase,
-                    },
-                    work,
-                ));
+                return Ok(Stage1Outcome::ClassifierConflict {
+                    constraint,
+                    point: step.point,
+                    class: step.class,
+                    phase,
+                });
             }
             if let Some(&forb_id) = forbidden.get(&(step.point, step.class)) {
                 let derivation = reconstruct_chain(&nodes, node_idx);
-                return Ok((
-                    Stage1Outcome::ForbiddenConflict {
-                        forbidden: forb_id,
-                        point: step.point,
-                        class: step.class,
-                        derivation,
-                    },
-                    work,
-                ));
+                return Ok(Stage1Outcome::ForbiddenConflict {
+                    forbidden: forb_id,
+                    point: step.point,
+                    class: step.class,
+                    derivation,
+                });
             }
             accepted.insert((step.point, step.class), node_idx);
             let first_for_pc = activated_phase_classes.insert((phase, step.class));
@@ -1031,8 +1042,8 @@ impl IceConstraintStore {
             // Remove any predicate in K_{phase, class} that is false at step.point.
             let mut removed_any = None;
             if let Some(kset) = kept.get_mut(&(phase, step.class)) {
-                if !charge(&mut work, kset.word_count()) {
-                    return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                if !charge(work, kset.word_count()) {
+                    return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                 }
                 let active_features = if kset.is_empty() {
                     Vec::new()
@@ -1040,8 +1051,8 @@ impl IceConstraintStore {
                     kset.iter_ones()
                 };
                 for fid in active_features {
-                    if !charge(&mut work, 1) {
-                        return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                    if !charge(work, 1) {
+                        return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                     }
                     if !feature_evals[fid].get(step.point.0 as usize) && kset.clear(fid) {
                         let f_id = FeatureId(
@@ -1067,23 +1078,20 @@ impl IceConstraintStore {
             // an accepted antecedent forcing an excluded destination is a contradiction.
             if let Some(edge_indices) = by_src_pc.get(&(step.point, step.class)) {
                 for &idx in edge_indices {
-                    if !charge(&mut work, 1) {
-                        return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                    if !charge(work, 1) {
+                        return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                     }
                     let stored = &self.constraints[idx];
                     if let IceConstraint::Implies(edge) = stored.constraint {
                         if let Some(&excl_id) = excluded.get(&edge.destination) {
                             let dst_phase = self.points[edge.destination.0 as usize].phase;
-                            return Ok((
-                                Stage1Outcome::ExcludedConflict {
-                                    constraint: stored.id,
-                                    exclusion: excl_id,
-                                    point: edge.destination,
-                                    class: edge.destination_class,
-                                    phase: dst_phase,
-                                },
-                                work,
-                            ));
+                            return Ok(Stage1Outcome::ExcludedConflict {
+                                constraint: stored.id,
+                                exclusion: excl_id,
+                                point: edge.destination,
+                                class: edge.destination_class,
+                                phase: dst_phase,
+                            });
                         }
                         if !accepted.contains_key(&(edge.destination, edge.destination_class)) {
                             let next_idx = nodes.len();
@@ -1110,8 +1118,8 @@ impl IceConstraintStore {
                 && let Some(src_points) = by_src_phase_class.get(&(phase, step.class))
                 && let Some(kset) = kept.get(&(phase, step.class))
             {
-                if !charge(&mut work, kset.word_count()) {
-                    return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                if !charge(work, kset.word_count()) {
+                    return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                 }
                 let remaining = if kset.is_empty() {
                     Vec::new()
@@ -1119,8 +1127,8 @@ impl IceConstraintStore {
                     kset.iter_ones()
                 };
                 for &src_pt in src_points {
-                    if !charge(&mut work, 1) {
-                        return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                    if !charge(work, 1) {
+                        return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                     }
                     if excluded.contains_key(&src_pt)
                         || accepted.contains_key(&(src_pt, step.class))
@@ -1132,8 +1140,8 @@ impl IceConstraintStore {
                     }
                     let mut satisfies_all = true;
                     for &fid in &remaining {
-                        if !charge(&mut work, 1) {
-                            return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                        if !charge(work, 1) {
+                            return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                         }
                         if !feature_evals[fid].get(src_pt.0 as usize) {
                             satisfies_all = false;
@@ -1163,8 +1171,8 @@ impl IceConstraintStore {
         // Forbidden enforced conservatively even if a point carries MayExclude
         // because ConcretePoint does not carry domain/predicate IDs.
         for (&(forb_pt, forb_class), &forb_id) in &forbidden {
-            if !charge(&mut work, 1) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, 1) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             if classifier[forb_pt.0 as usize] != Some(forb_class) {
                 continue;
@@ -1173,8 +1181,8 @@ impl IceConstraintStore {
             let Some(kset) = kept.get(&(phase, forb_class)) else {
                 continue;
             };
-            if !charge(&mut work, kset.word_count()) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, kset.word_count()) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             let remaining = if kset.is_empty() {
                 Vec::new()
@@ -1183,8 +1191,8 @@ impl IceConstraintStore {
             };
             let mut accepts_forbidden = true;
             for &fid in &remaining {
-                if !charge(&mut work, 1) {
-                    return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+                if !charge(work, 1) {
+                    return Ok(Stage1Outcome::BudgetExhausted { work: *work });
                 }
                 if !feature_evals[fid].get(forb_pt.0 as usize) {
                     accepts_forbidden = false;
@@ -1192,31 +1200,28 @@ impl IceConstraintStore {
                 }
             }
             if accepts_forbidden {
-                return Ok((
-                    Stage1Outcome::ForbiddenConflict {
-                        forbidden: forb_id,
+                return Ok(Stage1Outcome::ForbiddenConflict {
+                    forbidden: forb_id,
+                    point: forb_pt,
+                    class: forb_class,
+                    derivation: vec![DerivationStep {
                         point: forb_pt,
                         class: forb_class,
-                        derivation: vec![DerivationStep {
-                            point: forb_pt,
-                            class: forb_class,
-                            reason: ActivationReason::ForbiddenSupportMatch { forbidden: forb_id },
-                        }],
-                    },
-                    work,
-                ));
+                        reason: ActivationReason::ForbiddenSupportMatch { forbidden: forb_id },
+                    }],
+                });
             }
         }
 
         let mut kept_predicates = BTreeMap::new();
         for (key, bitset) in kept {
             // Charge the word scan BEFORE calling `count_ones()` or `iter_ones()`.
-            if !charge(&mut work, bitset.word_count().saturating_add(1)) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, bitset.word_count().saturating_add(1)) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             let count = bitset.count_ones();
-            if !charge(&mut work, count) {
-                return Ok((Stage1Outcome::BudgetExhausted { work }, work));
+            if !charge(work, count) {
+                return Ok(Stage1Outcome::BudgetExhausted { work: *work });
             }
             let ones = if count == 0 {
                 Vec::new()
@@ -1233,15 +1238,12 @@ impl IceConstraintStore {
             kept_predicates.insert(key, ids);
         }
 
-        Ok((
-            Stage1Outcome::Closed {
-                kept_predicates,
-                accepted_memberships: accepted.len(),
-                removals,
-                work,
-            },
-            work,
-        ))
+        Ok(Stage1Outcome::Closed {
+            kept_predicates,
+            accepted_memberships: accepted.len(),
+            removals,
+            work: *work,
+        })
     }
 }
 
