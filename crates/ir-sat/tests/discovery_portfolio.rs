@@ -1336,6 +1336,17 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
         .insert(Evidence::synthetic_cut(scope(), 3), Retention::Reusable)
         .expect("cut")
         .id;
+    match db.view().get(model) {
+        Some(Evidence::SymbolicModel(rec)) => {
+            assert_eq!(rec.model(), 4);
+            assert_eq!(rec.input(), b"ok");
+        }
+        other => panic!("expected symbolic model, got {other:?}"),
+    }
+    match db.view().get(cut) {
+        Some(Evidence::SyntheticCut(rec)) => assert_eq!(rec.snapshot(), 3),
+        other => panic!("expected synthetic cut, got {other:?}"),
+    }
     // Foreign scope records must be rejected on admission.
     let other_scope = ExperimentScope {
         memory: 99,
@@ -1756,6 +1767,13 @@ fn changing_dfa_preserves_raw_guarded_steps_and_rejects_stale_labels() {
         .insert(step_ev.clone(), Retention::Reusable)
         .expect("raw")
         .id;
+    match db.view().get(step) {
+        Some(Evidence::Transition(rec)) => {
+            assert_eq!(rec.step().choices, 7);
+            assert_eq!(rec.step().context, ContextKey(3));
+        }
+        other => panic!("expected transition, got {other:?}"),
+    }
     assert_eq!(
         db.insert(
             Evidence::transition(

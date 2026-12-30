@@ -208,6 +208,28 @@ pub struct SymbolicModelRecord {
     input: Arc<[u8]>,
 }
 
+impl EvidenceScope<SymbolicModelRecord> {
+    pub fn model(&self) -> u64 {
+        self.witness.model
+    }
+
+    pub fn input(&self) -> &[u8] {
+        &self.witness.input
+    }
+}
+
+impl EvidenceScope<SyntheticCutRecord> {
+    pub fn snapshot(&self) -> u64 {
+        self.witness.snapshot
+    }
+}
+
+impl EvidenceScope<StepRecord> {
+    pub fn step(&self) -> &StepRecord {
+        &self.witness
+    }
+}
+
 impl SymbolicModelRecord {
     pub fn model(&self) -> u64 {
         self.model
