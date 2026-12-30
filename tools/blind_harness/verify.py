@@ -222,6 +222,7 @@ def _read_certificate_from_cache(cache_dir: Path, raw_name: Any, *, max_cert_byt
         cache_fd = os.open(cache_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except (OSError, ValueError) as exc:
         raise SchemaError(f"invalid cache_dir for certificate loading: {exc}") from exc
+    owned = False
     try:
         try:
             cert_fd = os.open(
@@ -235,19 +236,25 @@ def _read_certificate_from_cache(cache_dir: Path, raw_name: Any, *, max_cert_byt
             if exc.errno == errno.ENOENT:
                 raise SchemaError(f"missing certificate_path in cache_dir: {name!r}") from exc
             raise SchemaError(f"failed to read regular certificate_path {name!r}: {exc}") from exc
+        except ValueError as exc:
+            raise SchemaError(f"invalid certificate_path {name!r}: {exc}") from exc
         try:
+            st = os.fstat(cert_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise SchemaError(f"failed to read regular certificate_path {name!r}: not a regular file")
+            if st.st_nlink != 1:
+                raise SchemaError(f"refusing hardlinked certificate_path: {name!r}")
             with os.fdopen(cert_fd, "rb") as stream:
-                st = os.fstat(cert_fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise SchemaError(f"failed to read regular certificate_path {name!r}: not a regular file")
-                if st.st_nlink != 1:
-                    raise SchemaError(f"refusing hardlinked certificate_path: {name!r}")
+                owned = True
                 raw = stream.read(max_cert_bytes + 1)
-                if len(raw) > max_cert_bytes:
-                    raise SchemaError(f"certificate_path {name!r} exceeds {max_cert_bytes} byte limit")
-                return raw
+            if len(raw) > max_cert_bytes:
+                raise SchemaError(f"certificate_path {name!r} exceeds {max_cert_bytes} byte limit")
+            return raw
         except OSError as exc:
             raise SchemaError(f"failed to read regular certificate_path {name!r}: {exc}") from exc
+        finally:
+            if not owned:
+                os.close(cert_fd)
     finally:
         os.close(cache_fd)
 
@@ -583,6 +590,8 @@ def _run_checker_bounded(
                     else:
                         stderr.extend(chunk)
         if not stderr_exceeded:
+            if deadline - time.monotonic() <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout_s)
             # Wait until `proc` has exited WITHOUT reaping so its PGID cannot be
             # reused before we kill any surviving same-group grandchildren.
             sleep_s = 0.001
@@ -615,12 +624,14 @@ def _run_checker_bounded(
 
 def _pin_checker_abs_path(checker_bin: Path) -> Path | None:
     try:
-        abs_str = os.path.abspath(os.fspath(checker_bin))
-    except (TypeError, ValueError):
+        decoded = os.fsdecode(checker_bin)
+        abs_path = Path(decoded).absolute()
+        abs_str = os.fspath(abs_path)
+    except (TypeError, ValueError, OSError):
         return None
-    if "\x00" in abs_str or not os.path.isabs(abs_str):
+    if "\x00" in abs_str or not abs_path.is_absolute():
         return None
-    return Path(abs_str)
+    return abs_path
 
 
 def make_standalone_verifier(
@@ -650,7 +661,7 @@ def make_standalone_verifier(
     _require_strict_int(max_certificate_bytes, "max_certificate_bytes", minimum=0)
     _require_strict_int(max_stderr_bytes, "max_stderr_bytes", minimum=0)
     if max_work_units is not None:
-        _require_strict_int(max_work_units, "max_work_units", minimum=1)
+        _require_strict_int(max_work_units, "max_work_units", minimum=0)
     timeout_val = _require_nonneg_float(timeout_s, "timeout_s")
     if timeout_val <= 0.0:
         raise SchemaError("timeout_s must be strictly positive")
@@ -661,6 +672,7 @@ def make_standalone_verifier(
         binding: EvaluationBinding,
         certificate_bytes: bytes,
     ) -> VerificationResult:
+        deadline = time.monotonic() + timeout_val
         work = max(1, len(certificate_bytes)) if isinstance(certificate_bytes, bytes) else 1
         parsed = parse_framed_certificate(
             certificate_bytes,
@@ -709,11 +721,14 @@ def make_standalone_verifier(
             return VerificationResult(False, None, "expected_problem_mismatch", work)
 
         framed = struct.pack("<Q", len(built_expected)) + built_expected + packet
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise subprocess.TimeoutExpired([str(checker_abs), "lifted"], timeout_val)
         try:
             returncode, stderr, stderr_exceeded, stdin_err = _run_checker_bounded(
                 checker_abs,
                 framed,
-                timeout_s=timeout_val,
+                timeout_s=remaining,
                 max_stderr_bytes=max_stderr_bytes,
             )
         except subprocess.TimeoutExpired:

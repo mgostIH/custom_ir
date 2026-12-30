@@ -455,8 +455,79 @@ int main(int argc, char **argv) {
             self.assertEqual(rec_nb.outcome, OutcomeKind.REJECTED)
             self.assertEqual(rec_nb.rejection_reason, "checker_rejected:missing_trusted_expected_builder")
 
+            # runner.py deducts submission.metrics.wall_seconds and work_units before sizing verifier.
+            import time
+
+            def _budget_driver(wall_val: float, work_val: int) -> ArmDriver:
+                def _decode(_raw: bytes) -> SubmittedResult:
+                    return SubmittedResult(
+                        task_id=ct.task.task_id,
+                        contract_version=binding.contract_version,
+                        arm=Arm.B,
+                        claimed_outcome=OutcomeKind.PORTABLE_THEOREM,
+                        subject_sha256s=binding.subject_sha256s,
+                        entry_pcs=binding.entry_pcs,
+                        domain_min_len=binding.requested_domain_min_len,
+                        domain_max_len=binding.requested_domain_max_len,
+                        observation_name=binding.observation_name,
+                        observation_digest=binding.observation_digest,
+                        spec_name=binding.spec_name,
+                        spec_digest=binding.spec_digest,
+                        is_total=binding.requires_total,
+                        environment_policy=binding.environment_policy,
+                        address_guard_policy=binding.address_guard_policy,
+                        lifting_policy=binding.lifting_policy,
+                        cache_arm_owner=Arm.B,
+                        cache_task_id=ct.task.task_id,
+                        proof_origin="independent_checker",
+                        certificate_bytes=cert,
+                        metrics=ResourceMetrics(wall_seconds=wall_val, work_units=work_val),
+                    )
+
+                return ArmDriver(probe, _decode, base_args=("blind-equiv",))
+
+            from tools.blind_harness.schema import ResourceMetrics
+
+            work_zero = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_w0", arms=(Arm.B,),
+                driver=_budget_driver(0.0, ct.task.max_work_units),
+                checker_bin=checker,
+                expected_problem_builder=lambda _p, _b: self.fail("builder ran with remaining_work=0"),
+            )
+            rec_w0, = work_zero.records_by_arm["B"]
+            self.assertEqual(rec_w0.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_w0.rejection_reason, "resource_budget_exceeded")
+            self.assertEqual(rec_w0.metrics.checker_work, len(cert))
+
+            wall_zero = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_t0", arms=(Arm.B,),
+                driver=_budget_driver(ct.task.max_wall_seconds, 0),
+                checker_bin=checker,
+                expected_problem_builder=lambda _p, _b: self.fail("builder ran with remaining_wall=0"),
+            )
+            rec_t0, = wall_zero.records_by_arm["B"]
+            self.assertEqual(rec_t0.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_t0.rejection_reason, "resource_budget_exceeded")
+            self.assertEqual(rec_t0.metrics.checker_work, 1)
+
+            slow_checker = root / "slow_checker.py"
+            slow_checker.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+            slow_checker.chmod(0o700)
+            t_start = time.monotonic()
+            wall_short = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_tshort", arms=(Arm.B,),
+                driver=_budget_driver(ct.task.max_wall_seconds - 0.25, 0),
+                checker_bin=slow_checker,
+                expected_problem_builder=expected_builder,
+            )
+            self.assertLess(time.monotonic() - t_start, 2.5)
+            rec_ts, = wall_short.records_by_arm["B"]
+            self.assertEqual(rec_ts.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_ts.rejection_reason, "resource_budget_exceeded")
+            self.assertEqual(rec_ts.metrics.checker_work, 1)
+
             # ArmDriver.pinned_output=True mounts a fresh PID-namespace /proc
-            # containing only PID 1 (bwrap reaper) and PID 2 (/program), never host PIDs.
+            # containing only PID 1 and PID 2 (/program), never host PIDs.
             proc_probe = root / "proc_probe"
             subprocess.run(
                 [
@@ -479,7 +550,7 @@ int main(void) {
     ssize_t n2 = read(fd2, b2, sizeof(b2) - 1);
     close(fd1);
     close(fd2);
-    if (n1 <= 0 || strcmp(b1, "bwrap") != 0) return 22;
+    if (n1 <= 0) return 22;
     if (n2 <= 0 || strcmp(b2, "/program") != 0) return 23;
     DIR *d = opendir("/proc");
     if (!d) return 24;

@@ -47,6 +47,7 @@ from tools.blind_harness.files import read_regular
 from tools.blind_harness.schema import SchemaError
 from tools.blind_harness.verify import (
     SUBMISSION_SCHEMA,
+    _pin_checker_abs_path,
     decode_submission,
     make_live_verifier,
     make_standalone_verifier,
@@ -1119,6 +1120,25 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 max_json_bytes=100,
             )
 
+        # Directory certificate_path leaks 0 file descriptors.
+        fds_before = len(os.listdir("/proc/self/fd"))
+        for _ in range(5):
+            with self.assertRaisesRegex(SchemaError, "not a regular file"):
+                decode_submission(
+                    self._encode_json(self._submission_payload(arm=Arm.B.value, certificate_path="subdir")),
+                    cache_dir=cdir,
+                    expected_arm=Arm.B,
+                )
+        self.assertEqual(len(os.listdir("/proc/self/fd")), fds_before)
+
+        # Lone surrogate certificate_path fails closed as SchemaError (not raw UnicodeEncodeError).
+        surrogate_raw = (
+            self._encode_json(self._submission_payload(arm=Arm.B.value))[:-1]
+            + b',"certificate_path":"\\ud800"}'
+        )
+        with self.assertRaisesRegex(SchemaError, "invalid certificate_path"):
+            decode_submission(surrogate_raw, cache_dir=cdir, expected_arm=Arm.B)
+
     def test_parse_framed_certificate_and_standalone_verifier(self) -> None:
         import struct
 
@@ -1233,6 +1253,22 @@ sys.exit(0)
             os.chdir(old_cwd)
         self.assertTrue(res_rel.verified)
 
+        # _pin_checker_abs_path preserves link/.. (no lexical collapse), accepts bytes, rejects NUL/deleted cwd.
+        symlink_dir = self.tmp / "symdir"
+        symlink_dir.symlink_to(rel_dir)
+        pinned_link = _pin_checker_abs_path(symlink_dir / ".." / "other")
+        self.assertEqual(pinned_link, symlink_dir / ".." / "other")
+        self.assertEqual(_pin_checker_abs_path(b"/bin/true"), Path("/bin/true"))
+        self.assertIsNone(_pin_checker_abs_path(Path("bad\x00bin")))
+        ephemeral = self.tmp / "vanishing_cwd"
+        ephemeral.mkdir(mode=0o700)
+        try:
+            os.chdir(ephemeral)
+            ephemeral.rmdir()
+            self.assertIsNone(_pin_checker_abs_path(Path("./checker")))
+        finally:
+            os.chdir(old_cwd)
+
         # Surviving grandchild holding stdin open is killed before wait returns (no hanging writer).
         pid_file = self.tmp / "grandchild.pid"
         big_packet = b"P" * (2 << 20)
@@ -1240,7 +1276,7 @@ sys.exit(0)
         gc_checker = self._make_fake_checker(
             "checker_gc.py",
             f"""#!/usr/bin/env python3
-import subprocess, sys, time
+import subprocess, sys
 child = subprocess.Popen(
     [sys.executable, "-c", "import time; time.sleep(30)"],
     stdin=sys.stdin,
@@ -1254,6 +1290,14 @@ sys.exit(0)
         )
         import time
 
+        def _pid_exited(pid: int) -> bool:
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            rparen = stat_text.rfind(")")
+            return rparen != -1 and rparen + 2 < len(stat_text) and stat_text[rparen + 2] in {"Z", "X"}
+
         t0 = time.monotonic()
         res_gc = make_standalone_verifier(
             gc_checker, expected_problem_builder=builder, timeout_s=5.0
@@ -1263,23 +1307,61 @@ sys.exit(0)
         gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
-            try:
-                os.kill(gc_pid, 0)
-            except ProcessLookupError:
+            if _pid_exited(gc_pid):
                 break
             time.sleep(0.02)
         else:
             self.fail(f"grandchild {gc_pid} survived checker completion")
 
-        # Work budget pre-launch check rejects without invoking checker_bin.
-        res_work = make_standalone_verifier(
-            self.tmp / "never_invoked",
-            expected_problem_builder=lambda _p, _b: self.fail("builder ran over work budget"),
-            max_work_units=len(cert) - 1,
-        )(paths, self.binding, cert)
-        self.assertFalse(res_work.verified)
-        self.assertEqual(res_work.detail, "checker_work_budget_exceeded")
-        self.assertEqual(res_work.work_units, len(cert))
+        # Work budget pre-launch check rejects without invoking checker_bin (including max_work_units=0).
+        for cap in (len(cert) - 1, 0):
+            res_work = make_standalone_verifier(
+                self.tmp / "never_invoked",
+                expected_problem_builder=lambda _p, _b: self.fail("builder ran over work budget"),
+                max_work_units=cap,
+            )(paths, self.binding, cert)
+            self.assertFalse(res_work.verified)
+            self.assertEqual(res_work.detail, "checker_work_budget_exceeded")
+            self.assertEqual(res_work.work_units, len(cert))
+
+        # Deadline crossed inside expected_problem_builder raises TimeoutExpired without launching checker_bin.
+        checker_marker = self.tmp / "should_not_exist"
+        marker_checker = self._make_fake_checker(
+            "checker_marker.py",
+            f"#!/usr/bin/env python3\nfrom pathlib import Path\nPath({str(checker_marker)!r}).write_text('ran')\n",
+        )
+
+        def slow_builder(snaps: tuple[Path, ...], b: EvaluationBinding) -> bytes:
+            time.sleep(0.15)
+            return builder(snaps, b)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            make_standalone_verifier(
+                marker_checker, expected_problem_builder=slow_builder, timeout_s=0.05
+            )(paths, self.binding, cert)
+        self.assertFalse(checker_marker.exists())
+
+        # Post-EOF past-deadline exit raises TimeoutExpired instead of returning exit code 0.
+        from unittest import mock
+        from tools.blind_harness import verify as verify_mod
+
+        real_read = verify_mod.os.read
+        clock = {"now": 10.0}
+
+        def eof_advances_clock(fd: int, n: int) -> bytes:
+            chunk = real_read(fd, n)
+            if chunk == b"":
+                clock["now"] = 10.5
+            return chunk
+
+        with (
+            mock.patch.object(verify_mod.time, "monotonic", side_effect=lambda: clock["now"]),
+            mock.patch.object(verify_mod.os, "read", side_effect=eof_advances_clock),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                verify_mod._run_checker_bounded(
+                    ok_checker, cert, timeout_s=0.2, max_stderr_bytes=1024
+                )
 
         # Timeout propagates as TimeoutExpired so adjudicate_submission records INCOMPLETE/TIMEOUT.
         slow_checker = self._make_fake_checker(

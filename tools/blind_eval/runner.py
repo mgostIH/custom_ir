@@ -50,9 +50,11 @@ from tools.blind_harness.schema import (
     SchemaError,
     SubmittedResult,
     Track,
+    VerificationResult,
 )
 from tools.blind_harness.verify import (
     ExpectedProblemBuilder,
+    _pin_checker_abs_path,
     decode_submission,
     make_live_verifier,
     make_standalone_verifier,
@@ -504,16 +506,22 @@ def _run_arms(
             if verifier_fn is not None:
                 task_verifier: VerifierFn | None = verifier_fn
             elif checker_bin is not None:
-                remaining_wall = max(0.0, pub.max_wall_seconds - total_wall)
+                eff_wall = max(submission.metrics.wall_seconds, total_wall)
+                eff_work = max(submission.metrics.work_units, 0)
+                remaining_wall = max(0.0, pub.max_wall_seconds - eff_wall)
+                remaining_work = max(0, pub.max_work_units - eff_work)
                 if remaining_wall <= 0.0:
+                    pinned_checker = _pin_checker_abs_path(checker_bin)
+                    pinned_cmd = [str(pinned_checker if pinned_checker is not None else checker_bin), "lifted"]
+
                     def task_verifier(_p: tuple[Path, ...], _b: EvaluationBinding, _c: bytes) -> VerificationResult:
-                        raise subprocess.TimeoutExpired([str(checker_bin), "lifted"], pub.max_wall_seconds)
+                        raise subprocess.TimeoutExpired(pinned_cmd, pub.max_wall_seconds)
                 else:
                     task_verifier = make_standalone_verifier(
                         checker_bin,
                         expected_problem_builder=expected_problem_builder,
                         timeout_s=remaining_wall,
-                        max_work_units=pub.max_work_units,
+                        max_work_units=remaining_work,
                     )
             else:
                 task_verifier = None
