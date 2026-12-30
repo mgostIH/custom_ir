@@ -581,6 +581,34 @@ fn based_ram_and_logical_map_use_different_keys_even_after_store_forwarding() ->
 }
 
 #[test]
+fn separately_widened_base_and_index_trigger_a_narrow_binder() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let map = s.declare_array("P", 64, 8);
+    let base = s.bv_u64(16, 32);
+    let lo = s.bv_zero(32);
+    let hi = s.bv_u64(1, 32);
+    let byte = s.bv_zero(8);
+    let fact = Universal::new(&mut s, "wide sum", lo, hi, |s, j| {
+        let start = s.zext(base, 32);
+        let offset = s.zext(j, 32);
+        let key = s.bvadd(start, offset);
+        let value = s.select(map, key);
+        Ok(s.eq(value, byte))
+    })?
+    .relative_to(&s, base)?;
+    let key = s.bv_u64(16, 64);
+    let read = s.select(map, key);
+    let known = fact.selected_instances(&mut s, &[read])?;
+    let equal = s.eq(read, byte);
+    let bad = s.not(equal);
+    assert!(matches!(
+        s.check_sat_assuming(&[known, bad]),
+        SolveResult::Unsat(_)
+    ));
+    Ok(())
+}
+
+#[test]
 fn forwarded_store_miss_triggers_the_original_universal() -> Result<(), Error> {
     let mut s = Solver::new();
     let a = s.declare_array("A", 64, 8);

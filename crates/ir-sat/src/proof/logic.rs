@@ -482,16 +482,23 @@ pub(super) fn selected_indices(s: &Terms, roots: &[Term], out: &mut Vec<Candidat
 /// physical trigger. Track direct and based keys separately, even when
 /// both occur on the same array. Only rebase the actual native/flat address.
 fn indexed_maps(s: &mut Terms, fact: &Universal) -> BTreeSet<(Term, bool)> {
-    let native = fact.base.map(|base| s.bvadd(base, fact.index));
+    let base = fact.base.filter(|&b| s.width(b) == s.width(fact.index));
+    let native = base.map(|base| s.bvadd(base, fact.index));
     let flat = native
         .filter(|&t| s.width(t) < 64)
         .map(|t| s.zext(t, 64 - s.width(t)));
+    let flat_sum = base.filter(|&b| s.width(b) < 64).map(|b| {
+        let extra = 64 - s.width(b);
+        let start = s.zext(b, extra);
+        let index = s.zext(fact.index, extra);
+        s.bvadd(start, index)
+    });
     let mut dependent = BTreeSet::from([fact.index]);
     let mut maps = BTreeSet::new();
     for term in s.topological(&[fact.predicate]) {
         if matches!(s.kind(term), Kind::Select) && dependent.contains(&s.arg(term, 1)) {
             let key = s.arg(term, 1);
-            let based = key != fact.index && (Some(key) == native || Some(key) == flat);
+            let based = key != fact.index && [native, flat, flat_sum].contains(&Some(key));
             // A ground miss may have forwarded through any prefix of this
             // store chain. Only the trigger changes, never the fact's body.
             let mut array = s.arg(term, 0);
