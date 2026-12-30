@@ -1,0 +1,303 @@
+"""Honest blind A-F (+ E0/E1/F0/F1) evaluation runner atop `tools/blind_harness/`.
+
+Indexes every stripped ELF inside an isolated per-arm/per-task cache using the
+frozen `custom-ir` release binary, adjudicates strictly via `adjudicate_submission`,
+and reports real admission/lifting telemetry without spoofing unimplemented
+autonomous discovery-to-cert-v2 CLI verdicts.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+from typing import Any
+
+from tools.blind_harness.adjudicate import adjudicate_submission, prepare_arm_cache
+from tools.blind_harness.metrics import (
+    compute_metrics,
+    compute_paired_transitions,
+    family_bootstrap_rate_ci,
+)
+from tools.blind_harness.schema import (
+    AdjudicatedRecord,
+    Arm,
+    IncompleteReason,
+    Milestone,
+    OutcomeKind,
+    ResourceMetrics,
+    SchemaError,
+    SubmittedResult,
+)
+
+from .corpus import BuiltCorpus, CorpusTask
+
+
+ALL_ARMS: tuple[Arm, ...] = (
+    Arm.A,
+    Arm.B,
+    Arm.C,
+    Arm.D,
+    Arm.E,
+    Arm.F,
+    Arm.E0,
+    Arm.E1,
+    Arm.F0,
+    Arm.F1,
+)
+
+PAIRED_EDGES: tuple[tuple[Arm, Arm], ...] = (
+    (Arm.A, Arm.B),
+    (Arm.B, Arm.C),
+    (Arm.C, Arm.D),
+    (Arm.D, Arm.E),
+    (Arm.E, Arm.F),
+    (Arm.E0, Arm.E1),
+    (Arm.E0, Arm.F0),
+    (Arm.E1, Arm.F1),
+    (Arm.F0, Arm.F1),
+)
+
+
+@dataclass(frozen=True)
+class EvalReport:
+    arm_metrics: dict[str, dict[str, Any]]
+    arm_bootstrap_ci: dict[str, tuple[float, float]]
+    paired: list[dict[str, Any]]
+    index_summary: dict[str, Any]
+    index_failures: list[dict[str, str]]
+    records_by_arm: dict[str, tuple[AdjudicatedRecord, ...]]
+    any_release_blocker: bool
+
+
+def _index_subject(
+    custom_ir_bin: Path,
+    elf_path: Path,
+    entry_pc: int,
+    out_dir: Path,
+    tag: str,
+    timeout_s: float,
+) -> tuple[bool, float, int, dict[str, Any]]:
+    """Run real `custom-ir index elf` inside the arm's isolated cache dir."""
+    idx_path = out_dir / f"{tag}.index"
+    prof_path = out_dir / f"{tag}.profile.json"
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [
+                str(custom_ir_bin),
+                "index",
+                "elf",
+                str(elf_path),
+                "--index-out",
+                str(idx_path),
+                "--entry",
+                hex(entry_pc),
+                "--profile-out",
+                str(prof_path),
+                "--jobs",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return (False, time.monotonic() - t0, 0, {"error": f"timeout_after_{timeout_s}s"})
+    except OSError as exc:
+        return (False, time.monotonic() - t0, 0, {"error": str(exc)[:240]})
+    elapsed = time.monotonic() - t0
+    if proc.returncode != 0:
+        return (False, elapsed, 0, {"error": proc.stderr.strip()[:240] or f"rc={proc.returncode}"})
+    if not idx_path.is_file() or idx_path.stat().st_size == 0:
+        return (False, elapsed, 0, {"error": "missing_or_empty_index"})
+    idx_bytes = idx_path.stat().st_size
+    if not prof_path.is_file():
+        return (False, elapsed, idx_bytes, {"error": "missing_profile_json"})
+    try:
+        loaded = json.loads(prof_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return (False, elapsed, idx_bytes, {"error": "non_object_profile_json"})
+    except (OSError, json.JSONDecodeError) as exc:
+        return (False, elapsed, idx_bytes, {"error": f"corrupt_profile_json:{exc}"[:240]})
+    return (True, elapsed, idx_bytes, loaded)
+
+
+def run_blind_eval(
+    corpus: BuiltCorpus,
+    custom_ir_bin: Path,
+    cache_root: Path,
+    *,
+    arms: tuple[Arm, ...] = ALL_ARMS,
+    tasks: tuple[CorpusTask, ...] | None = None,
+    bootstrap_resamples: int = 200,
+) -> EvalReport:
+    """Execute real stripped-ELF indexing and honest adjudication per arm."""
+    if not custom_ir_bin.is_file() or not os.access(custom_ir_bin, os.X_OK):
+        raise FileNotFoundError(f"executable custom-ir binary not found: {custom_ir_bin}")
+    if len(set(arms)) != len(arms):
+        raise SchemaError("duplicate arms supplied to run_blind_eval")
+    if not arms:
+        raise SchemaError("at least one arm is required")
+
+    selected = corpus.tasks if tasks is None else tasks
+    expected_ids = frozenset(ct.task.task_id for ct in selected)
+
+    records_by_arm: dict[str, tuple[AdjudicatedRecord, ...]] = {}
+    arm_metrics: dict[str, dict[str, Any]] = {}
+    arm_ci: dict[str, tuple[float, float]] = {}
+
+    indexed_ok = 0
+    indexed_fail = 0
+    index_times: list[float] = []
+    index_sizes: list[int] = []
+    profile_keys: set[str] = set()
+    index_failures: list[dict[str, str]] = []
+
+    for arm in arms:
+        arm_records: list[AdjudicatedRecord] = []
+        for ct in selected:
+            pub = ct.task
+            binding = pub.binding
+            cache_manifest = prepare_arm_cache(cache_root, arm, pub.task_id)
+            cdir = cache_manifest.cache_dir
+
+            accessed: list[str] = []
+            total_wall = 0.0
+            total_idx_bytes = 0
+            all_indexed = True
+            fail_details: list[str] = []
+            for idx, subj in enumerate(pub.subjects):
+                elf_path = ct.public_dir / subj.image_filename
+                accessed.append(str(elf_path))
+                remaining_s = pub.max_wall_seconds - total_wall
+                if remaining_s <= 0.0:
+                    indexed_fail += 1
+                    all_indexed = False
+                    err = f"timeout_budget_exhausted_before_s{idx}"
+                    fail_details.append(f"s{idx}:{err}")
+                    index_failures.append(
+                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
+                    )
+                    continue
+                ok, dt, sz, prof = _index_subject(
+                    custom_ir_bin, elf_path, subj.entry_pc, cdir, f"s{idx}", remaining_s
+                )
+                total_wall += dt
+                total_idx_bytes += sz
+                index_times.append(dt)
+                if ok:
+                    indexed_ok += 1
+                    index_sizes.append(sz)
+                    profile_keys.update(str(k) for k in prof.keys())
+                else:
+                    indexed_fail += 1
+                    all_indexed = False
+                    err = str(prof.get("error", "index_failed"))
+                    fail_details.append(f"s{idx}:{err}")
+                    index_failures.append(
+                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
+                    )
+
+            # Honest verdict: `custom-ir` exposes `index`/`trace-audit`/`pseudo`/`self-test`,
+            # not an autonomous stripped-ELF -> discovery -> cert-v2 CLI driver yet.
+            # Work units remain 0 (output `.index` byte size is reported separately in
+            # `index_summary.total_index_bytes`, never conflated with solver work).
+            if not all_indexed:
+                inc_reason = IncompleteReason.TRANSITION_RECOVERY
+                milestone = "custom_ir_index_elf"
+                note = f"index_failed: {'; '.join(fail_details)}"
+            else:
+                inc_reason = IncompleteReason.NO_APPLICABLE_THEORY
+                milestone = "autonomous_discovery_cli_missing"
+                note = (
+                    f"stripped ELF indexed ({total_idx_bytes} B); no autonomous "
+                    "blind discovery->cert-v2 CLI driver yet"
+                )
+
+            sub = SubmittedResult(
+                task_id=pub.task_id,
+                arm=arm,
+                claimed_outcome=OutcomeKind.INCOMPLETE,
+                subject_sha256s=binding.subject_sha256s,
+                entry_pcs=binding.entry_pcs,
+                domain_min_len=binding.requested_domain_min_len,
+                domain_max_len=binding.requested_domain_max_len,
+                observation_name=binding.observation_name,
+                observation_digest=binding.observation_digest,
+                spec_name=binding.spec_name,
+                spec_digest=binding.spec_digest,
+                is_total=binding.requires_total,
+                environment_policy=binding.environment_policy,
+                address_guard_policy=binding.address_guard_policy,
+                lifting_policy=binding.lifting_policy,
+                cache_arm_owner=arm,
+                cache_task_id=pub.task_id,
+                proof_origin="none",
+                incomplete_reason=inc_reason,
+                first_failed_milestone=milestone,
+                milestones=(
+                    Milestone(name="index_stripped_elf", wall_seconds=total_wall, work_units=0),
+                ),
+                metrics=ResourceMetrics(
+                    wall_seconds=total_wall,
+                    work_units=0,
+                ),
+                accessed_paths=tuple(accessed),
+                notes=note,
+            )
+            rec = adjudicate_submission(
+                pub,
+                ct.public_dir,
+                ct.truth,
+                sub,
+                discovery_root=ct.public_dir,
+                arm_cache_dir=cdir,
+                cache_root=cache_root,
+                private_paths=(corpus.private_root,),
+                runner_wall_seconds=total_wall,
+                runner_work_units=0,
+            )
+            arm_records.append(rec)
+
+        rec_tuple = tuple(arm_records)
+        records_by_arm[arm.value] = rec_tuple
+        arm_metrics[arm.value] = compute_metrics(expected_ids, rec_tuple)
+        arm_ci[arm.value] = family_bootstrap_rate_ci(
+            rec_tuple, seed=0, resamples=bootstrap_resamples
+        )
+
+    paired: list[dict[str, Any]] = []
+    arm_set = set(arms)
+    for left, right in PAIRED_EDGES:
+        if left in arm_set and right in arm_set:
+            paired.append(
+                compute_paired_transitions(
+                    left, records_by_arm[left.value], right, records_by_arm[right.value]
+                )
+            )
+
+    any_blocker = any(m["release_blocker"] for m in arm_metrics.values())
+    index_summary = {
+        "arms_executed": len(arms),
+        "subjects_indexed_ok": indexed_ok,
+        "subjects_indexed_fail": indexed_fail,
+        "total_index_seconds": round(sum(index_times), 4),
+        "mean_index_seconds_per_subject": (
+            round(sum(index_times) / len(index_times), 4) if index_times else 0.0
+        ),
+        "total_index_bytes": sum(index_sizes),
+        "observed_profile_keys": sorted(profile_keys),
+    }
+    return EvalReport(
+        arm_metrics=arm_metrics,
+        arm_bootstrap_ci=arm_ci,
+        paired=paired,
+        index_summary=index_summary,
+        index_failures=index_failures,
+        records_by_arm=records_by_arm,
+        any_release_blocker=any_blocker,
+    )
