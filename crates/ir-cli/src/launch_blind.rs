@@ -216,17 +216,18 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
         spec.subjects[0].path.clone(),
         spec.subjects[1].path.clone(),
     ];
-    if let Some(task_path) = public_task_path {
-        protected_owned.push(task_path);
+    if let Some(ref task_path) = public_task_path {
+        protected_owned.push(task_path.clone());
     }
     if let Some(cdir) = &spec.cache_dir {
         protected_owned.push(cdir.join(CERTIFICATE_FILENAME));
     }
 
     let mut hook = AdvancedEngineHook::new();
-    let extra_protected: Vec<&Path> = protected_owned.iter().skip(2).map(PathBuf::as_path).collect();
+    // Pass only public_task.json (never cache/certificate.bin itself) to the driver.
+    let driver_protected: Vec<&Path> = public_task_path.iter().map(PathBuf::as_path).collect();
     let submission =
-        run_blind_equiv_with_protected(&spec, arm, Some(&mut hook), None, &extra_protected);
+        run_blind_equiv_with_protected(&spec, arm, Some(&mut hook), None, &driver_protected);
 
     let cert_pub: Option<PublishedCertificate> =
         if let (Some(cert_dst), Some(cdir), Some(rel)) =
@@ -245,7 +246,15 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
             None
         };
 
-    let json = submission.to_json_pretty().map_err(|e| e.to_string())?;
+    let json = match submission.to_json_pretty() {
+        Ok(json) => json,
+        Err(e) => {
+            if let Some(published) = cert_pub {
+                published.rollback();
+            }
+            return Err(e.to_string());
+        }
+    };
     if let Some(path) = out_json {
         let mut protected_refs: Vec<&Path> =
             protected_owned.iter().map(PathBuf::as_path).collect();
@@ -266,7 +275,12 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
         }
     } else {
         let mut out = io::stdout().lock();
-        writeln!(out, "{json}").map_err(|e| format!("failed to write stdout: {e}"))?;
+        if let Err(e) = writeln!(out, "{json}") {
+            if let Some(published) = cert_pub {
+                published.rollback();
+            }
+            return Err(format!("failed to write stdout: {e}"));
+        }
     }
     Ok(())
 }

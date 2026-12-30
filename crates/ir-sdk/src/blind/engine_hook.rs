@@ -445,9 +445,21 @@ impl BlindEngineHook for AdvancedEngineHook {
             let mut total_suffixes = 0usize;
             let mut total_preds = 0usize;
             let mut total_batches = 0usize;
-            let mut final_status = BlindEngineStatus::Incomplete {
-                reason: "unverified_candidate",
-                detail: "no checked live equivalence proof produced".to_owned(),
+            let mut final_status = if base_config.residual_lstar
+                && domain.admits_length(0)
+                && found_witness.is_none()
+                && !base_config.ice_horn
+                && (rem_work == 0 || rem_queries == 0)
+            {
+                BlindEngineStatus::Incomplete {
+                    reason: "query_budget_exhausted",
+                    detail: "no remaining work or query budget for residual pass".to_owned(),
+                }
+            } else {
+                BlindEngineStatus::Incomplete {
+                    reason: "unverified_candidate",
+                    detail: "no checked live equivalence proof produced".to_owned(),
+                }
             };
 
             if found_witness.is_none() && rem_work > 0 && rem_ms > 0 {
@@ -647,13 +659,10 @@ impl BlindEngineHook for AdvancedEngineHook {
             }
             BlindEngineStatus::Incomplete { reason, detail } => {
                 let mapped = if saw_replay_budget
-                    && matches!(
+                    && (matches!(
                         reason,
-                        "query_budget_exhausted"
-                            | "no_live_obligation"
-                            | "unverified_candidate"
-                            | "undefined_membership"
-                    )
+                        "no_live_obligation" | "unverified_candidate" | "undefined_membership"
+                    ) || (reason == "query_budget_exhausted" && work_raw < engine_work))
                 {
                     IncompleteReason::ReplayBudget
                 } else if saw_domain_skip

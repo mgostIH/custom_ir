@@ -856,17 +856,15 @@ pub fn run_blind_equiv_with_protected(
                 .metrics
                 .checker_work
                 .saturating_add(frame_len);
-            state.sub.metrics.work_units = state
-                .sub
-                .metrics
-                .work_units
-                .saturating_add(frame_len);
-            match verify_packet_standalone(
+            let checker_t0 = Instant::now();
+            let verdict = verify_packet_standalone(
                 PacketGrade::Machine,
                 &packet,
                 Some(standalone),
                 MAX_CERTIFICATE_BYTES,
-            ) {
+            );
+            state.push_milestone("checker", checker_t0.elapsed().as_secs_f64(), frame_len);
+            match verdict {
                 ExportClassification::PortableMachine { .. } => {}
                 ExportClassification::PortableMath { .. } => {
                     return state.finish_incomplete(
