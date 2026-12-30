@@ -105,6 +105,35 @@ impl MembershipCache {
         true
     }
 
+    /// Transfer a fallibly allocated key and preflight a miss before replay.
+    pub(super) fn query_owned(
+        &mut self,
+        word: Box<[u8]>,
+        new_key_bytes: &mut usize,
+        oracle: impl FnOnce(&[u8]) -> MembershipOutcome,
+    ) -> Option<MembershipOutcome> {
+        let full = self.entries.len() >= self.max_entries;
+        let key = MembershipKey {
+            subject: self.subject,
+            word,
+            reset: self.reset,
+            observation: self.observation,
+        };
+        match self.entries.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => Some(*entry.get()),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                if full {
+                    return None;
+                }
+                let word = &entry.key().word;
+                *new_key_bytes = new_key_bytes.checked_sub(word.len())?;
+                let answer = oracle(word);
+                entry.insert(answer);
+                Some(answer)
+            }
+        }
+    }
+
     /// Invalidates cached answers when the observation contract changes while
     /// keeping the arena words intact.
     pub fn rekey_observation(&mut self, observation: ObservationKey) {

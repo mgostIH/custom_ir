@@ -79,6 +79,9 @@ pub trait SummaryAction {
     type Symbol: Copy;
     type State: Copy + Eq;
     type Summary;
+    /// Reference observation contract, independent of the candidate's optional
+    /// emission lookup: either emit every post-step accumulator or none.
+    const EMITS_PREFIX: bool;
 
     fn restrictions(&self) -> ActionRestrictions {
         ActionRestrictions::default()
@@ -154,10 +157,7 @@ pub fn probe_action<A: SummaryAction>(
         if action.apply(&action.singleton(symbol)?, state)? != next {
             return Err(ActionError::Singleton(i));
         }
-        if action
-            .emission(&whole, incoming, i)
-            .is_some_and(|emitted| emitted != next)
-        {
+        if action.emission(&whole, incoming, i) != A::EMITS_PREFIX.then_some(next) {
             return Err(ActionError::Effect(i));
         }
         state = next;
@@ -258,6 +258,7 @@ impl SummaryAction for Crc32c {
     type Symbol = u8;
     type State = u32;
     type Summary = CrcSummary;
+    const EMITS_PREFIX: bool = false;
 
     fn identity(&self) -> CrcSummary {
         CrcSummary {
@@ -335,6 +336,7 @@ impl SummaryAction for DfaAction<'_> {
     type Symbol = u8;
     type State = StateId;
     type Summary = Arc<[StateId]>;
+    const EMITS_PREFIX: bool = false;
 
     fn coordinates(&self, _: usize) -> Result<usize, Decline> {
         Ok(self.dfa.state_count())
@@ -415,6 +417,7 @@ pub struct Memcmp;
 impl SummaryAction for Memcmp {
     type Symbol = (u8, u8);
     type Summary = FirstDifference;
+    const EMITS_PREFIX: bool = false;
     type State = FirstDifference;
 
     fn identity(&self) -> FirstDifference {
@@ -480,6 +483,7 @@ impl SummaryAction for PrefixScan {
     type Symbol = u64;
     type State = u64;
     type Summary = ScanSummary;
+    const EMITS_PREFIX: bool = true;
 
     fn coordinates(&self, n: usize) -> Result<usize, Decline> {
         if n > usize::from(self.lanes) {

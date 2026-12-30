@@ -39,7 +39,7 @@ fn scope() -> ExperimentScope {
     }
 }
 fn store() -> EvidenceStore {
-    EvidenceStore::new(scope(), Epochs::default(), 64, 1 << 20)
+    EvidenceStore::new(scope(), Epochs::default(), 64, 1 << 20).expect("store")
 }
 fn sample(algebra: Algebra, x: u128, y: u128, eval: impl FnMut(u128) -> u128) -> LawSample {
     DifferentialProbe::superposition(algebra, width(), x, y)
@@ -58,14 +58,22 @@ fn word(bytes: &[u8]) -> Evidence {
     Evidence::Word(Arc::from(bytes))
 }
 
+fn unrestricted_fit(
+    algebra: Algebra,
+    width: WordWidth,
+    eval: impl FnMut(u128) -> u128,
+) -> AffineFit {
+    AffineFit::fit(algebra, width, |_| true, eval).expect("global basis")
+}
+
 #[test]
 fn gate_01_carries_falsify_gf_affinity_but_an_offset_alone_does_not() {
     let failed = sample(Algebra::Gf2, 1, 2, plus_one);
     assert_eq!(failed.outputs(), [1, 2, 3, 4]);
     assert_eq!(failed.residual(), 4);
-    let candidate = AffineFit::fit(Algebra::Gf2, width(), plus_one);
+    let candidate = unrestricted_fit(Algebra::Gf2, width(), plus_one);
     assert_ne!(candidate.predict(3), plus_one(3));
-    let modular = AffineFit::fit(Algebra::Modular, width(), plus_one);
+    let modular = unrestricted_fit(Algebra::Modular, width(), plus_one);
     assert_eq!(modular.coefficients(), &[1]);
     assert_eq!(modular.offset(), 1);
     for x in 0..=255 {
@@ -74,7 +82,7 @@ fn gate_01_carries_falsify_gf_affinity_but_an_offset_alone_does_not() {
 
     // Addition of the high bit really is affine over GF(2), but not linear.
     let high = |x: u128| (x + 128) & 255;
-    let affine = AffineFit::fit(Algebra::Gf2, width(), high);
+    let affine = unrestricted_fit(Algebra::Gf2, width(), high);
     assert_eq!(affine.offset(), 128);
     assert_eq!(affine.coordinate_map(), None);
     for probe in structured_probes(Algebra::Gf2, width()) {
@@ -101,10 +109,10 @@ fn gate_02_xor_is_gf_affine_not_modular_and_v2_is_truncated() {
     );
     assert_eq!(sample(Algebra::Gf2, 1, 2, plus_one).modular_prefix(), None);
     assert_ne!(
-        AffineFit::fit(Algebra::Modular, width(), xor).predict(2),
+        unrestricted_fit(Algebra::Modular, width(), xor).predict(2),
         xor(2)
     );
-    let gf = AffineFit::fit(Algebra::Gf2, width(), xor);
+    let gf = unrestricted_fit(Algebra::Gf2, width(), xor);
     for x in 0..=255 {
         assert_eq!(gf.predict(x), xor(x));
     }
@@ -113,7 +121,7 @@ fn gate_02_xor_is_gf_affine_not_modular_and_v2_is_truncated() {
 #[test]
 fn gate_03_one_saturating_input_invalidates_the_global_modular_fit() {
     let sat = |x: u128| (x + 1).min(255);
-    let fit = AffineFit::fit(Algebra::Modular, width(), sat);
+    let fit = unrestricted_fit(Algebra::Modular, width(), sat);
     for x in 0..255 {
         assert_eq!(fit.predict(x), sat(x));
     }
@@ -136,18 +144,18 @@ fn gate_04_basis_fit_recovers_the_direction_of_a_permutation() {
         calls.set(calls.get() + 1);
         u128::from((x as u8).rotate_left(3))
     };
-    let fit = AffineFit::fit(Algebra::Gf2, width(), rotate);
+    let fit = unrestricted_fit(Algebra::Gf2, width(), rotate);
     assert_eq!(calls.get(), 9);
     assert_eq!(fit.coordinate_map(), Some(vec![3, 4, 5, 6, 7, 0, 1, 2]));
     for i in 0..=255 {
         assert_eq!(fit.predict(i), rotate(i));
     }
     assert_eq!(
-        AffineFit::fit(Algebra::Gf2, width(), |x| u128::from(x != 0)).coordinate_map(),
+        unrestricted_fit(Algebra::Gf2, width(), |x| u128::from(x != 0)).coordinate_map(),
         None
     );
     assert_eq!(
-        AffineFit::fit(Algebra::Gf2, width(), |x| x ^ (x << 1)).coordinate_map(),
+        unrestricted_fit(Algebra::Gf2, width(), |x| x ^ (x << 1)).coordinate_map(),
         None
     );
 }
@@ -158,7 +166,7 @@ fn full_width_and_empty_width_do_not_overflow_or_generate_quadratic_work() {
     assert_eq!(WordWidth::new(129), None);
     let w = WordWidth::new(128).expect("full word");
     let f = |x: u128| x.wrapping_mul(u128::MAX).wrapping_add(9);
-    let fit = AffineFit::fit(Algebra::Modular, w, f);
+    let fit = unrestricted_fit(Algebra::Modular, w, f);
     assert_eq!(fit.predict(u128::MAX), 10);
     let all: Vec<_> = structured_probes(Algebra::Modular, w).collect();
     assert!(all.len() < 4 * 128);
@@ -175,7 +183,7 @@ fn full_width_and_empty_width_do_not_overflow_or_generate_quadratic_work() {
     }
     let one = WordWidth::new(1).expect("one bit");
     assert_eq!(
-        AffineFit::fit(Algebra::Gf2, one, |x| x).coordinate_map(),
+        unrestricted_fit(Algebra::Gf2, one, |x| x).coordinate_map(),
         Some(vec![0])
     );
 }
@@ -207,6 +215,7 @@ fn gate_05_crc32c_affine_action_composes_at_empty_and_unaligned_splits() {
 
 struct Reversed;
 impl SummaryAction for Reversed {
+    const EMITS_PREFIX: bool = false;
     type State = FirstDifference;
     type Summary = FirstDifference;
     type Symbol = (u8, u8);
@@ -301,6 +310,43 @@ fn dfa_action_interns_only_observed_transformations_and_rejects_bad_tables() {
         DfaAction::new(&dfa, 9, 1),
         Err(Decline::InvalidSummary)
     ));
+}
+
+#[test]
+fn an_aggregate_only_summary_cannot_omit_required_scan_emissions() {
+    struct MissingOutputs;
+    impl SummaryAction for MissingOutputs {
+        type State = u64;
+        type Summary = u64;
+        type Symbol = u64;
+        const EMITS_PREFIX: bool = true;
+
+        fn identity(&self) -> u64 {
+            0
+        }
+        fn singleton(&self, x: u64) -> Result<u64, Decline> {
+            Ok(x)
+        }
+        fn combine(&self, a: &u64, b: &u64) -> Result<u64, Decline> {
+            Ok(a.wrapping_add(*b))
+        }
+        fn apply(&self, s: &u64, incoming: u64) -> Result<u64, Decline> {
+            Ok(s.wrapping_add(incoming))
+        }
+        fn step(&self, state: u64, x: u64) -> Result<u64, Decline> {
+            Ok(state.wrapping_add(x))
+        }
+    }
+    assert_eq!(
+        probe_action(&MissingOutputs, &[1, 2], 7, 1000),
+        Err(ActionError::Effect(0))
+    );
+    assert_eq!(
+        probe_action(&MissingOutputs, &[], 7, 1000)
+            .expect("no emissions required")
+            .splits,
+        1
+    );
 }
 
 #[test]
@@ -517,9 +563,43 @@ fn hankel_limits_undefined_and_empty_matrices_are_not_negative_answers() {
     );
     let mut zero = cache(0);
     assert_eq!(
-        HankelCache::new(&mut zero, 20).observe(&[b""], &[b""], |_| MembershipOutcome::Rejected),
+        HankelCache::new(&mut zero, 20).observe(&[b""], &[b""], |_| panic!("no cache slot")),
         Err(HankelError::CacheFull)
     );
+}
+
+#[test]
+fn hankel_checks_both_entry_and_byte_capacity_before_oracle_on_miss_only() {
+    let mut backing = cache(2);
+    assert!(backing.insert(b"known", MembershipOutcome::Accepted));
+    let mut h = HankelCache::with_key_budget(&mut backing, 256, 2);
+    assert_eq!(
+        h.observe(&[b"kn"], &[b"own"], |_| panic!("hit"))
+            .expect("hit")
+            .binary_rank,
+        1
+    );
+    assert_eq!(
+        h.observe(&[b"xy"], &[b"z"], |_| panic!("byte limit")),
+        Err(HankelError::CacheFull)
+    );
+    let fresh = h
+        .observe(&[b"x"], &[b"y"], |w| {
+            assert_eq!(w, b"xy");
+            MembershipOutcome::Rejected
+        })
+        .expect("exact byte budget");
+    assert_eq!(fresh.binary_rank, 0);
+    assert_eq!(
+        h.observe(&[b""], &[b"xy"], |_| panic!("full but hit")),
+        Ok(fresh)
+    );
+    let mut full = HankelCache::new(&mut backing, 256);
+    assert_eq!(
+        full.observe(&[b"x"], &[b"z"], |_| panic!("entry limit")),
+        Err(HankelError::CacheFull)
+    );
+    assert_eq!(backing.len(), 2);
 }
 
 fn unit(id: u64, family: u32) -> WorkUnit {
@@ -544,7 +624,7 @@ fn unit(id: u64, family: u32) -> WorkUnit {
 
 #[test]
 fn gate_10_duplicate_attempts_and_symmetric_evidence_do_not_inflate_utility() {
-    let mut db = EvidenceStore::new(scope(), Epochs::default(), 1, 4096);
+    let mut db = EvidenceStore::new(scope(), Epochs::default(), 1, 4096).expect("store");
     let item = Evidence::Failure(Box::new(failure(3, 5, 1)));
     let first = db.insert(item.clone(), Retention::Reusable).expect("first");
     let bytes = db.retained_bytes();
@@ -570,7 +650,7 @@ fn gate_10_duplicate_attempts_and_symmetric_evidence_do_not_inflate_utility() {
             Ok(false)
         );
     }
-    let mut empty = EvidenceStore::new(scope(), Epochs::default(), 1, 4096);
+    let mut empty = EvidenceStore::new(scope(), Epochs::default(), 1, 4096).expect("store");
     let report = scheduler.run(&mut empty, 3, |u, _| {
         let (x, y) = if u.id.0 % 2 == 0 { (5, 3) } else { (3, 5) };
         WorkResult {
@@ -836,6 +916,7 @@ fn gate_14_exhaustive_success_still_only_yields_an_unchecked_plan() {
         key: CandidateKey(14),
         width: width(),
         algebra: Algebra::Modular,
+        region: |_| true,
         evaluate: plus_one,
     };
     let t = transition();
@@ -906,7 +987,59 @@ fn gate_14_exhaustive_success_still_only_yields_an_unchecked_plan() {
         Stop::Blocked(_) | Stop::Exhausted { .. } | Stop::Error(_) => panic!("unexpected stop"),
     }
     assert_eq!(progress[&FamilyId(1)].closed_obligations, 0);
-    assert_eq!(ledger.cumulative, Work::ZERO);
+    let retained = u64::try_from(db.retained_bytes()).expect("store bytes");
+    let keys = ledger.live_bytes - retained;
+    assert!(keys > 0);
+    assert_eq!(
+        ledger.cumulative,
+        Work::ZERO.with(Resource::RetainedStateBytes, keys)
+    );
+}
+
+#[test]
+fn affine_fits_preflight_every_input_before_any_evaluation() {
+    for (algebra, forbidden) in [
+        (Algebra::Gf2, 0),
+        (Algebra::Gf2, 128),
+        (Algebra::Modular, 0),
+        (Algebra::Modular, 1),
+    ] {
+        let region = |x: u128| x != forbidden;
+        assert_eq!(
+            AffineFit::fit(algebra, width(), region, |_| panic!("invalid basis")),
+            None
+        );
+        let family = AffineFamily {
+            key: CandidateKey(31),
+            width: width(),
+            algebra,
+            region,
+            evaluate: |_| panic!("invalid family basis"),
+        };
+        let mut budget = ProbeBudget { remaining: 100 };
+        let batch = family.propose(&transition(), &store().view(), &mut budget);
+        assert_eq!(batch.0, Err(ProposalError::OutsideRegion));
+    }
+    let family = AffineFamily {
+        key: CandidateKey(32),
+        width: width(),
+        algebra: Algebra::Modular,
+        region: |x: u128| x <= 3,
+        evaluate: |x| {
+            assert!(x <= 3);
+            plus_one(x)
+        },
+    };
+    let mut budget = ProbeBudget { remaining: 4096 };
+    let candidate = family
+        .propose(&transition(), &store().view(), &mut budget)
+        .0
+        .expect("regional basis")
+        .pop()
+        .expect("proposal");
+    let probes = family.falsifiers(&candidate, &mut budget).probes;
+    assert!(!probes.is_empty());
+    assert!(probes.iter().flat_map(|p| p.points()).all(|x| x <= 3));
 }
 
 #[test]
@@ -915,6 +1048,7 @@ fn fits_reserve_before_evaluation_and_decline_unsupported_transitions() {
         key: CandidateKey(1),
         width: width(),
         algebra: Algebra::Gf2,
+        region: |_| true,
         evaluate: |_| panic!("not reserved"),
     };
     let mut t = transition();
@@ -939,6 +1073,7 @@ fn mismatched_replay_probes_are_declined_before_charging_the_batch() {
         key: CandidateKey(7),
         width: width(),
         algebra: Algebra::Gf2,
+        region: |_| true,
         evaluate: plus_one,
     };
     let mut budget = ProbeBudget { remaining: 100 };
@@ -968,6 +1103,7 @@ fn scalar_compatibility_checks_the_region_and_full_effect_inventory() {
         key: CandidateKey(8),
         width: width(),
         algebra: Algebra::Gf2,
+        region: |_| true,
         evaluate: plus_one,
     };
     let mut t = transition();
@@ -1041,6 +1177,29 @@ fn packed_conflict_reduction_penalizes_complexity_and_preserves_unknowns() {
     let three = rank_features(&[0, 1, 1, 2, 0], &[ternary], 100).expect("three outcomes");
     assert_eq!(three[0].gain, 3);
     assert_eq!(rank_features(&[], &[], 0), Ok(vec![]));
+}
+
+#[test]
+fn sparse_categories_are_linear_in_observations_and_empty_features_build_no_masks() {
+    let categories: Vec<u32> = (0..4096).collect();
+    let n = categories.len();
+    assert_eq!(
+        rank_features(&categories, &[], n - 1),
+        Err(CorrelationError::WorkLimit)
+    );
+    assert_eq!(rank_features(&categories, &[], n), Ok(vec![]));
+    let truth: Vec<_> = (0..n).map(|i| Some(i % 2 == 0)).collect();
+    let columns =
+        [
+            FeatureColumn::new(DiagnosticFeature::Lane(0), RepairCost::default(), &truth, n)
+                .expect("feature"),
+        ];
+    assert_eq!(
+        rank_features(&categories, &columns, 2 * n),
+        Err(CorrelationError::WorkLimit)
+    );
+    let scores = rank_features(&categories, &columns, 4 * n).expect("sparse budget");
+    assert_eq!(scores[0].gain, 2048 * 2048);
 }
 
 #[test]
@@ -1144,8 +1303,8 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
     }
     let mut arena = WordArena::new(4, 16);
     let ok = arena.intern(b"ok").expect("word");
-    let wrong = VerifiedScalarReplay::from_entry_replay(1, arena.empty(), &arena, |_| false)
-        .expect("wrong input");
+    let wrong =
+        EvidenceScope::entry(scope(), 1, arena.empty(), &arena, |_, _| false).expect("wrong input");
     assert_eq!(
         db.insert(
             Evidence::Entry {
@@ -1156,8 +1315,7 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
         ),
         Err(EvidenceError::InvalidDependency)
     );
-    let replay =
-        VerifiedScalarReplay::from_entry_replay(2, ok, &arena, |w| w == b"ok").expect("matching");
+    let replay = EvidenceScope::entry(scope(), 2, ok, &arena, |_, w| w == b"ok").expect("matching");
     let reached = db
         .insert(
             Evidence::Entry {
@@ -1171,8 +1329,8 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
     assert_eq!(db.view().entry(reached).expect("entry").trace_id(), 2);
     assert!(db.view().entry(model).is_none());
     assert!(db.view().difference(reached).is_none());
-    let paired = VerifiedPairedMismatch::from_paired_replay(3, ok, &arena, |_| true, |_| false)
-        .expect("paired");
+    let paired =
+        EvidenceScope::paired(scope(), 3, ok, &arena, |_, _| true, |_, _| false).expect("paired");
     let difference = db
         .insert(Evidence::Paired(paired), Retention::Pinned)
         .expect("difference")
@@ -1188,13 +1346,15 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
         .insert(word(b"ok"), Retention::Reusable)
         .expect("word")
         .id;
-    let mut fork = db.fork_scope(
-        ExperimentScope {
-            memory: 9,
-            ..scope()
-        },
-        Epochs::default(),
-    );
+    let mut fork = db
+        .fork_scope(
+            ExperimentScope {
+                memory: 9,
+                ..scope()
+            },
+            Epochs::default(),
+        )
+        .expect("fork");
     assert_eq!(fork.view().len(), 1);
     assert_eq!(fork.view().get(raw), None);
     assert_eq!(fork.view().get(reached), None);
@@ -1212,8 +1372,93 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
 }
 
 #[test]
+fn replay_scope_cannot_be_rebound_to_another_subject_image_or_memory() {
+    let mut arena = WordArena::new(8, 64);
+    let id = arena.intern(b"ok").expect("input");
+    let entry = Evidence::Entry {
+        replay: EvidenceScope::entry(scope(), 17, id, &arena, |s, w| s == scope() && w == b"ok")
+            .expect("entry"),
+        source: None,
+    };
+    let paired = Evidence::Paired(
+        EvidenceScope::paired(scope(), 18, id, &arena, |s, _| s == scope(), |_, _| false)
+            .expect("paired"),
+    );
+    let mut same = store();
+    for witness in [entry, paired] {
+        same.insert(witness.clone(), Retention::Reusable)
+            .expect("same subject");
+        for changed in [
+            ExperimentScope {
+                problem: ProblemId(10),
+                ..scope()
+            },
+            ExperimentScope {
+                entry: 10,
+                ..scope()
+            },
+            ExperimentScope {
+                memory: 10,
+                ..scope()
+            },
+            ExperimentScope {
+                environment: 10,
+                ..scope()
+            },
+            ExperimentScope {
+                observation: ObservationKey(10),
+                ..scope()
+            },
+            ExperimentScope {
+                phase: PhaseKey(10),
+                ..scope()
+            },
+            ExperimentScope {
+                domain: 10,
+                ..scope()
+            },
+        ] {
+            let mut other = same.fork_scope(changed, Epochs::default()).expect("fork");
+            assert_eq!(
+                other.insert(witness.clone(), Retention::Pinned),
+                Err(EvidenceError::WrongScope)
+            );
+            assert!(other.view().is_empty());
+        }
+    }
+}
+
+#[test]
+fn same_scope_stores_and_forks_cannot_alias_local_ordinals() {
+    let mut original = store();
+    let foreign = original
+        .insert(word(b"same"), Retention::Reusable)
+        .expect("word")
+        .id;
+    let fork = original
+        .fork_scope(scope(), Epochs::default())
+        .expect("fork");
+    for mut other in [store(), fork] {
+        let local = other
+            .insert(word(b"same"), Retention::Reusable)
+            .expect("word")
+            .id;
+        assert_ne!(local, foreign);
+        assert_eq!(other.view().get(foreign), None);
+        assert_eq!(
+            other.insert(
+                Evidence::BoundedMiss { input: foreign },
+                Retention::Reusable
+            ),
+            Err(EvidenceError::InvalidDependency)
+        );
+        assert_eq!(original.view().get(local), None);
+    }
+}
+
+#[test]
 fn retention_preserves_pinned_and_incoming_closure_and_invalidates_only_derivations() {
-    let mut db = EvidenceStore::new(scope(), Epochs::default(), 4, usize::MAX);
+    let mut db = EvidenceStore::new(scope(), Epochs::default(), 4, usize::MAX).expect("store");
     let root = db
         .insert(word(b"root"), Retention::Disposable)
         .expect("root")
@@ -1288,13 +1533,14 @@ fn retention_preserves_pinned_and_incoming_closure_and_invalidates_only_derivati
         ),
         Err(EvidenceError::InvalidDependency)
     );
-    let mut tiny = EvidenceStore::new(scope(), Epochs::default(), 99, word(b"one").bytes());
+    let mut tiny =
+        EvidenceStore::new(scope(), Epochs::default(), 99, word(b"one").bytes()).expect("store");
     tiny.insert(word(b"one"), Retention::Pinned).expect("one");
     assert_eq!(
         tiny.insert(word(b"two"), Retention::Disposable),
         Err(EvidenceError::Bytes)
     );
-    let mut zero = EvidenceStore::new(scope(), Epochs::default(), 0, usize::MAX);
+    let mut zero = EvidenceStore::new(scope(), Epochs::default(), 0, usize::MAX).expect("store");
     assert_eq!(
         zero.insert(word(b""), Retention::Reusable),
         Err(EvidenceError::Records)
@@ -1315,7 +1561,8 @@ fn changing_dfa_preserves_raw_guarded_steps_and_rejects_stale_labels() {
         },
         10,
         4096,
-    );
+    )
+    .expect("store");
     let raw = StepRecord {
         source: PointId(0),
         input: InputBlockId(1),
@@ -1338,13 +1585,9 @@ fn changing_dfa_preserves_raw_guarded_steps_and_rejects_stale_labels() {
         .insert(implication.clone(), Retention::Pinned)
         .expect("label")
         .id;
-    assert_eq!(
-        db.view()
-            .ice_edge(label)
-            .expect("guarded")
-            .transition_evidence,
-        raw.evidence
-    );
+    let (label_dfa, edge) = db.view().ice_edge(label).expect("guarded");
+    assert_eq!(label_dfa, dfa);
+    assert_eq!(edge.transition_evidence, raw.evidence);
     let next = Epochs {
         dfa: Some(DfaIdentity {
             spec_id: 1,
@@ -1353,6 +1596,22 @@ fn changing_dfa_preserves_raw_guarded_steps_and_rejects_stale_labels() {
         ..Default::default()
     };
     assert_eq!(db.advance(next), Ok(vec![label]));
+    assert_ne!(Some(label_dfa), next.dfa);
+    let revised = db
+        .insert(
+            Evidence::Implication {
+                step,
+                dfa: next.dfa.expect("new labels"),
+                source: StateId(4),
+                destination: StateId(5),
+            },
+            Retention::Pinned,
+        )
+        .expect("relabel raw step")
+        .id;
+    let (stamp, revised_edge) = db.view().ice_edge(revised).expect("revised");
+    assert_eq!(Some(stamp), next.dfa);
+    assert_ne!(edge.source_class, revised_edge.source_class);
     assert_eq!(db.view().get(step), Some(&Evidence::Transition(raw)));
     assert_eq!(db.view().ice_edge(label), None);
     assert_eq!(
@@ -1375,7 +1634,7 @@ fn retired_dfa_cannot_return_even_after_an_unlabeled_epoch() {
         dfa,
         ..Default::default()
     };
-    let mut db = EvidenceStore::new(scope(), epoch(Some(a)), 8, 4096);
+    let mut db = EvidenceStore::new(scope(), epoch(Some(a)), 8, 4096).expect("store");
     assert_eq!(db.advance(epoch(Some(b))), Ok(vec![]));
     assert_eq!(db.advance(epoch(Some(b))), Ok(vec![]));
     let raw = StepRecord {
@@ -1410,7 +1669,7 @@ fn retired_dfa_cannot_return_even_after_an_unlabeled_epoch() {
     }
     assert_eq!(db.view().get(step), Some(&Evidence::Transition(raw)));
 
-    let mut bounded = EvidenceStore::new(scope(), epoch(Some(a)), 1, 4096);
+    let mut bounded = EvidenceStore::new(scope(), epoch(Some(a)), 1, 4096).expect("store");
     assert_eq!(bounded.advance(epoch(Some(b))), Ok(vec![]));
     assert_eq!(bounded.advance(epoch(None)), Err(EvidenceError::Records));
     assert_eq!(bounded.advance(epoch(Some(a))), Err(EvidenceError::Stale));
@@ -1482,7 +1741,7 @@ fn certification_floor_consumes_only_net_growth_not_scratch_duplicates_or_evicti
         Some(word(b"larger")),
     ] {
         for requested in [free, free + 1] {
-            let mut db = EvidenceStore::new(scope(), Epochs::default(), 1, 4096);
+            let mut db = EvidenceStore::new(scope(), Epochs::default(), 1, 4096).expect("store");
             db.insert(word(b"old"), Retention::Reusable)
                 .expect("initial");
             let initial = u64::try_from(db.retained_bytes()).expect("store size");
@@ -1530,6 +1789,193 @@ fn certification_floor_consumes_only_net_growth_not_scratch_duplicates_or_evicti
                 .map_or(initial, |e| u64::try_from(e.bytes()).expect("size"));
             assert_eq!(report.ledger.live_bytes, retained);
         }
+    }
+}
+
+#[test]
+fn evicting_a_certification_record_restores_its_entire_memory_floor() {
+    let memory = Resource::RetainedStateBytes;
+    let s = u64::try_from(word(b"a").bytes()).expect("record bytes");
+    let mut profile = BatchProfile::default();
+    profile.reserves[Pool::Certification as usize] = Work::ZERO.with(memory, 2 * s);
+    let mut scheduler = Scheduler::new(Work::ZERO.with(memory, 3 * s), profile).expect("profile");
+    let mut db = EvidenceStore::new(scope(), Epochs::default(), 1, 4096).expect("one slot");
+    for id in 1..=3 {
+        let mut u = unit(id, 1);
+        u.allowance = Work::ZERO.with(memory, s);
+        if id == 1 {
+            u.stage = Stage::ProduceCertificate;
+        } else {
+            u.dependencies = Box::from([WorkId(id - 1)]);
+        }
+        scheduler.enqueue(u).expect("admit");
+    }
+    let report = scheduler.run(&mut db, 2, |u, _| {
+        assert_ne!(
+            u.id,
+            WorkId(3),
+            "released certificate allocation must restore the protected pool"
+        );
+        WorkResult {
+            evidence: Some((word(&[u.id.0 as u8]), Retention::Reusable)),
+            ..WorkResult::finished(Work::ZERO)
+        }
+    });
+    assert_eq!(
+        report.stop,
+        Stop::Exhausted {
+            unit: Some(WorkId(3)),
+            limit: Limit::Resource(memory)
+        }
+    );
+    assert_eq!(report.ledger.live_bytes, s);
+    assert_eq!(report.ledger.high_water_bytes, 2 * s);
+    assert_eq!(db.view().records().next().expect("retained").1, &word(&[2]));
+}
+
+#[test]
+fn exploration_reserves_the_entire_initially_feasible_envelope_even_between_epochs() {
+    let ticks = Resource::CdclTicks;
+    for batch_size in [1, 2, 4] {
+        for workers in [1, 3] {
+            let mut engine = Scheduler::new(
+                Work::ZERO.with(ticks, 10),
+                BatchProfile {
+                    batch_size,
+                    ..Default::default()
+                },
+            )
+            .expect("profile");
+            for id in 1..=5 {
+                let mut task = unit(id, if id == 5 { 2 } else { 1 });
+                task.allowance = Work::ZERO.with(ticks, if id == 5 { 6 } else { 4 });
+                task.complexity = if id == 5 { u32::MAX } else { 0 };
+                engine.enqueue(task).expect("work");
+            }
+            let report = engine.run(&mut store(), workers, |u, _| {
+                WorkResult::finished(u.allowance)
+            });
+            let dispatch: Vec<_> = report
+                .epochs
+                .iter()
+                .flat_map(|e| e.dispatched.iter().copied())
+                .collect();
+            assert_eq!(dispatch, [WorkId(1), WorkId(5)]);
+            assert_eq!(report.ledger.cumulative.get(ticks), 10);
+            assert_eq!(
+                report.stop,
+                Stop::Exhausted {
+                    unit: Some(WorkId(2)),
+                    limit: Limit::Resource(ticks)
+                }
+            );
+            assert_eq!(report.ledger.reserved(ticks), 0);
+        }
+    }
+}
+
+#[test]
+fn distinct_novelty_keys_remain_charged_after_record_eviction() {
+    let memory = Resource::RetainedStateBytes;
+    let record = Evidence::Failure(Box::new(failure(3, 5, 1)));
+    let size = u64::try_from(record.bytes()).expect("size");
+    let run = |cap: u64, allowance: u64, tasks: u64| {
+        let mut db = EvidenceStore::new(scope(), Epochs::default(), 1, 4096).expect("one slot");
+        let profile = BatchProfile {
+            batch_size: 1,
+            ..Default::default()
+        };
+        let mut engine = Scheduler::new(Work::ZERO.with(memory, cap), profile).expect("budget");
+        for id in 1..=tasks {
+            engine
+                .enqueue(WorkUnit {
+                    allowance: Work::ZERO.with(memory, allowance),
+                    ..unit(id, 1)
+                })
+                .expect("work");
+        }
+        let report = engine.run(&mut db, 1, |u, _| {
+            let (x, y) = [(3, 5), (1, 2), (3, 6)][u.id.0 as usize - 1];
+            WorkResult {
+                evidence: Some((
+                    Evidence::Failure(Box::new(failure(x, y, u.id.0))),
+                    Retention::Reusable,
+                )),
+                ..WorkResult::finished(Work::ZERO)
+            }
+        });
+        (report, db)
+    };
+    let (too_small, rejected) = run(size, size, 1);
+    assert_eq!(
+        too_small.stop,
+        Stop::Exhausted {
+            unit: Some(WorkId(1)),
+            limit: Limit::Resource(memory)
+        }
+    );
+    assert!(rejected.view().is_empty());
+    let (first, _) = run(4096, 4096, 1);
+    let key = first.ledger.live_bytes - size;
+    assert!(key > 0);
+    let (bounded, db) = run(4096 + size + key, 4096, 3);
+    assert_eq!(
+        bounded.stop,
+        Stop::Exhausted {
+            unit: Some(WorkId(3)),
+            limit: Limit::Resource(memory)
+        }
+    );
+    assert_eq!(bounded.ledger.live_bytes, size + 2 * key);
+    assert_eq!(db.view().len(), 1);
+    assert_eq!(bounded.progress[&FamilyId(1)].reusable_failures, 2);
+
+    let mut seeded = store();
+    seeded.insert(record, Retention::Reusable).expect("seed");
+    let mut engine = Scheduler::new(
+        Work::ZERO.with(memory, size + key - 1),
+        BatchProfile::default(),
+    )
+    .expect("budget");
+    engine
+        .enqueue(WorkUnit {
+            allowance: Work::ZERO,
+            ..unit(1, 1)
+        })
+        .expect("work");
+    let report = engine.run(&mut seeded, 1, |_, _| panic!("seed keys are not free"));
+    assert_eq!(
+        report.stop,
+        Stop::Exhausted {
+            unit: None,
+            limit: Limit::Resource(memory)
+        }
+    );
+    assert_eq!(report.ledger.live_bytes, size);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn impossible_worker_stack_returns_spawn_error_without_running_or_leaking_reservations() {
+    // Above even the 57-bit virtual address space; no real memory pressure.
+    let profile = BatchProfile {
+        worker_stack_bytes: Some(1usize << 60),
+        ..Default::default()
+    };
+    let mut engine = Scheduler::new(Work::all(100_000), profile).expect("budget");
+    engine.enqueue(unit(1, 1)).expect("first");
+    engine.enqueue(unit(2, 1)).expect("second");
+    let report = engine.run(&mut store(), 2, |_, _| {
+        panic!("failed batch must not start")
+    });
+    assert!(matches!(
+        report.stop,
+        Stop::Error(ScheduleError::WorkerSpawn(_))
+    ));
+    assert!(report.epochs.is_empty());
+    assert_eq!(report.ledger.cumulative, Work::ZERO);
+    for r in Resource::ALL {
+        assert_eq!(report.ledger.reserved(r), 0);
     }
 }
 

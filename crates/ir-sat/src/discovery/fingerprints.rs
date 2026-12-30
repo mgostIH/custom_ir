@@ -164,20 +164,37 @@ pub struct AffineFit {
 
 impl AffineFit {
     /// GF(2) uses f(0) and each basis vector. Over Z/2^w one generator suffices.
-    pub fn fit(algebra: Algebra, width: WordWidth, mut eval: impl FnMut(u128) -> u128) -> Self {
-        let offset = eval(0) & width.mask();
-        let coefficients: Box<[u128]> = match algebra {
-            Algebra::Gf2 => (0..width.bits())
-                .map(|i| (eval(1u128 << i) & width.mask()) ^ offset)
-                .collect(),
-            Algebra::Modular => Box::from([eval(1).wrapping_sub(offset) & width.mask()]),
+    /// Preflight the entire basis before evaluating even the first point.
+    pub fn fit(
+        algebra: Algebra,
+        width: WordWidth,
+        region: impl Fn(u128) -> bool,
+        mut eval: impl FnMut(u128) -> u128,
+    ) -> Option<Self> {
+        let dimensions = match algebra {
+            Algebra::Gf2 => width.bits(),
+            Algebra::Modular => 1,
         };
-        Self {
+        let basis = (0..dimensions).map(|i| 1u128 << i);
+        if !region(0) || !basis.clone().all(region) {
+            return None;
+        }
+        let offset = eval(0) & width.mask();
+        let coefficients = basis
+            .map(|point| {
+                let value = eval(point) & width.mask();
+                match algebra {
+                    Algebra::Gf2 => value ^ offset,
+                    Algebra::Modular => value.wrapping_sub(offset) & width.mask(),
+                }
+            })
+            .collect();
+        Some(Self {
             algebra,
             width,
             offset,
             coefficients,
-        }
+        })
     }
 
     pub fn algebra(&self) -> Algebra {
@@ -269,6 +286,7 @@ pub struct Splitter {
 pub struct HankelCache<'a> {
     cache: &'a mut MembershipCache,
     remaining: usize,
+    new_key_bytes: usize,
 }
 
 fn hankel_buffer<T>(capacity: usize) -> Result<Vec<T>, HankelError> {
@@ -281,9 +299,20 @@ fn hankel_buffer<T>(capacity: usize) -> Result<Vec<T>, HankelError> {
 
 impl<'a> HankelCache<'a> {
     pub fn new(cache: &'a mut MembershipCache, work: usize) -> Self {
+        Self::with_key_budget(cache, work, work)
+    }
+
+    /// Byte allowance for *new* keys. Existing L* answers remain readable even
+    /// when the insertion budget or the shared cache's entry limit is exhausted.
+    pub fn with_key_budget(
+        cache: &'a mut MembershipCache,
+        work: usize,
+        new_key_bytes: usize,
+    ) -> Self {
         Self {
             cache,
             remaining: work,
+            new_key_bytes,
         }
     }
 
@@ -306,16 +335,12 @@ impl<'a> HankelCache<'a> {
         let mut word = hankel_buffer(len)?;
         word.extend_from_slice(prefix);
         word.extend_from_slice(suffix);
-        let answer = match self.cache.get(&word) {
-            Some(cached) => cached,
-            None => {
-                let answer = oracle(&word);
-                if !self.cache.insert(&word, answer) {
-                    return Err(HankelError::CacheFull);
-                }
-                answer
-            }
-        };
+        // `word` was fallibly reserved at exactly the key length. Transfer it
+        // into the shared map instead of cloning on lookup and again on insert.
+        let answer = self
+            .cache
+            .query_owned(word.into_boxed_slice(), &mut self.new_key_bytes, oracle)
+            .ok_or(HankelError::CacheFull)?;
         match answer {
             MembershipOutcome::Accepted => Ok(true),
             MembershipOutcome::Rejected => Ok(false),

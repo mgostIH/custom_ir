@@ -1,6 +1,5 @@
 //! Structural diagnostics for failed experiments (§4d.7). Correlation selects
 //! further experiments, never an invariant or an assumption for a checker.
-use std::collections::BTreeMap;
 
 use super::{
     PhaseKey,
@@ -166,7 +165,12 @@ impl FeatureColumn {
         if values.len() > max_samples || u32::try_from(values.len()).is_err() {
             return Err(CorrelationError::WorkLimit);
         }
-        let mut masks = vec![[0; 3]; values.len().div_ceil(64)];
+        let words = values.len().div_ceil(64);
+        let mut masks = Vec::new();
+        masks
+            .try_reserve_exact(words)
+            .map_err(|_| CorrelationError::WorkLimit)?;
+        masks.resize(words, [0; 3]);
         for (i, &v) in values.iter().enumerate() {
             masks[i / 64][v.map_or(2, usize::from)] |= 1 << (i % 64);
         }
@@ -214,29 +218,45 @@ pub fn rank_features(
     if columns.iter().any(|c| c.samples != categories.len()) {
         return Err(CorrelationError::SampleMismatch);
     }
-    let words = categories.len().div_ceil(64);
-    let mut outcomes = BTreeMap::<u32, Vec<u64>>::new();
-    for (i, &category) in categories.iter().enumerate() {
-        let mask = match outcomes.entry(category) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                charge(words)?;
-                entry.insert(vec![0; words])
-            }
-        };
-        mask[i / 64] |= 1 << (i % 64);
+    if columns.is_empty() {
+        return Ok(Vec::new());
     }
-    let ops = words
-        .checked_mul(outcomes.len())
-        .and_then(|n| n.checked_mul(columns.len()))
+    // One sparse (category, word, bits) entry per occupied block, at most
+    // N entries even if every observation has a distinct residual category.
+    charge(categories.len())?;
+    let mut outcomes = Vec::new();
+    outcomes
+        .try_reserve_exact(categories.len())
+        .map_err(|_| CorrelationError::WorkLimit)?;
+    outcomes.extend(
+        categories
+            .iter()
+            .enumerate()
+            .map(|(i, &category)| (category, i / 64, 1u64 << (i % 64))),
+    );
+    outcomes.sort_unstable();
+    outcomes.dedup_by(|current, previous| {
+        if (previous.0, previous.1) != (current.0, current.1) {
+            return false;
+        }
+        previous.2 |= current.2;
+        true
+    });
+    let ops = outcomes
+        .len()
+        .checked_mul(columns.len())
         .ok_or(CorrelationError::WorkLimit)?;
     charge(ops)?;
-    let mut scores = Vec::with_capacity(columns.len());
+    let mut scores = Vec::new();
+    scores
+        .try_reserve_exact(columns.len())
+        .map_err(|_| CorrelationError::WorkLimit)?;
     for column in columns {
         let (mut left, mut right, mut same) = (0u64, 0u64, 0u64);
-        for mask in outcomes.values() {
+        for group in outcomes.chunk_by(|a, b| a.0 == b.0) {
             let (mut a, mut b) = (0u64, 0u64);
-            for (&bits, &[no, yes, _]) in mask.iter().zip(&column.masks) {
+            for &(_, word, bits) in group {
+                let [no, yes, _] = column.masks[word];
                 a += u64::from((bits & no).count_ones());
                 b += u64::from((bits & yes).count_ones());
             }

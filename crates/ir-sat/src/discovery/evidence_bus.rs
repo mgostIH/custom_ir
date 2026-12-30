@@ -3,12 +3,16 @@
 //! no confidence counter, origin string or sample count can mint one.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::{
     ContextKey, DfaIdentity, ExclusionProof, IceEdge, InputBlockId, ObservationKey, PhaseKey,
-    PointId, ProblemId, StateId, TransitionEvidence, VerifiedPairedMismatch, VerifiedScalarReplay,
+    PointId, ProblemId, SealError, StateId, TransitionEvidence, VerifiedPairedMismatch,
+    VerifiedScalarReplay, WordArena, WordId,
     fingerprints::{Algebra, DifferentialProbe, LawSample, WordWidth},
     portfolio::LawFailure,
 };
@@ -26,6 +30,49 @@ pub struct ExperimentScope {
     pub observation: ObservationKey,
 }
 
+/// The execution/checking subsystem binds the complete subject before
+/// producing a witness. There is no public constructor from an unscoped token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceScope<W> {
+    pub(crate) scope: ExperimentScope,
+    pub(crate) witness: W,
+}
+
+impl EvidenceScope<VerifiedScalarReplay> {
+    pub fn entry(
+        scope: ExperimentScope,
+        trace: u64,
+        word: WordId,
+        arena: &WordArena,
+        evaluate: impl FnOnce(ExperimentScope, &[u8]) -> bool,
+    ) -> Result<Self, SealError> {
+        let witness = VerifiedScalarReplay::from_entry_replay(trace, word, arena, |bytes| {
+            evaluate(scope, bytes)
+        })?;
+        Ok(Self { scope, witness })
+    }
+}
+
+impl EvidenceScope<VerifiedPairedMismatch> {
+    pub fn paired(
+        scope: ExperimentScope,
+        trace: u64,
+        word: WordId,
+        arena: &WordArena,
+        scalar: impl FnOnce(ExperimentScope, &[u8]) -> bool,
+        candidate: impl FnOnce(ExperimentScope, &[u8]) -> bool,
+    ) -> Result<Self, SealError> {
+        let witness = VerifiedPairedMismatch::from_paired_replay(
+            trace,
+            word,
+            arena,
+            |bytes| scalar(scope, bytes),
+            |bytes| candidate(scope, bytes),
+        )?;
+        Ok(Self { scope, witness })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Epochs {
     pub dfa: Option<DfaIdentity>,
@@ -35,7 +82,14 @@ pub struct Epochs {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct EvidenceId(ExperimentScope, u64);
+pub struct EvidenceId {
+    store_id: u64,
+    ordinal: u64,
+}
+
+// IDs are opaque handles, not semantic novelty keys. Relaxed ordering suffices
+// for uniqueness; ordering within one store is always by its local ordinal.
+static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Retention {
@@ -70,10 +124,10 @@ pub enum Evidence {
         input: EvidenceId,
     },
     Entry {
-        replay: VerifiedScalarReplay,
+        replay: EvidenceScope<VerifiedScalarReplay>,
         source: Option<EvidenceId>,
     },
-    Paired(VerifiedPairedMismatch),
+    Paired(EvidenceScope<VerifiedPairedMismatch>),
     Transition(StepRecord),
     Implication {
         step: EvidenceId,
@@ -81,7 +135,7 @@ pub enum Evidence {
         source: StateId,
         destination: StateId,
     },
-    Exclusion(ExclusionProof),
+    Exclusion(EvidenceScope<ExclusionProof>),
     Signature {
         word: EvidenceId,
         suffix_epoch: u64,
@@ -127,7 +181,7 @@ impl Evidence {
             Self::Classification {
                 invariant_epoch, ..
             } => *invariant_epoch == epochs.invariant,
-            Self::Exclusion(proof) => proof.invariant_epoch() == epochs.invariant,
+            Self::Exclusion(proof) => proof.witness.invariant_epoch() == epochs.invariant,
             Self::Word(_)
             | Self::SymbolicModel { .. }
             | Self::SyntheticCut { .. }
@@ -146,8 +200,8 @@ impl Evidence {
             | Self::SymbolicModel { input: bytes, .. }
             | Self::Signature { values: bytes, .. }
             | Self::Projection { values: bytes, .. } => bytes.len(),
-            Self::Entry { replay, .. } => replay.word_bytes().len(),
-            Self::Paired(replay) => replay.word_bytes().len(),
+            Self::Entry { replay, .. } => replay.witness.word_bytes().len(),
+            Self::Paired(replay) => replay.witness.word_bytes().len(),
             Self::Failure(failure) => failure.retained_bytes(),
             Self::SyntheticCut { .. }
             | Self::BoundedMiss { .. }
@@ -209,6 +263,7 @@ struct Record {
 }
 
 pub struct EvidenceStore {
+    store_id: u64,
     scope: ExperimentScope,
     epochs: Epochs,
     retired_dfas: BTreeSet<DfaIdentity>,
@@ -225,8 +280,12 @@ impl EvidenceStore {
         epochs: Epochs,
         max_records: usize,
         max_bytes: usize,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, EvidenceError> {
+        let store_id = NEXT_STORE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| EvidenceError::Records)?;
+        Ok(Self {
+            store_id,
             scope,
             epochs,
             retired_dfas: BTreeSet::new(),
@@ -235,7 +294,7 @@ impl EvidenceStore {
             bytes: 0,
             max_records,
             max_bytes,
-        }
+        })
     }
 
     pub fn view(&self) -> EvidenceView<'_> {
@@ -251,6 +310,16 @@ impl EvidenceStore {
         evidence: Evidence,
         tier: Retention,
     ) -> Result<Admission, EvidenceError> {
+        self.insert_tracked(evidence, tier)
+            .map(|(admission, _)| admission)
+    }
+
+    /// The scheduler needs the exact evicted owners, not just the net byte delta.
+    pub(super) fn insert_tracked(
+        &mut self,
+        evidence: Evidence,
+        tier: Retention,
+    ) -> Result<(Admission, Vec<EvidenceId>), EvidenceError> {
         let size = evidence.bytes();
         if size > self.max_bytes {
             return Err(EvidenceError::Bytes);
@@ -258,15 +327,28 @@ impl EvidenceStore {
         if !evidence.current(self.epochs) {
             return Err(EvidenceError::Stale);
         }
-        if let Evidence::Failure(failure) = &evidence
-            && failure.scope() != self.scope
-        {
-            return Err(EvidenceError::WrongScope);
-        }
-        if let Evidence::Exclusion(proof) = &evidence
-            && (proof.key().phase_id != self.scope.phase.0
-                || proof.key().domain_id != self.scope.domain)
-        {
+        let bound_scope = match &evidence {
+            Evidence::Entry { replay, .. } => replay.scope,
+            Evidence::Paired(replay) => replay.scope,
+            Evidence::Exclusion(proof) => {
+                let key = proof.witness.key();
+                if key.phase_id != self.scope.phase.0 || key.domain_id != self.scope.domain {
+                    return Err(EvidenceError::WrongScope);
+                }
+                proof.scope
+            }
+            Evidence::Failure(failure) => failure.scope(),
+            Evidence::Word(_)
+            | Evidence::SymbolicModel { .. }
+            | Evidence::SyntheticCut { .. }
+            | Evidence::BoundedMiss { .. }
+            | Evidence::Transition(_)
+            | Evidence::Implication { .. }
+            | Evidence::Signature { .. }
+            | Evidence::Projection { .. }
+            | Evidence::Classification { .. } => self.scope,
+        };
+        if bound_scope != self.scope {
             return Err(EvidenceError::WrongScope);
         }
         if let Some(parent) = evidence.parent() {
@@ -276,7 +358,7 @@ impl EvidenceStore {
                 .ok_or(EvidenceError::InvalidDependency)?;
             let valid = match &evidence {
                 Evidence::Entry { replay, .. } => {
-                    self.view().replay_input(parent) == Some(replay.word_bytes())
+                    self.view().replay_input(parent) == Some(replay.witness.word_bytes())
                 }
                 Evidence::BoundedMiss { .. } => self.view().replay_input(parent).is_some(),
                 Evidence::Implication { .. } => matches!(source, Evidence::Transition(_)),
@@ -306,26 +388,39 @@ impl EvidenceStore {
             .find(|(_, r)| r.evidence == evidence)
         {
             record.tier = record.tier.max(tier);
-            return Ok(Admission {
-                id,
-                inserted: false,
-            });
+            return Ok((
+                Admission {
+                    id,
+                    inserted: false,
+                },
+                Vec::new(),
+            ));
         }
-        let id = EvidenceId(self.scope, self.next);
+        let id = EvidenceId {
+            store_id: self.store_id,
+            ordinal: self.next,
+        };
         let next = self.next.checked_add(1).ok_or(EvidenceError::Records)?;
-        if self.records.len() >= self.max_records || self.bytes > self.max_bytes - size {
-            self.make_room(size, evidence.parent())?;
-        }
+        let evicted =
+            if self.records.len() >= self.max_records || self.bytes > self.max_bytes - size {
+                self.make_room(size, evidence.parent())?
+            } else {
+                Vec::new()
+            };
         self.next = next;
         self.bytes += size;
         self.records.insert(id, Record { tier, evidence });
-        Ok(Admission { id, inserted: true })
+        Ok((Admission { id, inserted: true }, evicted))
     }
 
     /// Simulate leaf eviction first. A failed admission cannot evict useful
     /// evidence, sever a dependency, or drop a pinned ancestor. The incoming
     /// dependency is treated as having an extra live child.
-    fn make_room(&mut self, size: usize, parent: Option<EvidenceId>) -> Result<(), EvidenceError> {
+    fn make_room(
+        &mut self,
+        size: usize,
+        parent: Option<EvidenceId>,
+    ) -> Result<Vec<EvidenceId>, EvidenceError> {
         let mut children = BTreeMap::<EvidenceId, usize>::new();
         for id in self
             .records
@@ -366,24 +461,31 @@ impl EvidenceStore {
                 }
             }
         }
-        for id in victims {
-            self.records.remove(&id);
+        for id in &victims {
+            self.records.remove(id);
         }
         self.bytes = bytes;
-        Ok(())
+        Ok(victims)
     }
 
     /// Reuse only generic input words across an image, domain, environment or
     /// observation change. Scalar replay answers are not complete raw traces.
     /// The original store, including any pinned witnesses, remains untouched.
-    pub fn fork_scope(&self, scope: ExperimentScope, epochs: Epochs) -> Self {
-        let mut fork = Self::new(scope, epochs, self.max_records, self.max_bytes);
+    pub fn fork_scope(
+        &self,
+        scope: ExperimentScope,
+        epochs: Epochs,
+    ) -> Result<Self, EvidenceError> {
+        let mut fork = Self::new(scope, epochs, self.max_records, self.max_bytes)?;
         fork.next = self.next;
-        for (&EvidenceId(_, ordinal), record) in &self.records {
+        for (id, record) in &self.records {
             if let Evidence::Word(word) = &record.evidence {
                 fork.bytes += record.evidence.bytes();
                 fork.records.insert(
-                    EvidenceId(scope, ordinal),
+                    EvidenceId {
+                        store_id: fork.store_id,
+                        ordinal: id.ordinal,
+                    },
                     Record {
                         tier: Retention::Reusable,
                         evidence: Evidence::Word(Arc::clone(word)),
@@ -391,7 +493,7 @@ impl EvidenceStore {
                 );
             }
         }
-        fork
+        Ok(fork)
     }
 
     /// IDs increase along every dependency edge. One forward pass suffices
@@ -461,8 +563,8 @@ impl<'a> EvidenceView<'a> {
     pub fn replay_input(self, id: EvidenceId) -> Option<&'a [u8]> {
         match self.get(id)? {
             Evidence::Word(bytes) | Evidence::SymbolicModel { input: bytes, .. } => Some(bytes),
-            Evidence::Entry { replay, .. } => Some(replay.word_bytes()),
-            Evidence::Paired(replay) => Some(replay.word_bytes()),
+            Evidence::Entry { replay, .. } => Some(replay.witness.word_bytes()),
+            Evidence::Paired(replay) => Some(replay.witness.word_bytes()),
             Evidence::BoundedMiss { .. }
             | Evidence::SyntheticCut { .. }
             | Evidence::Transition(_)
@@ -479,31 +581,31 @@ impl<'a> EvidenceView<'a> {
         let Evidence::Entry { replay, .. } = self.get(id)? else {
             return None;
         };
-        Some(replay)
+        Some(&replay.witness)
     }
 
     pub fn difference(self, id: EvidenceId) -> Option<&'a VerifiedPairedMismatch> {
         let Evidence::Paired(replay) = self.get(id)? else {
             return None;
         };
-        Some(replay)
+        Some(&replay.witness)
     }
 
     pub fn exclusion(self, id: EvidenceId, predicate: u64) -> Option<&'a ExclusionProof> {
         let Evidence::Exclusion(proof) = self.get(id)? else {
             return None;
         };
-        (proof.key().predicate_id == predicate).then_some(proof)
+        (proof.witness.key().predicate_id == predicate).then_some(&proof.witness)
     }
 
     /// Preserve the original transition evidence. In particular a guarded edge
     /// cannot become unconditional because the current DFA assigned it labels.
-    pub fn ice_edge(self, id: EvidenceId) -> Option<IceEdge> {
+    pub fn ice_edge(self, id: EvidenceId) -> Option<(DfaIdentity, IceEdge)> {
         let Evidence::Implication {
             step,
+            dfa,
             source,
             destination,
-            ..
         } = self.get(id)?
         else {
             return None;
@@ -511,15 +613,18 @@ impl<'a> EvidenceView<'a> {
         let Evidence::Transition(raw) = self.get(*step)? else {
             return None;
         };
-        Some(IceEdge {
-            source: raw.source,
-            destination: raw.destination,
-            input: raw.input,
-            guard_context: raw.context,
-            transition_evidence: raw.evidence,
-            source_class: *source,
-            destination_class: *destination,
-        })
+        Some((
+            *dfa,
+            IceEdge {
+                source: raw.source,
+                destination: raw.destination,
+                input: raw.input,
+                guard_context: raw.context,
+                transition_evidence: raw.evidence,
+                source_class: *source,
+                destination_class: *destination,
+            },
+        ))
     }
 
     /// Retrieve the three common observations and obtain the *actual* modular
@@ -547,5 +652,55 @@ impl<'a> EvidenceView<'a> {
                 .position(|&q| q == p)
                 .map_or_else(|| eval(p), |i| source.outputs()[i])
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::PhaseDomainKey;
+
+    #[test]
+    fn exclusion_scope_includes_image_and_memory_even_with_the_same_epoch_and_domain() {
+        let scope = ExperimentScope {
+            problem: ProblemId(1),
+            entry: 2,
+            memory: 3,
+            environment: 4,
+            domain: 5,
+            phase: PhaseKey(6),
+            observation: ObservationKey(7),
+        };
+        let key = PhaseDomainKey {
+            phase_id: 6,
+            domain_id: 5,
+            predicate_id: 8,
+        };
+        let proof = Evidence::Exclusion(EvidenceScope {
+            scope,
+            witness: ExclusionProof::from_checked_digest(key, [9; 32]),
+        });
+        let mut db = EvidenceStore::new(scope, Epochs::default(), 2, 4096).expect("store");
+        let id = db
+            .insert(proof.clone(), Retention::Pinned)
+            .expect("matching scope")
+            .id;
+        assert_eq!(db.view().exclusion(id, 8).expect("predicate").key(), key);
+        for changed in [
+            ExperimentScope {
+                memory: 11,
+                ..scope
+            },
+            ExperimentScope {
+                problem: ProblemId(12),
+                ..scope
+            },
+        ] {
+            let mut other = db.fork_scope(changed, Epochs::default()).expect("fork");
+            assert_eq!(
+                other.insert(proof.clone(), Retention::Pinned),
+                Err(EvidenceError::WrongScope)
+            );
+        }
     }
 }

@@ -34,7 +34,9 @@ pub use coordinator::{
 pub use correlation::{DiagnosticFeature, FailureSignature, FeatureColumn, Remedy, RepairCost};
 pub use dfa::{CandidateDfa, FrozenDfa, StateId, Utf8Reference, canonical_utf8_suffixes, strict_utf8_dfa};
 pub use distinction::distinguishing_suffix;
-pub use evidence_bus::{Evidence, EvidenceId, EvidenceStore, EvidenceView, ExperimentScope, Retention};
+pub use evidence_bus::{
+    Evidence, EvidenceId, EvidenceScope, EvidenceStore, EvidenceView, ExperimentScope, Retention,
+};
 pub use fingerprints::{AffineFit, Algebra, DifferentialProbe, HankelCache, LawSample, WordWidth};
 pub use horn::{
     CellId, FeatureKey, HornConfig, HornConflict, HornConflictKind, HornOutcome, HornPartition,

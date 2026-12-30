@@ -4,12 +4,15 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::OnceLock,
     thread,
 };
 
 use super::{
     ContextKey,
-    evidence_bus::{Evidence, EvidenceError, EvidenceStore, EvidenceView, FailureKey, Retention},
+    evidence_bus::{
+        Evidence, EvidenceError, EvidenceId, EvidenceStore, EvidenceView, FailureKey, Retention,
+    },
     portfolio::{CandidateKey, DiscoveryReport},
 };
 
@@ -197,11 +200,18 @@ impl Ledger {
         }
     }
 
+    fn release(&mut self, unit: &WorkUnit) {
+        let bucket = &mut self.reserved[unit.stage.pool() as usize];
+        for r in Resource::ALL {
+            bucket.0[r as usize] -= unit.allowance.get(r);
+        }
+    }
+
     fn settle(&mut self, unit: &WorkUnit, spent: Work) {
+        self.release(unit);
         let pool = unit.stage.pool() as usize;
         for r in Resource::ALL {
             let idx = r as usize;
-            self.reserved[pool].0[idx] -= unit.allowance.get(r);
             if r != Resource::RetainedStateBytes {
                 self.held[pool].0[idx] = self.held[pool].get(r).saturating_sub(spent.get(r));
             }
@@ -209,14 +219,11 @@ impl Ledger {
         }
     }
 
-    /// Scratch contributes to the peak and cumulative work, not the protected
-    /// floor. Only the publishing pool's net increase in occupancy consumes it.
-    fn retain(&mut self, pool: Pool, bytes: usize) {
-        let live = u64::try_from(bytes).unwrap_or(u64::MAX);
-        let growth = live.saturating_sub(self.live_bytes);
-        let held = &mut self.held[pool as usize].0[Resource::RetainedStateBytes as usize];
-        *held = held.saturating_sub(growth);
-        self.live_bytes = live;
+    fn charge_key(&mut self, additional: u64) {
+        let memory = Resource::RetainedStateBytes as usize;
+        self.cumulative.0[memory] = self.cumulative.0[memory].saturating_add(additional);
+        self.live_bytes += KEY_BYTES;
+        self.high_water_bytes = self.high_water_bytes.max(self.live_bytes);
     }
 }
 
@@ -288,6 +295,8 @@ impl WorkResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BatchProfile {
     pub batch_size: usize,
+    /// Optional stack reservation for each physical worker, independent of the logical batch.
+    pub worker_stack_bytes: Option<usize>,
     pub max_epochs: usize,
     pub max_items: usize,
     pub max_dependencies: usize,
@@ -303,6 +312,7 @@ impl Default for BatchProfile {
     fn default() -> Self {
         Self {
             batch_size: 4,
+            worker_stack_bytes: None,
             max_epochs: 256,
             max_items: 1024,
             max_dependencies: 32,
@@ -326,6 +336,7 @@ pub enum Limit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScheduleError {
     InvalidProfile,
+    WorkerSpawn(std::io::ErrorKind),
     DuplicateId(WorkId),
     MissingDependency(WorkId),
     InvalidEvidence(EvidenceError),
@@ -403,6 +414,8 @@ impl FamilyProgress {
     }
 }
 
+const KEY_BYTES: u64 = size_of::<FailureKey>() as u64;
+
 pub struct Scheduler {
     profile: BatchProfile,
     ledger: Ledger,
@@ -413,8 +426,11 @@ pub struct Scheduler {
     planned: BTreeSet<u64>,
     events: BTreeSet<Progress>,
     failures: BTreeSet<FailureKey>,
+    owners: BTreeMap<EvidenceId, (Pool, u64)>,
+    pool_bytes: [u64; 4],
     refuted: BTreeSet<CandidateKey>,
     cursor: Option<FamilyId>,
+    exploration: Option<WorkId>,
     dispatched: usize,
 }
 
@@ -435,8 +451,11 @@ impl Scheduler {
             planned: BTreeSet::new(),
             events: BTreeSet::new(),
             failures: BTreeSet::new(),
+            owners: BTreeMap::new(),
+            pool_bytes: [0; 4],
             refuted: BTreeSet::new(),
             cursor: None,
+            exploration: None,
             dispatched: 0,
         })
     }
@@ -497,55 +516,121 @@ impl Scheduler {
         })
     }
 
+    fn preferred(&self, explore: bool, skip: Option<WorkId>) -> Result<WorkId, Stop> {
+        let mut exhausted = None;
+        let mut blocked = None;
+        let best = self
+            .pending
+            .values()
+            .filter(|(_, u)| {
+                if Some(u.id) == skip {
+                    return false;
+                }
+                if !u
+                    .dependencies
+                    .iter()
+                    .all(|id| self.completed.get(id) == Some(&Disposition::Finished))
+                {
+                    blocked.get_or_insert(Stop::Blocked(u.id));
+                    return false;
+                }
+                if let Err(r) = self.ledger.fits(u, self.profile.quantum) {
+                    exhausted.get_or_insert(Stop::Exhausted {
+                        unit: Some(u.id),
+                        limit: Limit::Resource(r),
+                    });
+                    return false;
+                }
+                true
+            })
+            .min_by(|a, b| self.priority(a, b, explore));
+        best.map(|(_, u)| u.id)
+            .ok_or_else(|| exhausted.or(blocked).unwrap_or(Stop::Drained))
+    }
+
+    /// Keep the round-robin choice stable across epochs. Reserve its complete
+    /// envelope while picking exploitation work, even with a batch size of one.
+    /// If there isn't room for both, exploration runs early rather than starving.
+    fn next_slot(&mut self) -> Result<WorkId, Stop> {
+        let interval = self.profile.explore_every;
+        let due = interval != 0 && self.dispatched.saturating_add(1).is_multiple_of(interval);
+        let best = self.preferred(due, None)?;
+        if interval == 0 {
+            return Ok(best);
+        }
+        let family = self.pending[&best].1.family;
+        self.cursor.get_or_insert(family);
+        if self.exploration.is_none() && !due {
+            let next = self.preferred(true, None)?;
+            if Some(self.pending[&next].1.family) != self.cursor {
+                self.exploration = Some(next);
+            }
+        }
+        let selected = match self.exploration {
+            Some(target) if !due && target != best => {
+                let reserved = &self.pending[&target].1;
+                self.ledger.reserve(reserved);
+                let choice = self.preferred(false, Some(target)).unwrap_or(target);
+                self.ledger.release(reserved);
+                choice
+            }
+            Some(target) => target,
+            None => best,
+        };
+        if due || self.exploration == Some(selected) {
+            self.cursor = Some(self.pending[&selected].1.family);
+            self.exploration = None;
+        }
+        Ok(selected)
+    }
+
     fn select(&mut self) -> Result<Vec<WorkUnit>, Stop> {
         let mut batch = Vec::new();
         while batch.len() < self.profile.batch_size && !self.pending.is_empty() {
-            let explore = self.profile.explore_every != 0
-                && self
-                    .dispatched
-                    .saturating_add(1)
-                    .is_multiple_of(self.profile.explore_every);
-            let mut exhausted = None;
-            let selected = self
-                .pending
-                .values()
-                .filter(|(_, u)| {
-                    if !u
-                        .dependencies
-                        .iter()
-                        .all(|id| self.completed.get(id) == Some(&Disposition::Finished))
-                    {
-                        return false;
-                    }
-                    if let Err(r) = self.ledger.fits(u, self.profile.quantum) {
-                        exhausted.get_or_insert(Stop::Exhausted {
-                            unit: Some(u.id),
-                            limit: Limit::Resource(r),
-                        });
-                        return false;
-                    }
-                    true
-                })
-                .min_by(|a, b| self.priority(a, b, explore))
-                .map(|(_, u)| u.id);
-            let Some(id) = selected else {
-                if batch.is_empty()
-                    && let Some(&id) = self.pending.keys().next()
-                {
-                    return Err(exhausted.unwrap_or(Stop::Blocked(id)));
-                }
-                break;
+            let id = match self.next_slot() {
+                Ok(id) => id,
+                Err(stop) if batch.is_empty() => return Err(stop),
+                Err(_) => break,
             };
             if let Some((_, unit)) = self.pending.remove(&id) {
                 self.ledger.reserve(&unit);
-                if explore || self.cursor.is_none() {
-                    self.cursor = Some(unit.family);
-                }
                 self.dispatched = self.dispatched.saturating_add(1);
                 batch.push(unit);
             }
         }
         Ok(batch)
+    }
+
+    /// Pre-existing evidence is unowned. Each publication owns its net growth
+    /// plus any previously owned storage it replaced. Recompute floors from
+    /// live occupancy, including bytes above the original floor.
+    fn retain(
+        &mut self,
+        pool: Pool,
+        id: EvidenceId,
+        evicted: Vec<EvidenceId>,
+        before: u64,
+        after: u64,
+    ) {
+        let mut baseline = before;
+        for victim in evicted {
+            if let Some((owner, bytes)) = self.owners.remove(&victim) {
+                baseline -= bytes;
+                self.pool_bytes[owner as usize] -= bytes;
+            }
+        }
+        let owned = after.saturating_sub(baseline);
+        if owned != 0 {
+            self.owners.insert(id, (pool, owned));
+            self.pool_bytes[pool as usize] += owned;
+        }
+        self.ledger.live_bytes = self.ledger.live_bytes - before + after;
+        let memory = Resource::RetainedStateBytes;
+        for (i, held) in self.ledger.held.iter_mut().enumerate() {
+            held.0[memory as usize] = self.profile.reserves[i]
+                .get(memory)
+                .saturating_sub(self.pool_bytes[i]);
+        }
     }
 
     fn publish(
@@ -564,32 +649,62 @@ impl Scheduler {
         let mut fresh = false;
         let mut refuted = false;
         let mut duplicate = false;
+        let mut charged = result.spent;
         if let Some((evidence, tier)) = result.evidence {
             let failure = if let Evidence::Failure(f) = &evidence {
                 Some((FailureKey::of(f), f.candidate()))
             } else {
                 None
             };
-            let admission = store.insert(evidence, tier).map_err(|e| match e {
-                EvidenceError::Records => exhausted(Limit::EvidenceRecords),
-                EvidenceError::Bytes => exhausted(Limit::EvidenceBytes),
-                EvidenceError::Stale
-                | EvidenceError::WrongScope
-                | EvidenceError::InvalidDependency => {
-                    Stop::Error(ScheduleError::InvalidEvidence(e))
+            let memory = Resource::RetainedStateBytes;
+            let novel = failure.is_some_and(|(key, _)| !self.failures.contains(&key));
+            if novel {
+                let record = u64::try_from(evidence.bytes()).unwrap_or(u64::MAX);
+                let available = unit
+                    .allowance
+                    .get(memory)
+                    .min(self.ledger.remaining(memory));
+                if available.saturating_sub(record) < KEY_BYTES {
+                    return Err(exhausted(Limit::Resource(memory)));
                 }
-            })?;
-            self.ledger
-                .retain(unit.stage.pool(), store.retained_bytes());
+                // Scratch has already been settled; only the additional peak
+                // of the persistent record and key is new work.
+                charged = charged.with(memory, charged.get(memory).max(record + KEY_BYTES));
+            }
+            let before = u64::try_from(store.retained_bytes()).unwrap_or(u64::MAX);
+            let (admission, evicted) =
+                store.insert_tracked(evidence, tier).map_err(|e| match e {
+                    EvidenceError::Records => exhausted(Limit::EvidenceRecords),
+                    EvidenceError::Bytes => exhausted(Limit::EvidenceBytes),
+                    EvidenceError::Stale
+                    | EvidenceError::WrongScope
+                    | EvidenceError::InvalidDependency => {
+                        Stop::Error(ScheduleError::InvalidEvidence(e))
+                    }
+                })?;
+            let pool = unit.stage.pool();
             duplicate = !admission.inserted;
             if let Some((key, candidate)) = failure {
-                fresh = self.failures.insert(key) && admission.inserted;
+                if novel {
+                    self.ledger.high_water_bytes = self
+                        .ledger
+                        .high_water_bytes
+                        .max(self.ledger.live_bytes.saturating_add(charged.get(memory)));
+                    self.ledger
+                        .charge_key(charged.get(memory) - result.spent.get(memory));
+                    self.pool_bytes[pool as usize] += KEY_BYTES;
+                    self.failures.insert(key);
+                }
+                fresh = novel && admission.inserted;
                 duplicate = !fresh;
                 refuted = fresh
                     && candidate == unit.attempt.candidate
                     && result.disposition == Disposition::Refuted
                     && self.refuted.insert(candidate);
             }
+            let after = u64::try_from(store.retained_bytes()).unwrap_or(u64::MAX);
+            self.retain(pool, admission.id, evicted, before, after);
+            self.ledger.high_water_bytes = self.ledger.high_water_bytes.max(self.ledger.live_bytes);
         }
         let progress = result.progress.filter(|&event| {
             let permitted = match event {
@@ -606,7 +721,7 @@ impl Scheduler {
             progress,
             fresh,
             refuted,
-            result.spent.normalized(self.profile.quantum),
+            charged.normalized(self.profile.quantum),
         );
         if let Disposition::Exhausted(r) = result.disposition {
             return Err(exhausted(Limit::Resource(r)));
@@ -636,13 +751,22 @@ impl Scheduler {
         let memory = Resource::RetainedStateBytes;
         self.ledger.live_bytes = u64::try_from(store.retained_bytes()).unwrap_or(u64::MAX);
         self.ledger.high_water_bytes = self.ledger.live_bytes;
+        let mut seed_exhausted = false;
         if workers != 0
             && !self.pending.is_empty()
             && self.ledger.live_bytes <= self.ledger.limit.get(memory)
         {
             for (_, evidence) in store.view().records() {
                 if let Evidence::Failure(failure) = evidence {
-                    self.failures.insert(FailureKey::of(failure));
+                    let key = FailureKey::of(failure);
+                    if !self.failures.contains(&key) {
+                        if self.ledger.remaining(memory) < KEY_BYTES {
+                            seed_exhausted = true;
+                            break;
+                        }
+                        self.ledger.charge_key(KEY_BYTES);
+                        self.failures.insert(key);
+                    }
                 }
             }
         }
@@ -650,7 +774,7 @@ impl Scheduler {
             if workers == 0 {
                 break Stop::Error(ScheduleError::InvalidProfile);
             }
-            if self.ledger.live_bytes > self.ledger.limit.get(memory) {
+            if seed_exhausted || self.ledger.live_bytes > self.ledger.limit.get(memory) {
                 break Stop::Exhausted {
                     unit: None,
                     limit: Limit::Resource(memory),
@@ -673,7 +797,21 @@ impl Scheduler {
                 dispatched: batch.iter().map(|u| u.id).collect(),
                 committed: Vec::new(),
             };
-            let mut results = execute_batch(&batch, store.view(), workers, &execute);
+            let mut results = match execute_batch(
+                &batch,
+                store.view(),
+                workers,
+                self.profile.worker_stack_bytes,
+                &execute,
+            ) {
+                Ok(results) => results,
+                Err(error) => {
+                    for unit in &batch {
+                        self.ledger.release(unit);
+                    }
+                    break Stop::Error(error);
+                }
+            };
             results.sort_unstable_by_key(|(unit, _)| unit.id);
             let mut peak = self.ledger.live_bytes;
             // All siblings have left pending. Make every completion visible
@@ -715,24 +853,48 @@ fn execute_batch<'a>(
     batch: &'a [WorkUnit],
     view: EvidenceView<'_>,
     workers: usize,
+    stack: Option<usize>,
     execute: &(impl Fn(&WorkUnit, EvidenceView<'_>) -> WorkResult + Sync),
-) -> Vec<(&'a WorkUnit, WorkResult)> {
+) -> Result<Vec<(&'a WorkUnit, WorkResult)>, ScheduleError> {
     let run = |unit: &'a WorkUnit| (unit, execute(unit, view));
     if workers == 1 || batch.len() == 1 {
-        return batch.iter().map(run).collect();
+        return Ok(batch.iter().map(run).collect());
     }
     let chunk_size = batch.len().div_ceil(workers.min(64));
+    // No worker starts user work until all spawns have succeeded. On failure
+    // release the waiting workers and return every unspent reservation.
+    let start = OnceLock::new();
     thread::scope(|scope| {
-        let handles: Vec<_> = batch
-            .chunks(chunk_size)
-            .map(|chunk| scope.spawn(move || chunk.iter().map(run).collect::<Vec<_>>()))
-            .collect();
-        handles
+        let mut handles = Vec::new();
+        for chunk in batch.chunks(chunk_size) {
+            let builder = thread::Builder::new();
+            let builder = if let Some(bytes) = stack {
+                builder.stack_size(bytes)
+            } else {
+                builder
+            };
+            let gate = &start;
+            match builder.spawn_scoped(scope, move || {
+                if *gate.wait() {
+                    chunk.iter().map(run).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                }
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    let _ = start.set(false);
+                    return Err(ScheduleError::WorkerSpawn(error.kind()));
+                }
+            }
+        }
+        let _ = start.set(true);
+        Ok(handles
             .into_iter()
             .flat_map(|handle| match handle.join() {
                 Ok(results) => results,
                 Err(panic) => std::panic::resume_unwind(panic),
             })
-            .collect()
+            .collect())
     })
 }

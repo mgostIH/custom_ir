@@ -87,6 +87,7 @@ pub enum Compatibility {
 pub enum ProposalError {
     Incompatible(Compatibility),
     InsufficientBudget,
+    OutsideRegion,
     WrongFamily,
     WrongProblem,
 }
@@ -170,14 +171,15 @@ pub trait HypothesisFamily {
 
 /// A scalar family for one supplied transition evaluator. The evaluator is not
 /// trusted by the checker, even if it happens to be exact on the sample set.
-pub struct AffineFamily<F> {
+pub struct AffineFamily<F, G> {
     pub key: CandidateKey,
     pub width: WordWidth,
     pub algebra: Algebra,
+    pub region: G,
     pub evaluate: F,
 }
 
-impl<F: Fn(u128) -> u128> HypothesisFamily for AffineFamily<F> {
+impl<F: Fn(u128) -> u128, G: Fn(u128) -> bool> HypothesisFamily for AffineFamily<F, G> {
     fn compatible(&self, transition: &TransitionCandidate) -> Compatibility {
         let effects = &transition.effects;
         if !transition.cuts.complete || transition.irreducible || transition.region.irreducible {
@@ -244,7 +246,10 @@ impl<F: Fn(u128) -> u128> HypothesisFamily for AffineFamily<F> {
                 }
             }
         }
-        let fit = AffineFit::fit(self.algebra, self.width, &self.evaluate);
+        let Some(fit) = AffineFit::fit(self.algebra, self.width, &self.region, &self.evaluate)
+        else {
+            return ProposalBatch(Err(ProposalError::OutsideRegion));
+        };
         ProposalBatch(Ok(vec![Proposal {
             key: self.key,
             target,
@@ -278,7 +283,9 @@ impl<F: Fn(u128) -> u128> HypothesisFamily for AffineFamily<F> {
                     truncated: true,
                 };
             }
-            probes.push(probe);
+            if probe.points().into_iter().all(&self.region) {
+                probes.push(probe);
+            }
         }
         ProbeBatch {
             probes,
