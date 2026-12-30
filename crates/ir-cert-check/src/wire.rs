@@ -491,17 +491,21 @@ impl<'a> Reader<'a> {
                 Conjuncts(self.list(1, budget.limits.max_proofs, budget, Self::proof)?)
             }
             32 if symbolic => {
-                Substitute(self.list(3, budget.limits.max_expressions, budget, |r| {
-                    Ok((
-                        r.expr()?,
-                        r.expr()?,
-                        match r.byte()? {
-                            0 => None,
-                            1 => Some(r.proof()?),
-                            _ => return Err(at.malformed("invalid substitution kind")),
-                        },
-                    ))
-                })?)
+                let pairs = self.list(3, budget.limits.max_expressions, budget, |r| {
+                    let x = r.expr()?;
+                    let y = r.expr()?;
+                    let kind = r.at();
+                    let proof = match r.byte()? {
+                        0 => None,
+                        1 => Some(r.proof()?),
+                        _ => return Err(kind.malformed("invalid substitution kind")),
+                    };
+                    Ok((x, y, proof))
+                })?;
+                if pairs.is_empty() {
+                    return Err(at.malformed("empty substitution"));
+                }
+                Substitute(pairs)
             }
             33 if symbolic => ByRefutation(self.proof()?),
             34 if symbolic => Discharge(self.proof()?),

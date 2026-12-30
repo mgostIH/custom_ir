@@ -61,6 +61,7 @@ impl Dag {
             };
             if (priority(x) == 3 || priority(y) == 0)
                 && !matches!(self.node(x).sort, Sort::Array { .. })
+                && !self.mentions(y, x, &map)
             {
                 map.entry(x).or_insert(y);
             }
@@ -82,7 +83,8 @@ impl Dag {
         let image_neg = self.prop(Op::Not, &[image]);
         *frame.last_mut().expect("negative") = image_neg;
         let to = self.and(&frame);
-        let proof = if self.node(image).op == Op::Bool(true) || facts.contains(&image) {
+        let proof = if self.node(image).op == Op::Bool(true) || self.leaves(facts).contains(&image)
+        {
             self.proof(J::Refutation { formula: to }, Rule::Conjuncts(vec![]))
         } else if self.node(image).op == Op::And {
             let Evidence::Core(p) = self.establish(image, facts)? else {
@@ -319,8 +321,12 @@ impl Dag {
         let Some(&(expected, ref operands)) = self.stores.front() else {
             return Ok(());
         };
-        if let &[operand] = operands.as_slice() {
-            self.normalize(operand)?;
+        if self.node(value).sort != self.node(expected).sort {
+            return Err(Error::InvalidTerm);
+        }
+        // sum() consults this exact head while normalizing each operand.
+        for j in 0..operands.len() {
+            self.normalize(self.stores[0].1[j])?;
         }
         let (x, prior) = self.normalize(value)?;
         let (y, _) = self.normalize(expected)?;
@@ -336,7 +342,7 @@ impl Dag {
         let reach: HashSet<_> = self.reach(&[bad]).into_iter().collect();
         let mut map = BTreeMap::new();
         for a in operands {
-            let (a, _) = self.normalize(a)?;
+            let (a, _) = self.folded[&a];
             // A packed operand may also occur as individual input bytes
             // (e.g. the high sign bit). Keep that wiring visible.
             if reach.contains(&a)

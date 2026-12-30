@@ -12,6 +12,8 @@ fn width(e: &Expr) -> u16 {
 /// low bits of a wide sum do not depend on discarded high bits or carry out.
 /// Expansion is bounded independently of DAG sharing. An unhandled operator
 /// stays opaque, and is compared by exact original node identity.
+/// Requires a well-sorted, child-first DAG. Returns `None` for non-words,
+/// widths above 64 or expansion beyond 256 visits.
 pub fn sum(nodes: &[Expr], root: ExprId) -> Option<(Vec<ExprId>, u64)> {
     let w = width(nodes.get(root.0 as usize)?);
     if !(1..=64).contains(&w) {
@@ -66,6 +68,8 @@ pub fn sum(nodes: &[Expr], root: ExprId) -> Option<(Vec<ExprId>, u64)> {
 /// Project a subword to its contiguous input runs, from least significant
 /// to most significant. A fixed logical shift is wiring, including the zero
 /// padding. Adjacent runs of one source are coalesced, not equated by value.
+/// Requires a well-sorted, child-first DAG. Returns `None` if the projection
+/// exceeds 4096 visits or traverses a word wider than 1024 bits.
 pub fn wiring(nodes: &[Expr], root: ExprId) -> Option<Vec<(Option<ExprId>, u16, u16)>> {
     let w = width(nodes.get(root.0 as usize)?);
     if w == 0 || w > 1024 {
@@ -106,10 +110,12 @@ pub fn wiring(nodes: &[Expr], root: ExprId) -> Option<Vec<(Option<ExprId>, u16, 
                 && let [a, b] = e.args.as_slice()
                 && let Op::Bits(k) = &nodes.get(b.0 as usize)?.op
             {
-                let mut n = 0u16;
-                for &v in k.little_endian().iter().rev() {
-                    n = n.saturating_mul(256).saturating_add(v.into());
-                }
+                let bytes = k.little_endian();
+                let n = if bytes.iter().skip(2).any(|&v| v != 0) {
+                    u16::MAX
+                } else {
+                    u16::from_le_bytes([bytes[0], bytes.get(1).copied().unwrap_or(0)])
+                };
                 let (pad, offset) = if e.op == Op::Shl {
                     (n.saturating_sub(low).min(len), low.saturating_sub(n))
                 } else {

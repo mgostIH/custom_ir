@@ -85,6 +85,12 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
     }
     for (d, bound) in proof_declarations.iter().zip(introduced) {
         match d.ownership {
+            // Phase parameters and quantified cut indices are not public
+            // inputs. The wire bounds every statement reference before the
+            // suffix is read. These mutable binders can occur only under
+            // the induction checker's slot, lexical scope and image checks,
+            // never as context introductions or immutable assumptions.
+            Ownership::Mutable if !bound && !derivations.is_empty() => (),
             Ownership::Auxiliary if !bound => (),
             Ownership::Local | Ownership::Witness if bound => (),
             Ownership::ImmutableFormal

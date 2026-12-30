@@ -15,9 +15,19 @@ pub(super) struct Subject<'a> {
 }
 impl<'a> Subject<'a> {
     pub fn new(statement: &'a Statement, id: usize) -> Result<Self> {
-        let body = &statement.problem.subjects[id];
-        let contract = &statement.contracts[id];
-        let slices = &statement.machines[id]
+        let body = statement
+            .problem
+            .subjects
+            .get(id)
+            .ok_or(Error::InvalidTransition)?;
+        let contract = statement
+            .contracts
+            .get(id)
+            .ok_or(Error::InvalidTransition)?;
+        let slices = &statement
+            .machines
+            .get(id)
+            .ok_or(Error::InvalidTransition)?
             .ram
             .as_ref()
             .ok_or(Error::InvalidTerm)?
@@ -181,8 +191,8 @@ impl Dag {
             | O::ReadReg(_)
             | O::WriteReg(_)
             | O::Load(_)
-            | O::Store(_)
-            | O::Trap(_) => return self.expand(|b| b.scalar(op, args)).map(|r| r.0),
+            | O::Store(_) => return self.expand(|b| b.scalar(op, args)).map(|r| r.0),
+            O::Trap(_) => return Err(Error::InvalidTransition),
         };
         // Closed pure operations can use the checker's literal-result rule.
         // This is especially important for loop control on fixed layouts.
@@ -225,7 +235,7 @@ impl Dag {
                 }
                 O::Load(a) | O::Store(a) => {
                     if matches!(ins.op, O::Store(_)) {
-                        self.store_lemma(args[1])?;
+                        self.store_lemma(*args.get(1).ok_or(Error::InvalidTransition)?)?;
                     }
                     let mut coverage = m::Coverage::Single;
                     let (mut values, safe) =
@@ -265,6 +275,9 @@ impl Dag {
                         values
                     }
                 }
+                // A trap has no result. Its arm must have been excluded
+                // by a checked guard before reaching this block.
+                O::Trap(_) => return Err(Error::InvalidTransition),
                 op @ (O::Constant(_)
                 | O::Word(_)
                 | O::Extract(_)
@@ -279,8 +292,7 @@ impl Dag {
                 | O::SubBorrow
                 | O::ByteSelect
                 | O::LaneMap { .. }
-                | O::ReadInput { .. }
-                | O::Trap(_)) => self.scalar(
+                | O::ReadInput { .. }) => self.scalar(
                     op,
                     &args,
                     ins.results.first().ok_or(Error::InvalidTransition)?.width,

@@ -98,7 +98,11 @@ impl JudgmentChecker<'_> {
                 | Op::ZeroExtend(_)
                 | Op::Shl
                 | Op::Lshr
-        ) {
+        ) && !(matches!(output.op, Bits(_))
+            && matches!(arg(0)?.op, Bits(_))
+            && matches!(arg(a.len() - 1)?.op, Bits(_)))
+        {
+            // Literal computations fall through to scalar::compute below.
             // The public normal forms have hard traversal limits even for
             // exponentially shared trees. Charge the worst case up front.
             b.charge(8192, at)?;
@@ -108,7 +112,9 @@ impl JudgmentChecker<'_> {
             {
                 return Ok(true);
             }
-            b.charge(1 << 20, at)?;
+            // Two 4096-step traversals, at most 128 literal bytes per
+            // step, plus the stacks, splitting and run coalescing.
+            b.charge(2 << 20, at)?;
             b.account_bytes(256 << 10, at)?;
             if let Some(parts) = word::wiring(self.dag.nodes, x)
                 && word::wiring(self.dag.nodes, y).as_ref() == Some(&parts)

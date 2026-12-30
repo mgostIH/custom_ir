@@ -166,6 +166,25 @@ impl Dag {
             expansion.safe.map(|x| lookup(x, &images)),
         ))
     }
+    /// Include tentative substitutions so an indirect cycle cannot
+    /// repeatedly grow a specialized goal on the next descent.
+    pub(super) fn mentions(&self, root: X, target: X, bindings: &BTreeMap<X, X>) -> bool {
+        if root < target && bindings.is_empty() {
+            return false;
+        }
+        let mut todo = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(t) = todo.pop() {
+            if t == target {
+                return true;
+            }
+            if seen.insert(t) {
+                todo.extend(&self.node(t).args);
+                todo.extend(bindings.get(&t));
+            }
+        }
+        false
+    }
     pub(super) fn reach(&self, roots: &[X]) -> Vec<X> {
         let mut seen = HashSet::new();
         let mut todo = roots.to_vec();

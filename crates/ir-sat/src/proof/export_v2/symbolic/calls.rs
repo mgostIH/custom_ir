@@ -5,10 +5,10 @@ use k::call::{Application, Invocation, ReturnProof, StackProof, Summary};
 use logic::Seq;
 use segment::{Subject, operand};
 
-fn reg(p: &i::Procedure, r: u16) -> usize {
+fn reg(p: &i::Procedure, r: u16) -> Result<usize> {
     p.registers
         .binary_search(&r)
-        .expect("validated register bank")
+        .map_err(|_| Error::AbiMismatch)
 }
 impl Dag {
     fn stack(
@@ -20,7 +20,7 @@ impl Dag {
         seq: &Seq,
     ) -> Result<(X, StackProof)> {
         let abi = proc.original.abi.as_ref().ok_or(Error::AbiMismatch)?;
-        let sp = env.regs[reg(proc, abi.stack)];
+        let sp = env.regs[reg(proc, abi.stack)?];
         let (values, valid) = self.expand(|b| b.stack(abi, sp, env.memory[0], slices, resume))?;
         let valid = self.fact(valid.ok_or(Error::InvalidTerm)?, &seq.facts)?;
         Ok((
@@ -44,7 +44,7 @@ impl Dag {
             let (sp, stack) = self.stack(p, &p.entry, sub.slices, None, seq)?;
             let abi = p.original.abi.as_ref().ok_or(Error::AbiMismatch)?;
             let pre = [sp, p.entry.memory[0]];
-            let post = [env.regs[reg(p, abi.stack)], env.memory[0]];
+            let post = [env.regs[reg(p, abi.stack)?], env.memory[0]];
             let target = operand(env, *target)?;
             let safe = self
                 .expand(|b| b.restoration(pre, post, target, p.original.image.is_some()))?
@@ -55,7 +55,7 @@ impl Dag {
                 .map_err(|e| invalid(("restoration", e)))?;
             let mut preserved = vec![];
             for &r in &abi.preserved {
-                let j = reg(p, r);
+                let j = reg(p, r)?;
                 preserved.push(self.equal(env.regs[j], p.entry.regs[j], &seq.facts)?);
             }
             proof.returned = Some(ReturnProof {
@@ -95,7 +95,9 @@ impl Dag {
         phase: u32,
         seq: &mut Seq,
     ) -> Result<(Invocation, Application)> {
-        let callee = site.dependencies[0];
+        let &[callee] = site.dependencies.as_slice() else {
+            return Err(Error::InvalidTransition);
+        };
         let child = Subject::new(sub.statement, callee as usize)?;
         let (p, c) = (sub.body, child.body);
         let rel = child
@@ -104,7 +106,11 @@ impl Dag {
             .as_ref()
             .ok_or(Error::InvalidTransition)?;
         let abi = p.original.abi.as_ref().ok_or(Error::AbiMismatch)?;
-        let actuals = abi.arguments.iter().map(|&r| env.regs[reg(p, r)]).collect();
+        let actuals = abi
+            .arguments
+            .iter()
+            .map(|&r| Ok(env.regs[reg(p, r)?]))
+            .collect::<Result<_>>()?;
         let imports: Vec<_> = site
             .imports
             .iter()
@@ -160,7 +166,7 @@ impl Dag {
         };
         let ensures = self.subst(rel.ensures.scalar, &map);
         let resume = self.word(64, site.resume);
-        let after = [post.registers[reg(p, abi.stack)], post.memory[0]];
+        let after = [post.registers[reg(p, abi.stack)?], post.memory[0]];
         let restored = self
             .expand(|b| {
                 b.restoration(
@@ -174,7 +180,7 @@ impl Dag {
             .ok_or(Error::InvalidTerm)?;
         let mut preserved = vec![];
         for &r in &abi.preserved {
-            let j = reg(p, r);
+            let j = reg(p, r)?;
             let eq = self.prop(Op::Eq, &[post.registers[j], env.regs[j]]);
             preserved.push(eq);
             seq.facts.push(eq);

@@ -876,24 +876,42 @@ fn raw_cover_is_a_bijection_and_weak_sat_requires_the_original_query() -> Test {
     // witness proves a closed instantiation, not the quantified root.
     {
         use export_v2::symbolic::{self, RawPacket};
-        let packets = symbolic::obligations(
+        let mut packets = symbolic::obligations(
             &plan,
             &cover(&[prefix, full]),
             &evidence,
             symbolic::LratProfile::RupRat,
         )?;
         let [
-            RawPacket::Witness(q, WitnessKind::Entry, entry),
+            RawPacket::Witness {
+                query: q,
+                kind: WitnessKind::Entry,
+                assignment,
+                packet: entry,
+            },
             RawPacket::Refutation(r, main),
         ] = packets.as_slice()
         else {
             panic!("missing independent cover")
         };
         assert_eq!((*q, *r), (witness, root));
+        assert!(
+            matches!(assignment.as_slice(),[(d,symbolic::WitnessValue::Bool(true))] if d.expr()==x)
+        );
+        packets[0].check_instance(&plan, symbolic::LratProfile::RupRat)?;
         let checker = symbolic::Standalone::build()?;
         checker.mathematical(entry)?;
         checker.mathematical(main)?;
         assert!(checker.lifted(main).is_err());
+        let RawPacket::Witness { assignment, .. } = &mut packets[0] else {
+            unreachable!()
+        };
+        assignment[0].1 = symbolic::WitnessValue::Bool(false);
+        assert!(
+            packets[0]
+                .check_instance(&plan, symbolic::LratProfile::RupRat)
+                .is_err()
+        );
     }
     let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let record = events.clone();

@@ -10,6 +10,12 @@ use ir_cert_check::{
 use std::io::{self, Read};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let expected_grade = match (args.next().as_deref().and_then(|s| s.to_str()), args.next()) {
+        (Some("lifted"), None) => (Grade::LiftedIr, Some(Progress::Ranked)),
+        (Some("math"), None) => (Grade::Mathematical, None),
+        _ => return Err("expected lifted or math".into()),
+    };
     // Large procedures replay many separate VCs. Counters aggregate scratch
     // allocation and original clauses across all of them, including freed VCs.
     let limits = CheckerLimits {
@@ -31,18 +37,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if len > limits.max_certificate_bytes {
         return Err("oversize expected problem".into());
     }
-    let mut expected = vec![0; len];
+    let mut expected = Vec::new();
+    expected.try_reserve_exact(len)?;
+    expected.resize(len, 0);
     input.read_exact(&mut expected)?;
     let mut packet = Vec::new();
     input
         .take(limits.max_certificate_bytes as u64 + 1)
         .read_to_end(&mut packet)?;
     let checked = verify(&expected, &packet, limits)?;
-    let expected_grade = match std::env::args().nth(1).as_deref() {
-        Some("lifted") => (Grade::LiftedIr, Some(Progress::Ranked)),
-        Some("math") => (Grade::Mathematical, None),
-        _ => return Err("expected lifted or math".into()),
-    };
     if (checked.grade(), checked.progress()) != expected_grade {
         return Err("wrong statement grade or progress".into());
     }

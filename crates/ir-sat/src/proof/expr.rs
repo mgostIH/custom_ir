@@ -691,15 +691,21 @@ impl CheckedSubstitution {
             } else if let Some(&replacement) = self.pairs.get(&id) {
                 replacement
             } else if let RawKind::Apply(op) = node.kind {
-                let mut args = [id; 3];
-                let args = &mut args[..node.args().len()];
+                let mut short = [id; 3];
+                let mut frame;
+                let args = if let Some(args) = short.get_mut(..node.args().len()) {
+                    args
+                } else {
+                    frame = vec![id; node.args().len()];
+                    &mut frame[..]
+                };
                 for (a, child) in args.iter_mut().zip(node.args()) {
                     *a = result[child.index as usize].expect("topological child");
                 }
                 if args == node.args() {
                     id
                 } else {
-                    raw.apply(op, args)?
+                    raw.frame(op, args)?
                 }
             } else {
                 id
@@ -711,6 +717,18 @@ impl CheckedSubstitution {
             .map(|id| result[id.index as usize].expect("root"))
             .collect())
     }
+}
+
+#[test]
+fn substitute_preserves_repeated_variadic_frame_positions() -> Result<(), Error> {
+    let mut raw = RawExprArena::new();
+    let x = raw.declare("x", RawSort::Bool);
+    let no = raw.boolean(false);
+    let yes = raw.boolean(true);
+    let frame = raw.frame(RawOp::And, &[x.expr(), yes, x.expr(), yes])?;
+    let image = CheckedSubstitution::new(&raw, &[(x, no)])?.apply(&mut raw, &[frame])?;
+    assert_eq!(raw.node(image[0])?.args(), &[no, yes, no, yes]);
+    Ok(())
 }
 
 #[test]

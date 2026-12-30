@@ -581,7 +581,13 @@ impl Bridge {
             max_output_bytes: 128 << 20,
             max_emitted_hints: 1 << 25,
             max_literal_visits: (1usize << 30).saturating_mul(8),
-            max_propagation_steps: 1 << 27,
+            // The compact propagator counts every watch visit, including
+            // satisfied watches, not just emitted implication reasons.
+            // Keep a separate finite cap at half the literal allowance.
+            max_propagation_steps: match self.statement.profile {
+                LratProfile::RupOnly => (1usize << 30).saturating_mul(4),
+                LratProfile::RupRat => 1 << 27,
+            },
             ..ElaborationLimits::default()
         };
         let mut refinements = HashSet::new();

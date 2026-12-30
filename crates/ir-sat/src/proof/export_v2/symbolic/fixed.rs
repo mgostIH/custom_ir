@@ -32,7 +32,43 @@ pub struct FixedImage {
     /// guard under which reaching the probe is mandatory.
     pub probes: Vec<(u32, RegId, Term, Term)>,
 }
+fn width(s: &Terms, t: Term) -> Result<u16> {
+    match dag::sort(s.sort(t))? {
+        Sort::Bv(w) => Ok(w.get()),
+        Sort::Bool | Sort::Array { .. } => Err(Error::InvalidTerm),
+    }
+}
 impl Dag {
+    fn low_word(&mut self, word: X, width: u16) -> Result<X> {
+        if width > self.width(word) {
+            return Err(Error::InvalidTerm);
+        }
+        Ok(self.app(
+            bv(width),
+            Op::Extract {
+                low: 0,
+                high: width - 1,
+            },
+            &[word],
+        ))
+    }
+    fn raw_memory(
+        &mut self,
+        ram: X,
+        raw: &RawMemory,
+        roots: &[p::ExprId],
+        vars: &mut HashMap<p::ExprId, X>,
+    ) -> Result<()> {
+        let arena = &raw.expressions;
+        let needed = arena.topological(roots)?;
+        for &(d, at) in &raw.inputs {
+            let id = d.expr();
+            if !vars.contains_key(&id) && needed.binary_search(&id).is_ok() {
+                vars.insert(id, self.load(ram, at, arena.sort(id)?.width()?)?);
+            }
+        }
+        self.import_raw(arena, roots, vars, None)
+    }
     fn load(&mut self, ram: X, at: u64, width: u16) -> Result<X> {
         if !width.is_multiple_of(8) {
             return Err(Error::InvalidTerm);
@@ -64,6 +100,13 @@ pub fn fixed(
     let mut dag = Dag::new(mode);
     let original = dag.original(program, file, BTreeMap::new())?;
     let machine = program.machine_body().ok_or(Error::AbiMismatch)?;
+    if request
+        .registers
+        .keys()
+        .any(|r| !machine.registers.contains_key(r))
+    {
+        return Err(Error::AbiMismatch);
+    }
     let mut entry = i::Environment::default();
     let mut registers = vec![];
     let mut output_regs = vec![];
@@ -85,13 +128,21 @@ pub fn fixed(
     let ram = dag.var(ram_type, Ownership::ImmutableFormal, "ram");
     entry.memory.push(ram);
     let mut map = HashMap::new();
+    let roots: Vec<_> = request
+        .domain
+        .into_iter()
+        .chain(request.outputs.iter().map(|x| x.1))
+        .chain(request.results.iter().map(|x| x.1))
+        .chain(request.probes.iter().flat_map(|x| [x.2, x.3]))
+        .collect();
+    let needed: HashSet<_> = s.topological(&roots).into_iter().collect();
+    let mut seen = HashSet::new();
     for &(addr, t) in &request.inputs {
-        if !s.is_var(t)
-            || map
-                .insert(t, dag.load(ram, addr, s.width(t) as u16)?)
-                .is_some()
-        {
+        if !s.is_var(t) || !seen.insert(t) {
             return Err(Error::InvalidTerm);
+        }
+        if needed.contains(&t) {
+            map.insert(t, dag.load(ram, addr, width(s, t)?)?);
         }
     }
     let mut assumptions = vec![];
@@ -118,43 +169,33 @@ pub fn fixed(
     let post = dag.mutable(ram_type);
     let mut claims = vec![];
     for &(addr, t) in &request.outputs {
-        let x = dag.load(post, addr, s.width(t) as u16)?;
+        let x = dag.load(post, addr, width(s, t)?)?;
         let y = dag.template(s, t, &map)?;
         claims.push(dag.prop(Op::Eq, &[x, y]));
     }
+    let mut vars = HashMap::new();
     if let Some(raw) = &request.raw {
-        let arena = &raw.expressions;
-        let mut vars = HashMap::new();
-        for &(d, at) in &raw.inputs {
-            let ty = arena.sort(d.expr())?;
-            if !matches!(arena.node(d.expr())?.kind, p::RawKind::Declaration(_))
-                || vars
-                    .insert(d.expr(), dag.load(ram, at, ty.width()?)?)
-                    .is_some()
+        let mut seen = HashSet::new();
+        for &(d, _) in &raw.inputs {
+            if !matches!(
+                raw.expressions.node(d.expr())?.kind,
+                RawKind::Declaration(_)
+            ) || !seen.insert(d)
             {
                 return Err(Error::InvalidTerm);
             }
         }
-        let mut roots: Vec<_> = raw.outputs.iter().map(|p| p.1).collect();
-        for (x, args) in &raw.stores {
-            roots.push(*x);
-            roots.extend(args);
-        }
-        dag.import_raw(arena, &roots, &mut vars, None)?;
+        let roots: Vec<_> = raw.outputs.iter().map(|p| p.1).collect();
+        dag.raw_memory(ram, raw, &roots, &mut vars)?;
         for &(at, t) in &raw.outputs {
-            let x = dag.load(post, at, arena.sort(t)?.width()?)?;
-            claims.push(dag.prop(Op::Eq, &[x, vars[&t]]))
-        }
-        for (x, args) in &raw.stores {
-            dag.stores
-                .push_back((vars[x], args.iter().map(|a| vars[a]).collect()));
+            let x = dag.load(post, at, raw.expressions.sort(t)?.width()?)?;
+            claims.push(dag.prop(Op::Eq, &[x, vars[&t]]));
         }
     }
     for &(r, t) in &request.results {
         let j = registers.binary_search(&r.0).map_err(invalid)?;
         let reg = dag.vars[output_regs[j].0 as usize];
-        let high = s.width(t) as u16 - 1;
-        let x = dag.app(bv(high + 1), Op::Extract { low: 0, high }, &[reg]);
+        let x = dag.low_word(reg, width(s, t)?)?;
         let y = dag.template(s, t, &map)?;
         claims.push(dag.prop(Op::Eq, &[x, y]));
     }
@@ -164,15 +205,7 @@ pub fn fixed(
     for &(block, r, expected, guard) in &request.probes {
         let j = registers.binary_search(&r.0).map_err(invalid)?;
         let reg = dag.mutable(dag.node(entry.regs[j]).sort);
-        let w = s.width(expected) as u16;
-        let actual = dag.app(
-            bv(w),
-            Op::Extract {
-                low: 0,
-                high: w - 1,
-            },
-            &[reg],
-        );
+        let actual = dag.low_word(reg, width(s, expected)?)?;
         let expected = dag.template(s, expected, &map)?;
         let equal = dag.prop(Op::Eq, &[actual, expected]);
         let guard = dag.template(s, guard, &map)?;
@@ -188,7 +221,11 @@ pub fn fixed(
         claims.push(dag.prop(Op::Implies, &[guard, reached]));
         claims.push(dag.prop(Op::Eq, &[ok, one]));
         let n = if matches!(
-            original.blocks[block as usize].term,
+            original
+                .blocks
+                .get(block as usize)
+                .ok_or(Error::InvalidTransition)?
+                .term,
             m::Terminator::Branch { .. }
         ) {
             2
@@ -269,6 +306,27 @@ pub fn fixed(
         vec![machine],
         vec![contract],
     )?;
+    if let Some(raw) = &request.raw
+        && !raw.stores.is_empty()
+    {
+        let mut roots = vec![];
+        for (x, args) in &raw.stores {
+            roots.push(*x);
+            roots.extend(args);
+        }
+        dag.raw_memory(ram, raw, &roots, &mut vars)?;
+        for (x, args) in &raw.stores {
+            dag.stores
+                .push_back((vars[x], args.iter().map(|a| vars[a]).collect()));
+        }
+    }
+    if !request.stores.is_empty() {
+        for &(addr, t) in &request.inputs {
+            if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(t) {
+                slot.insert(dag.load(ram, addr, width(s, t)?)?);
+            }
+        }
+    }
     for (term, inputs) in &request.stores {
         let expected = dag.template(s, *term, &map)?;
         let operands = inputs

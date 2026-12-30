@@ -101,13 +101,36 @@ impl Dag {
         Ok(id)
     }
     pub(super) fn affine(&mut self, lhs: X, rhs: X) -> Option<ProofId> {
-        let mut budget = CheckerBudget::new(CheckerLimits {
-            max_work: (1usize << 30).saturating_mul(8),
-            max_allocated_bytes: 2 << 30,
-            ..CheckerLimits::default()
-        });
-        let dag = k::TypedDag::check(&self.decl, &self.nodes, &mut budget).ok()?;
-        let affine = k::gf2::propose_equality(&dag, lhs, rhs, &mut budget).ok()?;
+        // Both type checking and GF(2) scratch are indexed by the DAG.
+        // Project to this pair, then return every bit to its original ID.
+        let back = self.reach(&[lhs, rhs]);
+        let mut ids = HashMap::with_capacity(back.len());
+        let mut nodes = Vec::with_capacity(back.len());
+        let mut declarations = vec![];
+        for &x in &back {
+            let mut node = self.node(x).clone();
+            for a in &mut node.args {
+                *a = ids[a];
+            }
+            if let Op::Var(d) = node.op {
+                node.op = Op::Var(D(declarations.len() as u32));
+                declarations.push(self.decl[d.0 as usize].clone());
+            }
+            ids.insert(x, X(nodes.len() as u32));
+            nodes.push(node);
+        }
+        let dag = k::TypedDag::check(&declarations, &nodes, &mut self.affine_budget).ok()?;
+        let mut affine =
+            k::gf2::propose_equality(&dag, ids[&lhs], ids[&rhs], &mut self.affine_budget).ok()?;
+        affine.left = lhs;
+        affine.right = rhs;
+        for bit in affine
+            .demanded_roots
+            .iter_mut()
+            .chain(&mut affine.shared_atoms)
+        {
+            bit.expr = back[bit.expr.0 as usize];
+        }
         Some(self.proof(
             J::TermEq {
                 ctx: ROOT,
@@ -260,20 +283,53 @@ impl Dag {
         } else {
             cone.clear()
         }
+        // A read across a call needs the guard's slice bases and lengths
+        // as well as both RAMs and the index. Keep the guard cone before
+        // trying unrelated register and layout facts from the same lane.
+        let mut guarded = Vec::new();
         if !lane.is_empty() {
+            let mut support = HashSet::new();
+            for &i in &lane {
+                let f = self.node(facts[i as usize]);
+                if f.op == Op::Implies {
+                    let body = self.node(f.args[1]);
+                    if body.op == Op::Eq
+                        && (body.args == *reads || body.args == [reads[1], reads[0]])
+                    {
+                        support.extend(self.reach(&[facts[i as usize]]));
+                    }
+                }
+            }
+            if !support.is_empty() {
+                guarded.extend(lane.iter().copied().filter(|&i| {
+                    self.reach(&[facts[i as usize]])
+                        .iter()
+                        .all(|v| !matches!(self.node(*v).op, Op::Var(_)) || support.contains(v))
+                }));
+                if guarded.len() < lane.len() {
+                    guarded.push(facts.len() as u32);
+                } else {
+                    guarded.clear();
+                }
+            }
             lane.push(facts.len() as u32);
         }
-        for attempt in 0..4 {
+        let mut failed = vec![];
+        for attempt in 0..5 {
             let selected = match attempt {
                 0 => std::mem::take(&mut cone),
-                3 => std::mem::take(&mut selected),
-                2 => std::mem::take(&mut lane),
+                4 => std::mem::take(&mut selected),
+                3 => std::mem::take(&mut lane),
+                2 => std::mem::take(&mut guarded),
                 1 if facts.len() >= 24
                     && live
                         .iter()
                         .any(|&v| matches!(self.node(v).sort, Sort::Array { .. })) =>
                 {
-                    self.trim(from, &frame)?
+                    let Ok(slice) = self.trim(from, &frame) else {
+                        continue;
+                    };
+                    slice
                 }
                 _ => continue,
             };
@@ -282,20 +338,34 @@ impl Dag {
             }
             let kept: Vec<_> = selected.iter().map(|&i| frame[i as usize]).collect();
             let to = self.and(&kept);
-            if let Ok(proof) = self.refute(to) {
-                let weaken = self.proof(
-                    J::SatPreserving { from, to },
-                    Rule::WeakenConjuncts(selected),
-                );
-                return Ok(Evidence::Core(self.proof(
-                    J::Refutation { formula: from },
-                    Rule::Refute(weaken, proof),
-                )));
-            }
+            let proof = match self.refute(to) {
+                Ok(p) => p,
+                Err(e) => {
+                    failed.push((attempt, selected.len(), e));
+                    continue;
+                }
+            };
+            let weaken = self.proof(
+                J::SatPreserving { from, to },
+                Rule::WeakenConjuncts(selected),
+            );
+            return Ok(Evidence::Core(self.proof(
+                J::Refutation { formula: from },
+                Rule::Refute(weaken, proof),
+            )));
         }
-        self.refute(from)
-            .map(Evidence::Core)
-            .map_err(|e| invalid(("goal", goal, self.node(goal), e)))
+        self.refute(from).map(Evidence::Core).map_err(|e| {
+            invalid((
+                "goal",
+                goal,
+                self.node(goal),
+                "slices",
+                failed,
+                "full",
+                frame.len(),
+                e,
+            ))
+        })
     }
 }
 
@@ -310,7 +380,7 @@ pub fn equation(
 ) -> Result<Packet> {
     let mut dag = Dag::new(mode);
     let mut map = HashMap::new();
-    let roots: Vec<_> = raw.nodes().map(|(x, _)| x).collect();
+    let roots = raw.topological(&[left, right])?;
     dag.import_raw(raw, &roots, &mut map, Some(Ownership::ImmutableFormal))?;
     let lhs = *map.get(&left).ok_or(Error::InvalidTerm)?;
     let rhs = *map.get(&right).ok_or(Error::InvalidTerm)?;
@@ -335,7 +405,70 @@ pub fn equation(
 #[derive(Debug)]
 pub enum RawPacket {
     Refutation(p::QueryId, Packet),
-    Witness(p::QueryId, p::WitnessKind, Packet),
+    /// Proves `query[assignment] == true`, not an open or universally
+    /// quantified equation. Bind to the original plan with `check_instance`
+    /// and replay the mathematical packet as separate checks.
+    Witness {
+        query: p::QueryId,
+        kind: p::WitnessKind,
+        assignment: Vec<(p::DeclId, WitnessValue)>,
+        packet: Packet,
+    },
+}
+impl RawPacket {
+    /// Rebuild the exact concrete LHS from the caller's original roots.
+    /// No solver or proof bytes participate in this comparison.
+    pub fn check_instance(&self, plan: &p::RawObligationPlan, mode: LratProfile) -> Result<()> {
+        let Self::Witness {
+            query,
+            kind,
+            assignment,
+            packet,
+        } = self
+        else {
+            return Err(Error::InvalidContext);
+        };
+        let mut dag = Dag::new(mode);
+        let lhs = dag.instance(plan, *query, *kind, assignment)?;
+        let yes = dag.bool(true);
+        if dag.mathematical(lhs, yes)?.expected != packet.expected {
+            return Err(Error::InvalidContext);
+        }
+        Ok(())
+    }
+}
+impl Dag {
+    fn instance(
+        &mut self,
+        plan: &p::RawObligationPlan,
+        query: p::QueryId,
+        kind: p::WitnessKind,
+        assignment: &[(p::DeclId, WitnessValue)],
+    ) -> Result<X> {
+        let q = &plan.get_query(query)?.plan;
+        if !matches!(q.purpose(),p::QueryPurpose::Witness{kind:k,..} if *k==kind) {
+            return Err(Error::InvalidContext);
+        }
+        let raw = plan.arena().expressions();
+        let needed = raw.topological(q.roots())?;
+        let mut map = HashMap::new();
+        for (decl, v) in assignment {
+            let id = decl.expr();
+            if needed.binary_search(&id).is_err()
+                || !matches!(raw.node(id)?.kind, RawKind::Declaration(_))
+                || map.contains_key(&id)
+            {
+                return Err(Error::InvalidContext);
+            }
+            map.insert(
+                id,
+                self.concrete(dag::sort(raw.sort(id)?.solver_sort())?, v)?,
+            );
+        }
+        // Unbound declarations fail import: the valuation must be total.
+        self.import_raw(raw, q.roots(), &mut map, None)?;
+        Ok(self.and(&q.roots().iter().map(|x| map[x]).collect::<Vec<_>>()))
+    }
 }
 
 /// Rebuild the winning partition, not a heuristic's failed proposal. Each
@@ -378,18 +511,28 @@ pub fn obligations(
                 return Err(Error::InvalidContext);
             }
             let query = dag.and(&root.plan.roots().iter().map(|x| map[x]).collect::<Vec<_>>());
-            let assigned = dag.assignment(query)?;
-            let closed = dag.subst(query, &assigned);
+            let mut model: HashMap<_, _> = dag.model(query)?.into_iter().collect();
+            let mut assignment = vec![];
+            for d in plan.arena().declarations() {
+                if let Some(&x) = map.get(&d.id.expr())
+                    && let Some(v) = model.remove(&dag.id(x))
+                {
+                    assignment.push((d.id, v));
+                }
+            }
+            let mut dag = Dag::new(mode);
+            let closed = dag.instance(plan, root.id, *kind, &assignment)?;
             let yes = dag.bool(true);
             let statement = dag.mathematical(closed, yes)?;
             let eq = dag.prop(Op::Eq, &[closed, yes]);
             let neg = dag.prop(Op::Not, &[eq]);
             let proof = dag.refute(neg)?;
-            result.push(RawPacket::Witness(
-                root.id,
-                *kind,
-                dag.package(statement, vec![], vec![], Some(proof))?,
-            ));
+            result.push(RawPacket::Witness {
+                query: root.id,
+                kind: *kind,
+                assignment,
+                packet: dag.package(statement, vec![], vec![], Some(proof))?,
+            });
             continue;
         }
         let domain = dag.and(&root.plan.fixed().iter().map(|x| map[x]).collect::<Vec<_>>());

@@ -63,18 +63,24 @@ impl Standalone {
         let mut child = Command::new(self.dir.join("check"))
             .arg(grade)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
         let mut input = child
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("missing checker pipe"))?;
-        let sent = input
-            .write_all(&(packet.expected.len() as u64).to_le_bytes())
-            .and_then(|_| input.write_all(&packet.expected))
-            .and_then(|_| input.write_all(&packet.certificate));
-        drop(input);
-        let result = child.wait_with_output()?;
+        let (result, sent) = std::thread::scope(|scope| {
+            let sender = scope.spawn(move || -> io::Result<()> {
+                input.write_all(&(packet.expected.len() as u64).to_le_bytes())?;
+                input.write_all(&packet.expected)?;
+                input.write_all(&packet.certificate)
+            });
+            // Drain both streams even if a diagnostic filled a pipe before
+            // the verifier could finish consuming the certificate.
+            (child.wait_with_output(), sender.join())
+        });
+        let result = result?;
         if !result.status.success() {
             return Err(io::Error::other(format!(
                 "ir-cert-check: {}: {}",
@@ -82,7 +88,7 @@ impl Standalone {
                 String::from_utf8_lossy(&result.stderr)
             )));
         }
-        sent
+        sent.map_err(|_| io::Error::other("checker input thread panicked"))?
     }
     pub fn lifted(&self, packet: &Packet) -> io::Result<()> {
         self.verify(packet, "lifted")

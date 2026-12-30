@@ -4,10 +4,10 @@
 //! slice each implication graph back from its conflict and finally retain
 //! only additions in the cone of the empty clause. No verifier extension:
 //! these are ordinary SLR1 chains against the exact, unsimplified DIMACS.
-use super::{CanonicalCnf, ElaborationLimits, Error, ProofQuery};
+use super::{ElaborationLimits, Error, ProofQuery};
 use sat_cdcl::{Config, ProofFormat, Solver};
 use sat_smt::proof::{LratArtifact, LratStep};
-use sat_types::{Lit, Model, Status};
+use sat_types::{Cnf, Lit, Model, Status};
 use std::{
     io::{self, Write},
     sync::{Arc, Mutex},
@@ -76,9 +76,15 @@ pub(super) fn prove(query: &ProofQuery, limits: ElaborationLimits) -> Result<Out
         .ok_or(Error::InvalidTerm)?
         .into_inner()
         .map_err(failure)?;
-    let mut db = Database::new(&canonical, limits);
-    db.elaborate(&canonical, &bytes)?;
-    Ok(Outcome::Unsat(db.finish(&canonical)?))
+    let mut db = Database::new(cnf, limits);
+    db.elaborate(cnf, &bytes)?;
+    // Serialize the final cone under the original limits, not the
+    // unspent portion of the search's occurrence and hint counters.
+    let proof = LratArtifact {
+        original: canonical.original(),
+        steps: db.finish(cnf.num_clauses())?,
+    };
+    Ok(Outcome::Unsat(proof.to_bytes(limits).map_err(failure)?))
 }
 
 struct Database {
@@ -93,10 +99,10 @@ struct Database {
     budget: ElaborationLimits,
 }
 impl Database {
-    fn new(c: &CanonicalCnf, budget: ElaborationLimits) -> Self {
-        let n = c.cnf().num_vars() as usize;
+    fn new(c: &Cnf, budget: ElaborationLimits) -> Self {
+        let n = c.num_vars() as usize;
         Self {
-            clauses: Vec::with_capacity(c.cnf().num_clauses()),
+            clauses: Vec::with_capacity(c.num_clauses()),
             reasons: vec![],
             occurrences: vec![vec![]; 2 * n],
             trail: vec![],
@@ -118,6 +124,7 @@ impl Database {
     /// when rolling back assumptions: removing assignments only makes more
     /// literals free. Clause permutations do not affect a RUP antecedent.
     fn propagate(&mut self, mut head: usize) -> Result<Option<usize>> {
+        let root = head;
         while let Some(&v) = self.trail.get(head) {
             head += 1;
             let lost = !v;
@@ -130,19 +137,38 @@ impl Database {
                     c.swap(0, 1)
                 }
                 let other = c[0];
-                if self.value[other.var().index()] == Some(other) {
-                    j += 1;
+                let satisfied = self.value[other.var().index()] == Some(other);
+                self.budget.max_propagation_steps = self
+                    .budget
+                    .max_propagation_steps
+                    .checked_sub(1)
+                    .ok_or_else(|| failure("propagation steps"))?;
+                let visits = &mut self.budget.max_literal_visits;
+                *visits = visits
+                    .checked_sub(if satisfied { 1 } else { 2 })
+                    .ok_or_else(|| failure("watched literals"))?;
+                if satisfied {
+                    // A true root watch survives every assumptions rollback.
+                    if self.position[other.var().index()] < root {
+                        self.occurrences[key].swap_remove(j);
+                    } else {
+                        j += 1;
+                    }
                     continue;
                 }
-                self.budget.max_literal_visits = self
-                    .budget
-                    .max_literal_visits
-                    .checked_sub(c.len())
-                    .ok_or_else(|| failure(("watched literals", self.reasons.len(), id)))?;
-                if let Some(i) = c[2..]
+                // Count the inspected prefix, not every unvisited literal
+                // of a long learned clause after a successful short scan.
+                let tail = &c[2..];
+                let replacement = tail
                     .iter()
-                    .position(|&p| self.value[p.var().index()] != Some(!p))
-                {
+                    .take(*visits)
+                    .position(|&p| p != other && self.value[p.var().index()] != Some(!p));
+                *visits = visits
+                    .checked_sub(replacement.map_or(tail.len(), |i| i + 1))
+                    .ok_or_else(|| failure("watched literals"))?;
+                // A second occurrence of the remaining watch does not
+                // prevent this clause from being unit.
+                if let Some(i) = replacement {
                     c.swap(1, i + 2);
                     self.occurrences[key].swap_remove(j);
                     self.occurrences[c[1].code()].push(id);
@@ -262,14 +288,17 @@ impl Database {
         self.insert(clause)
     }
     fn close(&mut self, conflict: usize) -> Result<()> {
+        if self.clauses.len() >= self.budget.max_clauses {
+            return Err(failure("clauses"));
+        }
         let hints = self.chain(conflict, &[])?;
         self.reasons.push(hints);
         self.clauses.push(vec![]);
         Ok(())
     }
-    fn elaborate(&mut self, c: &CanonicalCnf, mut bytes: &[u8]) -> Result<()> {
-        let n = c.cnf().num_clauses();
-        for clause in c.cnf().clauses() {
+    fn elaborate(&mut self, c: &Cnf, mut bytes: &[u8]) -> Result<()> {
+        let n = c.num_clauses();
+        for clause in c.clauses() {
             if let Some(conflict) = self.insert(clause.to_vec())? {
                 self.clauses.resize_with(n, Vec::new);
                 return self.close(conflict);
@@ -299,8 +328,7 @@ impl Database {
         }
         Err(failure("no conflict"))
     }
-    fn finish(mut self, c: &CanonicalCnf) -> Result<Vec<u8>> {
-        let n = c.cnf().num_clauses();
+    fn finish(mut self, n: usize) -> Result<Vec<LratStep>> {
         let mut needed = vec![false; self.reasons.len()];
         *needed.last_mut().ok_or(Error::InvalidTerm)? = true;
         for i in (0..needed.len()).rev() {
@@ -330,17 +358,7 @@ impl Database {
                 hints,
             });
         }
-        // Serialization charges the final cone separately from search.
-        let limits = ElaborationLimits {
-            max_emitted_hints: self.budget.max_output_bytes / 8,
-            ..self.budget
-        };
-        LratArtifact {
-            original: c.original(),
-            steps,
-        }
-        .to_bytes(limits)
-        .map_err(failure)
+        Ok(steps)
     }
 }
 fn decode(bytes: &mut &[u8]) -> Result<Option<Lit>> {
@@ -366,4 +384,112 @@ fn decode(bytes: &mut &[u8]) -> Result<Option<Lit>> {
         }
     }
     Err(failure("oversize DRAT literal"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn cnf(clauses: &[&[i32]]) -> Cnf {
+        let mut c = Cnf::new();
+        for clause in clauses {
+            c.add_dimacs_clause(clause);
+        }
+        c
+    }
+    fn run(c: &Cnf, drat: &[u8], limits: ElaborationLimits) -> Result<Vec<LratStep>> {
+        let mut db = Database::new(c, limits);
+        db.elaborate(c, drat)?;
+        db.finish(c.num_clauses())
+    }
+    #[test]
+    fn duplicate_tail_is_not_a_second_watch() {
+        let c = cnf(&[&[1, 2, 1], &[-2], &[-1]]);
+        let mut db = Database::new(&c, ElaborationLimits::default());
+        for clause in c.clauses().take(2) {
+            assert_eq!(db.insert(clause.to_vec()).expect("propagate"), None);
+        }
+        assert_eq!(db.value[0], Some(Lit::from_dimacs(1).expect("positive")));
+        assert_eq!(db.cause[0], 0);
+        let steps = run(&c, &[], ElaborationLimits::default()).expect("root contradiction");
+        assert!(
+            matches!(steps.as_slice(),[LratStep::Rup{id:4,clause,hints}] if clause.is_empty() && hints==&[2,1,3])
+        );
+    }
+    #[test]
+    fn early_conflicts_preserve_original_clause_numbers() {
+        for (c, expected) in [
+            (cnf(&[&[], &[1]]), vec![1]),
+            (cnf(&[&[1], &[-1], &[2]]), vec![1, 2]),
+        ] {
+            let steps = run(&c, &[], ElaborationLimits::default()).expect("close");
+            assert!(
+                matches!(steps.as_slice(),[LratStep::Rup{id,clause,hints}] if *id==c.num_clauses() as u64+1 && clause.is_empty() && *hints==expected)
+            );
+        }
+    }
+    #[test]
+    fn trim_tautologies_deletions_and_unreferenced_additions() {
+        let c = cnf(&[&[1, 2], &[1, -2], &[-1, 2], &[-1, -2], &[3, 4], &[-3, 4]]);
+        // Tautology, independent learned unit 4, deletion, then unit 1.
+        let steps = run(
+            &c,
+            &[b'a', 2, 3, 0, b'a', 8, 0, b'd', 8, 0, b'a', 2, 0],
+            ElaborationLimits::default(),
+        )
+        .expect("proof cone");
+        assert!(
+            matches!(steps.as_slice(),[LratStep::Rup{id:7,clause,hints},LratStep::Rup{id:8,clause:last,hints:end}]
+            if clause==&[Lit::from_dimacs(1).expect("positive")] && hints==&[1,2] && last.is_empty() && end==&[7,3,4])
+        );
+    }
+    #[test]
+    fn binary_drat_rejects_malformed_and_extended_literals() {
+        for mut bytes in [&[1][..], &[128], &[130, 0], &[255, 255, 255, 255, 16]] {
+            assert!(decode(&mut bytes).is_err());
+        }
+        let c = Cnf::with_vars(1);
+        for tag in *b"ad" {
+            let error =
+                run(&c, &[tag, 4, 0], ElaborationLimits::default()).expect_err("variable 2");
+            assert!(matches!(error,Error::Unsupported(message) if message.contains("extension")));
+        }
+    }
+    #[test]
+    fn limits_include_satisfied_watches_and_final_empty_clause() {
+        let c = cnf(&[&[1, 2], &[1], &[-2], &[-1]]);
+        let full = ElaborationLimits {
+            max_clauses: 5,
+            max_active_occurrences: 5,
+            max_propagation_steps: 1,
+            max_literal_visits: 1,
+            max_emitted_hints: 2,
+            ..ElaborationLimits::default()
+        };
+        let steps = run(&c, &[], full).expect("inclusive limits");
+        assert!(matches!(steps.as_slice(),[LratStep::Rup{id:5,hints,..}] if hints==&[2,4]));
+        for limits in [
+            ElaborationLimits {
+                max_clauses: 4,
+                ..full
+            },
+            ElaborationLimits {
+                max_propagation_steps: 0,
+                ..full
+            },
+            ElaborationLimits {
+                max_literal_visits: 0,
+                ..full
+            },
+            ElaborationLimits {
+                max_active_occurrences: 4,
+                ..full
+            },
+            ElaborationLimits {
+                max_emitted_hints: 1,
+                ..full
+            },
+        ] {
+            assert!(run(&c, &[], limits).is_err());
+        }
+    }
 }

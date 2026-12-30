@@ -819,6 +819,25 @@ mod driver {
             .checker
             .lifted(&packet)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+        if let Some(raw) = &mut req.raw {
+            // A declaration, RAM read and sum needed only by the prover
+            // must not change any byte of the external machine theorem.
+            let extra = raw.expressions.declare("hint", RawSort::bv(8).unwrap());
+            raw.inputs.push((extra, SRC + 37));
+            let hint = raw
+                .expressions
+                .apply(RawOp::Add, &[extra.expr(), extra.expr()])
+                .unwrap();
+            raw.stores[0].1.push(hint);
+            let other = fixed(s, p, file, &req, LratProfile::RupOnly).expect("extra hint");
+            assert_eq!(other.expected, packet.expected);
+            image
+                .checker
+                .lifted(&other)
+                .expect("same theorem with extra hint");
+            req.registers.insert(ir_core::ast::RegId(u16::MAX), 0);
+            assert!(fixed(s, p, file, &req, LratProfile::RupOnly).is_err());
+        }
         println!(
             "W6 {name}: {} bytes, standalone ranked lifted proof",
             packet.certificate.len()

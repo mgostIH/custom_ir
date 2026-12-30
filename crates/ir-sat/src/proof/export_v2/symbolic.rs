@@ -31,6 +31,7 @@ mod standalone;
 
 pub use evidence::{RawPacket, equation, obligations};
 pub use k::theorem_v3::PROFILE;
+pub use logic::WitnessValue;
 pub use procedure::{procedure, raw_procedure, simulation};
 pub use sat_smt::proof::LratProfile;
 pub use standalone::Standalone;
@@ -67,6 +68,7 @@ struct Dag {
     stores: std::collections::VecDeque<(X, Vec<X>)>,
     mode: LratProfile,
     faults: Vec<m::FaultProof>,
+    affine_budget: CheckerBudget,
 }
 
 struct Statement {
@@ -90,6 +92,15 @@ impl Dag {
             stores: std::collections::VecDeque::new(),
             mode,
             faults: vec![],
+            // Cumulative, including failed proposals, at the same bounds
+            // as the standalone replay process.
+            affine_budget: CheckerBudget::new(CheckerLimits {
+                max_declarations: 1_000_000,
+                max_expressions: 4_000_000,
+                max_work: (1usize << 30).saturating_mul(256),
+                max_allocated_bytes: (1usize << 30).saturating_mul(512),
+                ..CheckerLimits::default()
+            }),
         }
     }
     fn freeze(

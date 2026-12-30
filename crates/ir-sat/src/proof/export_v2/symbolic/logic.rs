@@ -9,8 +9,48 @@ pub(super) struct Seq {
     pub facts: Vec<X>,
     pub universal: Vec<i::Forall>,
 }
+/// Total, solver-independent value for one original query declaration.
+/// An array is its constant default followed by the listed finite stores.
+#[derive(Clone, Debug)]
+pub enum WitnessValue {
+    Bool(bool),
+    Word(BvVal),
+    Array {
+        default: BvVal,
+        entries: BTreeMap<BvVal, BvVal>,
+    },
+}
 impl Dag {
+    pub(super) fn concrete(&mut self, sort: Sort, v: &WitnessValue) -> Result<X> {
+        let word = |dag: &mut Self, w: NonZeroU16, v: &BvVal| {
+            if v.width() != u32::from(w.get()) {
+                return Err(Error::InvalidTerm);
+            }
+            dag.literal(w.get(), v.to_le_bytes())
+        };
+        match (sort, v) {
+            (Sort::Bool, WitnessValue::Bool(b)) => Ok(self.bool(*b)),
+            (Sort::Bv(w), WitnessValue::Word(v)) => word(self, w, v),
+            (Sort::Array { index, value }, WitnessValue::Array { default, entries }) => {
+                let d = word(self, value, default)?;
+                let mut data = self.app(sort, Op::ConstArray, &[d]);
+                for (key, v) in entries {
+                    let k = word(self, index, key)?;
+                    let x = word(self, value, v)?;
+                    data = self.app(sort, Op::Store, &[data, k, x]);
+                }
+                Ok(data)
+            }
+            _ => Err(Error::InvalidTerm),
+        }
+    }
     pub(super) fn assignment(&mut self, seed: X) -> Result<Vec<(D, X)>> {
+        self.model(seed)?
+            .into_iter()
+            .map(|(d, v)| Ok((d, self.concrete(self.decl[d.0 as usize].sort, &v)?)))
+            .collect()
+    }
+    pub(super) fn model(&self, seed: X) -> Result<Vec<(D, WitnessValue)>> {
         let (raw, root, ids) = self.compact(seed)?;
         let mut s = Solver::new();
         let lowering = raw.lower(&mut s, &[root])?;
@@ -27,30 +67,16 @@ impl Dag {
             let t = lowering.term(&s, id)?;
             let ty = self.node(x).sort;
             let value = match ty {
-                Sort::Bool => self.bool(model.eval_bool(&s, t).ok_or(Error::InvalidTerm)?),
-                Sort::Bv(w) => self.literal(
-                    w.get(),
-                    model
-                        .eval_bv(&s, t)
-                        .ok_or(Error::InvalidTerm)?
-                        .to_le_bytes(),
-                )?,
-                Sort::Array { index, value } => {
+                Sort::Bool => WitnessValue::Bool(model.eval_bool(&s, t).ok_or(Error::InvalidTerm)?),
+                Sort::Bv(_) => WitnessValue::Word(model.eval_bv(&s, t).ok_or(Error::InvalidTerm)?),
+                Sort::Array { value, .. } => {
                     let a = model.array(t);
-                    let default = if let Some(v) = a.and_then(|a| a.default.as_ref()) {
-                        self.literal(value.get(), v.to_le_bytes())?
-                    } else {
-                        self.word(value.get(), 0)
-                    };
-                    let mut data = self.app(ty, Op::ConstArray, &[default]);
-                    if let Some(a) = a {
-                        for (key, v) in &a.entries {
-                            let key = self.literal(index.get(), key.to_le_bytes())?;
-                            let v = self.literal(value.get(), v.to_le_bytes())?;
-                            data = self.app(ty, Op::Store, &[data, key, v]);
-                        }
+                    WitnessValue::Array {
+                        default: a
+                            .and_then(|m| m.default.clone())
+                            .unwrap_or_else(|| BvVal::from_u64(0, value.get().into())),
+                        entries: a.map(|m| m.entries.clone()).unwrap_or_default(),
                     }
-                    data
                 }
             };
             out.push((d, value));
@@ -177,6 +203,9 @@ impl Dag {
                 } else {
                     continue;
                 };
+                if base.is_some_and(|x| self.mentions(x, var, &BTreeMap::new())) {
+                    continue;
+                }
                 for &(a, idx) in &reads {
                     if a == array && self.node(idx).sort == u.index_sort {
                         candidates.push(if let Some(base) = base {

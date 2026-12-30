@@ -42,11 +42,18 @@ pub fn simulation(
     mode: LratProfile,
 ) -> Result<Packet> {
     let (a, b) = eq.refinements();
+    let (left, right) = (a.monitor(), b.monitor());
+    if left.domain != right.domain
+        || left.reference != right.reference
+        || left.observation != right.observation
+    {
+        return Err(Error::InvalidContext);
+    }
     elaborate(
         s,
         &[(a.summary(), files[0]), (b.summary(), files[1])],
         None,
-        Some((raw, [a.monitor(), b.monitor()])),
+        Some((raw, [left, right])),
         mode,
     )
 }
@@ -70,19 +77,32 @@ struct Subject {
     body: i::Procedure,
     contract: i::Contract,
     machine: m::MachineContract,
-    plan: Plan,
+    annotations: Annotations,
 }
-fn closure<'a>(summary: &'a CheckedSummary, ordered: &mut Vec<&'a CheckedSummary>) {
-    if ordered
-        .iter()
-        .any(|a| std::sync::Arc::ptr_eq(&a.0, &summary.0))
-    {
-        return;
+struct Annotations {
+    names: BTreeMap<String, u32>,
+    map: HashMap<Term, X>,
+    consume: BTreeMap<u32, usize>,
+}
+fn closure<'a>(summary: &'a CheckedSummary, ordered: &mut Vec<&'a CheckedSummary>) -> Result<()> {
+    if let Some(prior) = ordered.iter().find(|a| a.name() == summary.name()) {
+        return if std::sync::Arc::ptr_eq(&prior.0, &summary.0) {
+            Ok(())
+        } else {
+            Err(Error::InvalidContext)
+        };
     }
     for child in summary.children() {
-        closure(child, ordered)
+        closure(child, ordered)?;
     }
     ordered.push(summary);
+    Ok(())
+}
+fn bind(map: &mut HashMap<Term, X>, term: Term, value: X) -> Result<()> {
+    if map.insert(term, value).is_some_and(|prior| prior != value) {
+        return Err(invalid(("aliased boundary term", term)));
+    }
+    Ok(())
 }
 type StreamInput<'a> = (&'a RawExprArena, [&'a p::StreamMonitor; 2]);
 fn elaborate(
@@ -101,7 +121,7 @@ fn elaborate(
     let mut goals = vec![];
     for (ns, &(root, file)) in roots.iter().enumerate() {
         let mut ordered = vec![];
-        closure(root, &mut ordered);
+        closure(root, &mut ordered)?;
         let mut dependencies = BTreeMap::new();
         for summary in ordered {
             if s.arena_id() != summary.0.arena
@@ -129,7 +149,9 @@ fn elaborate(
                 )
                 .map_err(|e| invalid((summary.name(), e)))?;
             let id = subjects.len() as u32;
-            dependencies.insert(summary.name(), id);
+            if dependencies.insert(summary.name(), id).is_some() {
+                return Err(Error::InvalidContext);
+            }
             namespaces.push(ns as u32);
             if is_root {
                 goals.push(id)
@@ -137,7 +159,7 @@ fn elaborate(
             subjects.push(sub.body);
             machines.push(sub.machine);
             contracts.push(sub.contract);
-            plans.push(sub.plan);
+            plans.push((summary, sub.annotations));
         }
     }
     let goal = match goals.as_slice() {
@@ -149,6 +171,18 @@ fn elaborate(
         _ => return Err(Error::InvalidTransition),
     };
     let statement = dag.freeze(goal, subjects, namespaces, machines, contracts)?;
+    let plans = plans
+        .into_iter()
+        .enumerate()
+        .map(|(id, (summary, annotations))| {
+            dag.plan(
+                s,
+                summary,
+                annotations,
+                &segment::Subject::new(&statement, id)?,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut inductions = vec![];
     let mut derivations = vec![];
     // Generate the obligations of a caller before spending time proving
@@ -195,7 +229,7 @@ impl Dag {
             if self.node(v).sort != sort {
                 return Err(Error::InvalidTerm);
             }
-            map.insert(t, v);
+            bind(&mut map, t, v)?;
             Ok(v)
         };
         for (i, (reg, &term)) in entry.registers().iter().enumerate() {
@@ -377,8 +411,7 @@ impl Dag {
                 });
             }
         }
-        let mut domain = self.template(s, summary.requires(), &inputs.map)?;
-        let mut required = self.template(s, summary.proposed(), &inputs.map)?;
+        let mut stream_domain = None;
         let mut spec = None;
         let mut consume = BTreeMap::new();
         if let Some((r, mon)) = monitor {
@@ -390,7 +423,7 @@ impl Dag {
             } else {
                 self.stream_spec(r, mon, summary, &inputs.map)?
             };
-            domain = request;
+            stream_domain = Some(request);
             if !slices
                 .iter()
                 .any(|a| a.read && a.base == reference.base && a.length == reference.length)
@@ -411,16 +444,17 @@ impl Dag {
         for (&reg, &term) in exit.registers() {
             let x = self.mutable(dag::sort(s.sort(term))?);
             outputs.push(self.id(x));
-            if summary.entry().reg(reg)? == term {
-                claims.push(self.prop(Op::Eq, &[x, inputs.map[&term]]));
-            } else {
-                out.insert(term, x);
+            if raw.is_none() {
+                if summary.entry().reg(reg)? == term {
+                    claims.push(self.prop(Op::Eq, &[x, inputs.map[&term]]));
+                } else {
+                    bind(&mut out, term, x)?;
+                }
             }
         }
         let post = self.mutable(self.node(inputs.env.memory[0]).sort);
-        out.insert(exit.ram(), post);
-        if exit.ram() == summary.entry().ram() {
-            out.insert(exit.ram(), inputs.env.memory[0]);
+        if raw.is_none() && exit.ram() != summary.entry().ram() {
+            bind(&mut out, exit.ram(), post)?;
         }
         let mut exported = vec![];
         for slot in &inputs.exports {
@@ -432,19 +466,23 @@ impl Dag {
                 .0;
             let term = exit.ghost(name)?;
             let value = self.mutable(dag::sort(s.sort(term))?);
-            out.insert(term, value);
+            if raw.is_none() {
+                bind(&mut out, term, value)?;
+            }
             exported.push(self.id(value));
         }
-        if let Some((context, target)) = exit.transfer() {
+        if raw.is_none()
+            && let Some((context, target)) = exit.transfer()
+        {
             let abi = original.abi.as_ref().ok_or(Error::AbiMismatch)?;
             let sp = inputs.map[&summary.entry().reg(RegId(abi.stack))?];
             let token = self
                 .expand(|b| b.stack(abi, sp, inputs.env.memory[0], &slices, None))?
                 .0[0];
-            out.insert(target, token);
-            out.insert(context, self.word(32, original.context.into()));
+            bind(&mut out, target, token)?;
+            bind(&mut out, context, self.word(32, original.context.into()))?;
         }
-        if let Some(raw) = raw {
+        let (domain, plan, mut universal) = if let Some(raw) = raw {
             let mut map = HashMap::new();
             for &(decl, slot) in raw.bindings {
                 use p::BoundarySlot::*;
@@ -459,14 +497,25 @@ impl Dag {
                     }
                     Return(_) => return Err(invalid(slot)),
                 };
-                map.insert(decl.expr(), x);
+                if map.insert(decl.expr(), x).is_some() {
+                    return Err(Error::InvalidContext);
+                }
             }
             let mut roots = vec![raw.requested, raw.requires];
             roots.extend(raw.ensures.iter().map(|x| x.1));
             self.import_raw(raw.expressions, &roots, &mut map, None)?;
-            domain = map[&raw.requested];
-            required = map[&raw.requires];
             claims.extend(raw.ensures.iter().map(|x| map[&x.1]));
+            (
+                map[&raw.requested],
+                i::ContractPlan {
+                    requested: vec![],
+                    required: i::Predicate {
+                        scalar: map[&raw.requires],
+                        universal: vec![],
+                    },
+                },
+                vec![],
+            )
         } else {
             for (name, term) in summary.ensures().assertions() {
                 if stream
@@ -482,10 +531,35 @@ impl Dag {
                         .map_err(|e| invalid(("postcondition", name, e)))?,
                 );
             }
-        }
-        let mut universal = self.universals(s, summary.ensures().universals(), &out)?;
+            let domain = match stream_domain {
+                Some(x) => x,
+                None => self.template(s, summary.requires(), &inputs.map)?,
+            };
+            let plan = i::ContractPlan {
+                requested: self.universals(
+                    s,
+                    summary.requested_contract().universals(),
+                    &inputs.map,
+                )?,
+                required: i::Predicate {
+                    scalar: self.template(s, summary.proposed(), &inputs.map)?,
+                    universal: self.universals(
+                        s,
+                        summary.required_contract().universals(),
+                        &inputs.map,
+                    )?,
+                },
+            };
+            (
+                domain,
+                plan,
+                self.universals(s, summary.ensures().universals(), &out)?,
+            )
+        };
+        // The physical frame is always checked. Only summary-based callers
+        // also request its conditional form as a relational postcondition.
         let frame = self.frame(inputs.env.memory[0], post, &slices)?;
-        if !inputs.exports.is_empty() || summary.0.memory {
+        if raw.is_none() && (!inputs.exports.is_empty() || summary.0.memory) {
             universal.push(self.conditional(frame));
         }
         let relation = k::call::Relation {
@@ -498,37 +572,14 @@ impl Dag {
             },
             frame,
         };
-        let requested =
-            self.universals(s, summary.requested_contract().universals(), &inputs.map)?;
-        let required = i::Predicate {
-            scalar: required,
-            universal: self.universals(s, summary.required_contract().universals(), &inputs.map)?,
-        };
-        let plan = i::ContractPlan {
-            requested,
-            required,
-        };
-        let seed = if let Some(proof) = summary.inhabitation() {
-            self.template(s, proof.seed().predicate(s)?, &inputs.map)?
-        } else {
-            domain
-        };
         let mut contract = i::Contract {
             plan: Some(plan),
             stream: spec,
             relation: Some(relation),
             updates: vec![],
         };
-        let mut cuts = vec![];
-        let mut hints = BTreeMap::new();
         for (&block, point) in summary.0.points.iter() {
-            let (cut, indices) = self.point(s, block, point, &inputs, &slices, &mut contract)?;
-            if point.cut {
-                cuts.push(cut)
-            }
-            if !indices.is_empty() {
-                hints.insert(block.0, indices);
-            }
+            self.ghost_updates(s, block, point, &inputs, &mut contract)?;
         }
         contract
             .updates
@@ -555,12 +606,87 @@ impl Dag {
             body,
             contract,
             machine,
-            plan: Plan {
-                seed,
-                cuts,
+            annotations: Annotations {
+                names: inputs.names,
+                map: inputs.map,
                 consume,
-                hints,
             },
+        })
+    }
+    // Ghost assignments are part of the subject. Only the free parameters
+    // of an actual assignment belong here, never a proof's cut environment.
+    fn ghost_updates(
+        &mut self,
+        s: &Terms,
+        block: BlockId,
+        point: &p::Point,
+        inputs: &Inputs,
+        contract: &mut i::Contract,
+    ) -> Result<()> {
+        for (&ordinal, updates) in &point.updates {
+            for (name, &term) in updates {
+                if contract.stream.is_some() && matches!(name.as_str(), CURSOR | STATE) {
+                    continue;
+                }
+                let used: HashSet<_> = s.topological(&[term]).into_iter().collect();
+                let mut map = inputs.map.clone();
+                let mut parameters = vec![];
+                let mut parameter = |t, src| -> Result<()> {
+                    if used.contains(&t) && !map.contains_key(&t) {
+                        let x = self.mutable(dag::sort(s.sort(t))?);
+                        map.insert(t, x);
+                        parameters.push((self.id(x), src));
+                    }
+                    Ok(())
+                };
+                for (reg, &t) in point.state.registers() {
+                    parameter(t, m::Source::Register(reg.0))?;
+                }
+                for (id, &t) in point.state.values() {
+                    parameter(t, m::Source::Ssa(id.0))?;
+                }
+                for (slot, &t) in point.state.ghosts().slots() {
+                    if let Some(&j) = inputs.names.get(slot) {
+                        parameter(t, m::Source::Ghost(j))?;
+                    }
+                }
+                contract.updates.push(i::GhostUpdate {
+                    block: block.0,
+                    ordinal: ordinal.try_into().map_err(invalid)?,
+                    slot: *inputs.names.get(name).ok_or(Error::InvalidContext)?,
+                    parameters,
+                    value: self.template(s, term, &map)?,
+                });
+            }
+        }
+        Ok(())
+    }
+    fn plan(
+        &mut self,
+        s: &Terms,
+        summary: &CheckedSummary,
+        inputs: Annotations,
+        sub: &segment::Subject<'_>,
+    ) -> Result<Plan> {
+        let seed = if let Some(proof) = summary.inhabitation() {
+            self.template(s, proof.seed().predicate(s)?, &inputs.map)?
+        } else {
+            sub.body.domain.ok_or(Error::InvalidTerm)?
+        };
+        let mut cuts = vec![];
+        let mut hints = BTreeMap::new();
+        for (&block, point) in summary.0.points.iter().filter(|(_, point)| point.cut) {
+            let (cut, indices) = self.point(s, block, point, &inputs, sub)?;
+            cuts.push(cut);
+            if !indices.is_empty() {
+                hints.insert(block.0, indices);
+            }
+        }
+        Ok(Plan {
+            seed,
+            cuts,
+            hints,
+            consume: inputs.consume,
         })
     }
     fn point(
@@ -568,75 +694,40 @@ impl Dag {
         s: &Terms,
         block: BlockId,
         point: &p::Point,
-        inputs: &Inputs,
-        slices: &[m::Slice],
-        contract: &mut i::Contract,
+        inputs: &Annotations,
+        sub: &segment::Subject<'_>,
     ) -> Result<(Cut, Vec<X>)> {
-        let mut env = inputs.env.clone();
+        let mut env = sub.body.entry.clone();
         let mut map = inputs.map.clone();
-        let mut parameters = vec![];
-        let mut local = |t: Term, source: Option<m::Source>| -> Result<X> {
+        let mut local = |t: Term| -> Result<X> {
             if let Some(&v) = map.get(&t) {
                 return Ok(v);
             }
             let v = self.mutable(dag::sort(s.sort(t))?);
             map.insert(t, v);
-            if let Some(src) = source {
-                parameters.push((self.id(v), src));
-            }
             Ok(v)
         };
-        for (dst, (&reg, &t)) in env.regs.iter_mut().zip(point.state.registers()) {
-            *dst = local(t, Some(m::Source::Register(reg.0)))?;
+        for (dst, &t) in env.regs.iter_mut().zip(point.state.registers().values()) {
+            *dst = local(t)?;
         }
         env.ssa.clear();
         for (&v, &t) in point.state.values() {
-            env.ssa.push((v.0, local(t, Some(m::Source::Ssa(v.0)))?));
+            env.ssa.push((v.0, local(t)?));
         }
-        env.memory[0] = local(point.state.ram(), None)?;
+        env.memory[0] = local(point.state.ram())?;
         for (name, &t) in point.state.ghosts().slots() {
             if let Some(&idx) = inputs.names.get(name) {
-                env.ghosts[idx as usize] = local(t, Some(m::Source::Ghost(idx)))?;
+                env.ghosts[idx as usize] = local(t)?;
             }
         }
-        let stream = if contract.stream.is_some() {
+        let stream = if sub.contract.stream.is_some() {
             Some(StreamPoint {
-                cursor: local(point.state.ghost(CURSOR)?, None)?,
-                state: local(point.state.ghost(STATE)?, None)?,
+                cursor: local(point.state.ghost(CURSOR)?)?,
+                state: local(point.state.ghost(STATE)?)?,
             })
         } else {
             None
         };
-        for (&ordinal, updates) in &point.updates {
-            for (name, &term) in updates {
-                if stream.is_some() && matches!(name.as_str(), CURSOR | STATE) {
-                    continue;
-                }
-                let value = self.template(s, term, &map)?;
-                let used: HashSet<_> = self
-                    .reach(&[value])
-                    .into_iter()
-                    .filter_map(|x| {
-                        if let Op::Var(d) = self.node(x).op {
-                            Some(d)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                contract.updates.push(i::GhostUpdate {
-                    block: block.0,
-                    ordinal: ordinal as u16,
-                    slot: inputs.names[name],
-                    parameters: parameters
-                        .iter()
-                        .copied()
-                        .filter(|(d, _)| used.contains(d))
-                        .collect(),
-                    value,
-                });
-            }
-        }
         let mut rank = vec![];
         let mut assertions = vec![];
         for r in &point.rank {
@@ -669,19 +760,15 @@ impl Dag {
         }
         let invariant = Some(self.and(&assertions));
         let mut universal = self.universals(s, point.clauses.universals(), &map)?;
-        if inputs.env.memory != env.memory {
-            let frame = self.frame(inputs.env.memory[0], env.memory[0], slices)?;
+        if sub.body.entry.memory != env.memory {
+            let frame = self.frame(sub.body.entry.memory[0], env.memory[0], sub.slices)?;
             universal.push(self.conditional(frame));
         }
-        let indices = if point.cut {
-            point
-                .candidates
-                .iter()
-                .map(|h| self.template(s, h.key_term(s), &map))
-                .collect::<Result<_>>()?
-        } else {
-            vec![]
-        };
+        let indices = point
+            .candidates
+            .iter()
+            .map(|h| self.template(s, h.key_term(s), &map))
+            .collect::<Result<_>>()?;
         Ok((
             Cut {
                 block: block.0,

@@ -277,7 +277,7 @@ impl Dag {
         }
         Ok(self.folded[&root])
     }
-    fn leaves(&self, roots: &[X]) -> BTreeSet<X> {
+    pub(super) fn leaves(&self, roots: &[X]) -> BTreeSet<X> {
         let mut seen = HashSet::new();
         let mut pending = roots.to_vec();
         let mut result = BTreeSet::new();
