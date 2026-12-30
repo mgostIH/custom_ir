@@ -505,7 +505,12 @@ pub fn check_network(
         let ordered = s.not(inversion);
         s.and2(ok, ordered)
     });
-    charge_nodes(s, budget, before)?;
+    charge_nodes(s, budget, before).inspect_err(|e| {
+        super::telemetry::refused(e, || super::QuerySite {
+            kind: super::QueryKind::W6Structure,
+            ..super::QuerySite::default()
+        })
+    })?;
     Ok(NetworkCheck {
         multiset_violation,
         ordering_violation: witness(s, budget, sorted)?,

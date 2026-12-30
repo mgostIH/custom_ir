@@ -146,6 +146,36 @@ mod tests {
     }
 
     #[test]
+    fn empty_network_reports_refused_ordering_query() {
+        use ir_sat::proof::{Exhaustion, QueryKind, QueryOutcome, QueryRun, with_query_telemetry};
+        use std::{cell::Cell, rc::Rc};
+
+        let mut s = Solver::new();
+        s.set_exhaustive_limit(0);
+        let limits = Work {
+            expression_nodes: 2, // Only the two lane declarations fit.
+            ..Work::UNLIMITED
+        };
+        let mut budget = AttemptBudget::new(limits, 1_000_000);
+        let reason = Exhaustion::BudgetExceeded("expression_nodes");
+        let records = Rc::new(Cell::new(0));
+        let count = records.clone();
+        let result = with_query_telemetry(
+            QueryRun::Proof,
+            move |event| {
+                assert_eq!(event.site.kind, QueryKind::W6Structure);
+                assert_eq!(event.outcome, QueryOutcome::Exhausted(reason));
+                assert_eq!(event.solver, None);
+                count.set(count.get() + 1);
+            },
+            || check_network(&mut s, &mut budget, 2, Order::Unsigned, &[]),
+        );
+        assert_eq!(result.expect_err("ordering exceeds allowance"), Error::Resource(reason));
+        assert_eq!(s.stats().checks, 0);
+        assert_eq!(records.get(), 1);
+    }
+
+    #[test]
     fn a_gate_annotation_is_not_an_axiom() {
         let mut s = Solver::new();
         s.set_exhaustive_limit(0);
