@@ -119,12 +119,20 @@ class SubjectDescriptor:
             raise SchemaError(f"invalid image_filename {self.image_filename!r}")
 
 
+def _check_strict_int(value: object, label: str, *, minimum: int = 0) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise SchemaError(f"{label} must be an int >= {minimum}, got {value!r}")
+
+
 @dataclass(frozen=True)
 class EvaluationBinding:
     task_id: str
     track: Track
     subject_sha256s: tuple[str, ...]
     entry_pcs: tuple[int, ...]
+    subject_abis: tuple[str, ...]
+    subject_instruction_policies: tuple[str, ...]
+    subject_memory_models: tuple[str, ...]
     target_arch: str
     requested_domain_min_len: int
     requested_domain_max_len: int | None  # None means unbounded architectural length
@@ -145,15 +153,22 @@ class EvaluationBinding:
             _check_sha256(digest, "subject_sha256")
         _check_sha256(self.observation_digest, "observation_digest")
         _check_sha256(self.spec_digest, "spec_digest")
-        if len(self.subject_sha256s) != len(self.entry_pcs) or not self.subject_sha256s:
-            raise SchemaError("subject_sha256s and entry_pcs must be non-empty and aligned")
-        if self.requested_domain_min_len < 0:
-            raise SchemaError("requested_domain_min_len must be non-negative")
+        n = len(self.subject_sha256s)
         if (
-            self.requested_domain_max_len is not None
-            and self.requested_domain_max_len < self.requested_domain_min_len
+            n == 0
+            or len(self.entry_pcs) != n
+            or len(self.subject_abis) != n
+            or len(self.subject_instruction_policies) != n
+            or len(self.subject_memory_models) != n
         ):
-            raise SchemaError("requested_domain_max_len must be >= requested_domain_min_len")
+            raise SchemaError("subject tuples in EvaluationBinding must be non-empty and aligned")
+        _check_strict_int(self.requested_domain_min_len, "requested_domain_min_len", minimum=0)
+        if self.requested_domain_max_len is not None:
+            _check_strict_int(
+                self.requested_domain_max_len,
+                "requested_domain_max_len",
+                minimum=self.requested_domain_min_len,
+            )
 
 
 @dataclass(frozen=True)
@@ -172,8 +187,13 @@ class PublicTask:
         if len(self.subjects) != len(self.binding.subject_sha256s):
             raise SchemaError("PublicTask subject count must match binding")
         seen_names: set[str] = set()
-        for desc, digest, pc in zip(
-            self.subjects, self.binding.subject_sha256s, self.binding.entry_pcs
+        for desc, digest, pc, abi, inst_pol, mem_model in zip(
+            self.subjects,
+            self.binding.subject_sha256s,
+            self.binding.entry_pcs,
+            self.binding.subject_abis,
+            self.binding.subject_instruction_policies,
+            self.binding.subject_memory_models,
         ):
             if desc.image_filename in seen_names:
                 raise SchemaError(f"duplicate image_filename {desc.image_filename!r}")
@@ -181,15 +201,15 @@ class PublicTask:
             if (
                 desc.image_sha256 != digest
                 or desc.entry_pc != pc
+                or desc.abi != abi
+                or desc.instruction_policy != inst_pol
+                or desc.memory_model != mem_model
                 or desc.address_guard_policy != self.binding.address_guard_policy
             ):
                 raise SchemaError("SubjectDescriptor disagrees with EvaluationBinding")
-        if (
-            not math.isfinite(self.max_wall_seconds)
-            or self.max_wall_seconds <= 0
-            or self.max_work_units <= 0
-        ):
-            raise SchemaError("resource budgets must be finite and strictly positive")
+        if not math.isfinite(self.max_wall_seconds) or self.max_wall_seconds <= 0:
+            raise SchemaError("max_wall_seconds must be finite and strictly positive")
+        _check_strict_int(self.max_work_units, "max_work_units", minimum=1)
 
 
 @dataclass(frozen=True)
@@ -268,8 +288,7 @@ class ResourceMetrics:
             "budget_exhausted_replays",
             "out_of_domain_models",
         ):
-            if getattr(self, name) < 0:
-                raise SchemaError(f"{name} must be non-negative")
+            _check_strict_int(getattr(self, name), name, minimum=0)
 
 
 @dataclass(frozen=True)
@@ -303,10 +322,9 @@ class SubmittedResult:
     notes: str = ""
 
     def __post_init__(self) -> None:
-        if self.domain_min_len < 0:
-            raise SchemaError("domain_min_len must be non-negative")
-        if self.domain_max_len is not None and self.domain_max_len < self.domain_min_len:
-            raise SchemaError("domain_max_len must be >= domain_min_len")
+        _check_strict_int(self.domain_min_len, "domain_min_len", minimum=0)
+        if self.domain_max_len is not None:
+            _check_strict_int(self.domain_max_len, "domain_max_len", minimum=self.domain_min_len)
 
 
 @dataclass(frozen=True)

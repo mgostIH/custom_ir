@@ -71,6 +71,9 @@ class BlindHarnessSelfTests(unittest.TestCase):
             track=Track.SUPPLIED_ENTRY,
             subject_sha256s=(self.sha_a, self.sha_b),
             entry_pcs=(0x401000, 0x402000),
+            subject_abis=("sysv", "sysv"),
+            subject_instruction_policies=("proof", "proof"),
+            subject_memory_models=("flat", "flat"),
             target_arch="x86_64",
             requested_domain_min_len=0,
             requested_domain_max_len=None,
@@ -190,8 +193,11 @@ class BlindHarnessSelfTests(unittest.TestCase):
         *,
         truth: GroundTruth | None = None,
         replay=None,
+        live_verifier=None,
         arm_cache_dir: Path | None = None,
         private_paths: tuple[Path, ...] = (),
+        runner_wall_seconds: float | None = None,
+        runner_work_units: int | None = None,
     ):
         return adjudicate_submission(
             self.task,
@@ -202,7 +208,10 @@ class BlindHarnessSelfTests(unittest.TestCase):
             arm_cache_dir=arm_cache_dir,
             private_paths=private_paths,
             verifier_fn=self._verifier,
+            live_verifier_fn=live_verifier,
             witness_replay_fn=replay,
+            runner_wall_seconds=runner_wall_seconds,
+            runner_work_units=runner_work_units,
         )
 
     def test_valid_portable_theorem_passes(self) -> None:
@@ -512,10 +521,104 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 claimed_outcome=OutcomeKind.LIVE_THEOREM_ONLY,
                 proof_origin="live_kernel",
                 theorem_scope=TheoremScope.PORTABLE_MACHINE,
-            )
+            ),
+            live_verifier=self._verifier,
         )
         paired = compute_paired_transitions(Arm.E1, (ok,), Arm.F1, (live,))
         self.assertEqual(len(paired["regressions"]), 1)
+        # Live claim without kernel verifier must be rejected.
+        live_unverified = self._adj(
+            self._valid_sub(
+                claimed_outcome=OutcomeKind.LIVE_THEOREM_ONLY,
+                proof_origin="live_kernel",
+                theorem_scope=TheoremScope.PORTABLE_MACHINE,
+            )
+        )
+        self.assertEqual(live_unverified.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(live_unverified.rejection_reason, "missing_live_kernel_evidence")
+        # Track 2 public_task.json must withhold entry_pc / entry_pcs.
+        t2_binding = EvaluationBinding(
+            task_id=self.task_id,
+            track=Track.RECOVERED_ENTRY,
+            subject_sha256s=(self.sha_a, self.sha_b),
+            entry_pcs=(0x401000, 0x402000),
+            subject_abis=("sysv", "sysv"),
+            subject_instruction_policies=("proof", "proof"),
+            subject_memory_models=("flat", "flat"),
+            target_arch="x86_64",
+            requested_domain_min_len=0,
+            requested_domain_max_len=None,
+            observation_digest=OBS_FULL,
+            observation_name="exact_ret_and_mem",
+            spec_name="crc32c_eq",
+            spec_digest=SPEC_A,
+            requires_total=True,
+            environment_policy="sysv_flat_ram_v1",
+            address_guard_policy="strict_canonical_v1",
+            lifting_policy="proof_lifter_v1",
+            supported_fragment="legacy_xmm_v1",
+        )
+        t2_task = PublicTask(
+            task_id=self.task_id,
+            track=Track.RECOVERED_ENTRY,
+            subjects=self.subjects,
+            binding=t2_binding,
+            max_wall_seconds=60.0,
+            max_work_units=100_000,
+        )
+        t2_manifest = materialize_public_package(
+            t2_task, {self.sha_a: self.bin_a, self.sha_b: self.bin_b}, self.tmp / "pub_t2"
+        )
+        t2_text = t2_manifest.read_text(encoding="utf-8")
+        self.assertNotIn("entry_pc", t2_text)
+        # Runner-measured over-budget counter overrides understated submission.
+        over_runner = self._adj(self._valid_sub(), runner_work_units=200_000)
+        self.assertEqual(over_runner.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(over_runner.rejection_reason, "resource_budget_exceeded")
+        # Refusing to relabel mismatched cache directory.
+        e1_dir = self.cache / "arm_E1" / self.task_id
+        e1_dir.mkdir(parents=True, exist_ok=True)
+        (e1_dir / "cache_manifest.json").write_text(
+            f'{{"arm": "F1", "task_id": "{self.task_id}"}}\n', encoding="utf-8"
+        )
+        with self.assertRaises(CorpusValidationError):
+            prepare_arm_cache(self.cache, Arm.E1, self.task_id)
+        # All simultaneous contract violations retained on reject.
+        multi = self._adj(
+            self._valid_sub(
+                domain_max_len=16,
+                observation_digest=OBS_WEAK,
+                address_guard_policy="weak_guard",
+            )
+        )
+        self.assertTrue(multi.attempted_domain_narrowing)
+        self.assertTrue(multi.attempted_observation_weakening)
+        self.assertTrue(multi.attempted_premise_strengthening)
+        # NaN work cap/count rejected by schema.
+        with self.assertRaises(SchemaError):
+            ResourceMetrics(work_units=float("nan"))  # type: ignore[arg-type]
+        # Exact integer work quantile preserves precision above 2^53.
+        big_work = (1 << 55) + 7
+        big_task = PublicTask(
+            task_id=self.task_id,
+            track=Track.SUPPLIED_ENTRY,
+            subjects=self.subjects,
+            binding=self.binding,
+            max_wall_seconds=60.0,
+            max_work_units=big_work + 100,
+        )
+        big_rec = adjudicate_submission(
+            big_task,
+            self.pub,
+            self.truth_pos,
+            self._valid_sub(metrics=ResourceMetrics(wall_seconds=1.0, work_units=big_work)),
+            discovery_root=self.disc,
+            verifier_fn=self._verifier,
+        )
+        self.assertEqual(
+            compute_metrics(frozenset({self.task_id}), (big_rec,))["work_median"],
+            big_work,
+        )
         # resamples <= 0 rejected.
         with self.assertRaises(SchemaError):
             family_bootstrap_rate_ci((ok,), resamples=0)
@@ -525,6 +628,9 @@ class BlindHarnessSelfTests(unittest.TestCase):
             track=Track.SUPPLIED_ENTRY,
             subject_sha256s=(self.sha_a, self.sha_b),
             entry_pcs=(0x401000, 0x402000),
+            subject_abis=("sysv", "sysv"),
+            subject_instruction_policies=("proof", "proof"),
+            subject_memory_models=("flat", "flat"),
             target_arch="x86_64",
             requested_domain_min_len=8,
             requested_domain_max_len=64,

@@ -16,6 +16,15 @@ from .schema import (
 )
 
 
+def _censored_quantile_int(values: list[int], total_count: int, q: float) -> int | float:
+    """Compute exact integer quantile over full population; returns +inf if censored."""
+    if total_count == 0:
+        return 0
+    idx = min(total_count - 1, max(0, math.ceil(q * total_count) - 1))
+    ordered = sorted(values)
+    return ordered[idx] if idx < len(ordered) else math.inf
+
+
 def _censored_quantile(values: list[float], total_count: int, q: float) -> float:
     """Compute quantile over the full task population, treating missing/unsolved as +inf."""
     if total_count == 0:
@@ -79,7 +88,7 @@ def compute_metrics(
     false_disc = [r for r in positives if r.outcome == OutcomeKind.REPLAYED_DIFFERENCE]
 
     solved_times = [r.metrics.wall_seconds for r in records if _is_correct_outcome(r)]
-    solved_work = [float(r.metrics.work_units) for r in records if _is_correct_outcome(r)]
+    solved_work = [r.metrics.work_units for r in records if _is_correct_outcome(r)]
 
     families: dict[str, list[AdjudicatedRecord]] = defaultdict(list)
     for r in records:
@@ -135,8 +144,8 @@ def compute_metrics(
         "time_p90_s": _censored_quantile(solved_times, len(records), 0.90),
         "time_p99_s": _censored_quantile(solved_times, len(records), 0.99),
         "time_max_s": _censored_quantile(solved_times, len(records), 1.00),
-        "work_median": _censored_quantile(solved_work, len(records), 0.50),
-        "work_p90": _censored_quantile(solved_work, len(records), 0.90),
+        "work_median": _censored_quantile_int(solved_work, len(records), 0.50),
+        "work_p90": _censored_quantile_int(solved_work, len(records), 0.90),
         "per_family_success": per_family_success,
         "macro_family_success": macro_success,
         "outcome_counts": dict(sorted(Counter(r.outcome.value for r in records).items())),
@@ -160,6 +169,12 @@ def compute_paired_transitions(
     regressions: list[dict[str, str | None]] = []
     for tid in sorted(lmap):
         la, ra = lmap[tid], rmap[tid]
+        if (
+            la.expected != ra.expected
+            or la.implementation_family != ra.implementation_family
+            or la.stratum != ra.stratum
+        ):
+            raise SchemaError(f"paired arms disagree on ground truth for {tid!r}")
         key = f"{la.outcome.value}->{ra.outcome.value}"
         transitions[key] += 1
         solved_l = _is_correct_outcome(la)
