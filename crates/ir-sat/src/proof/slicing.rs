@@ -103,6 +103,7 @@ pub struct Miter<T> {
     violations: Vec<Violation<T>>,
     original_bad: Option<T>,
     prerequisites: Box<[QueryId]>,
+    required_invocation: Option<u32>,
     spans: BTreeMap<usize, Span>,
 }
 
@@ -124,6 +125,7 @@ pub enum Evidence {
 #[derive(Debug)]
 pub struct Refutation<'a, T> {
     miter: &'a Miter<T>,
+    invocation: Option<u32>,
     evidence: Evidence,
 }
 
@@ -244,6 +246,7 @@ impl Miter<ExprId> {
     /// Capture before lowering. Only RejectAny has violation slots. Every
     /// prerequisite is either an earlier slot of this batch or an independently
     /// refuted query under no stronger premises and the identical domain.
+    /// The first external proof binds this batch to its exact lowering.
     pub fn capture(
         plan: &RawObligationPlan,
         id: QueryId,
@@ -260,6 +263,7 @@ impl Miter<ExprId> {
         let roots = q.plan.roots();
         let fixed = &roots[..roots.len() - q.plan.assumptions().len()];
         let mut prerequisites = BTreeSet::new();
+        let mut required_invocation = None;
         let mut violations = Vec::with_capacity(ids.len());
         for (i, &oid) in ids.iter().enumerate() {
             let goal = &plan.obligations()[oid.index()].goal;
@@ -284,6 +288,10 @@ impl Miter<ExprId> {
                             })
                     })
                     .ok_or(Error::InvalidContext)?;
+                let invocation = proof.invocation.ok_or(Error::InvalidContext)?;
+                if *required_invocation.get_or_insert(invocation) != invocation {
+                    return Err(Error::InvalidContext);
+                }
                 prerequisites.insert(proof.miter.query.ok_or(Error::InvalidContext)?.index());
             }
             violations.push(Violation {
@@ -305,6 +313,7 @@ impl Miter<ExprId> {
                 .collect(),
             violations,
             original_bad: roots.last().copied(),
+            required_invocation,
             spans: BTreeMap::new(),
             prerequisites: prerequisites
                 .into_iter()
@@ -368,8 +377,14 @@ impl Miter<ExprId> {
         limits: Limits,
     ) -> Result<Outcome<'_, ExprId>, Error> {
         lowered.check_arena(raw, s)?;
+        let invocation = lowered.independent_invocation.ok_or(Error::InvalidTerm)?;
+        if self.required_invocation.is_some_and(|id| id != invocation) {
+            return Err(Error::InvalidContext);
+        }
         let plan = self.partition(raw, limits)?;
-        self.run(s, budget, plan, |s, id| lowered.term(s, id))
+        self.run(s, budget, plan, Some(invocation), |s, id| {
+            lowered.term(s, id)
+        })
     }
 }
 
@@ -438,6 +453,7 @@ impl Miter<Term> {
             violations: Vec::with_capacity(violations.size_hint().0),
             original_bad: None,
             prerequisites: Box::default(),
+            required_invocation: None,
             spans: BTreeMap::new(),
         };
         for v in violations {
@@ -463,7 +479,16 @@ impl Miter<Term> {
                     {
                         return Err(Error::InvalidTerm);
                     }
-                    let allowed = span.permission().allowed(s, &span.layout)?;
+                    // Fast containment uses bv64; exact lanes add at the
+                    // native pointer width. Both must describe the same ring.
+                    let permission = span.permission();
+                    for &slice in permission.spans(&span.layout) {
+                        slice.check(s)?;
+                        if s.sort(slice.base()) != s.sort(span.address) {
+                            return Err(Error::InvalidTerm);
+                        }
+                    }
+                    let allowed = permission.allowed(s, &span.layout)?;
                     let denied = s.not(allowed);
                     let fast = s.and2(span.reach, denied);
                     batch.spans.insert(batch.violations.len(), span);
@@ -501,7 +526,7 @@ impl Miter<Term> {
         limits: Limits,
     ) -> Result<Outcome<'_, Term>, Error> {
         let plan = self.partition(s, limits)?;
-        self.run(s, budget, plan, |_, term| Ok(term))
+        self.run(s, budget, plan, None, |_, term| Ok(term))
     }
 
     /// Replace exactly the matching fast assertion, not its ID or dependency
@@ -520,6 +545,7 @@ impl Miter<Term> {
             let any = s.or(&lanes);
             Ok(s.and2(span.reach, any))
         })??;
+        lemma::reserve(s, budget, 0)?;
         self.violations[slot].assertion = exact;
         self.spans.remove(&slot);
         Ok(())
@@ -595,9 +621,13 @@ impl<T: Copy + Ord> Miter<T> {
             let mut selected = BTreeSet::new();
             // Every earlier cone is already transitively closed.
             for &dep in v.dependencies.iter() {
+                fuel = fuel.saturating_sub(1);
+                if fuel == 0 {
+                    return Ok(Plan::Monolithic);
+                }
                 if let Some(slot) = self.slot(dep) {
                     let inherited = &cones[slot];
-                    fuel = fuel.saturating_sub(inherited.len() + 1);
+                    fuel = fuel.saturating_sub(inherited.len());
                     if fuel == 0 {
                         return Ok(Plan::Monolithic);
                     }
@@ -662,6 +692,7 @@ impl<T: Copy + Ord> Miter<T> {
         s: &mut Solver,
         budget: &mut AttemptBudget,
         plan: Plan,
+        invocation: Option<u32>,
         lower: impl Fn(&Terms, T) -> Result<Term, Error>,
     ) -> Result<Outcome<'_, T>, Error> {
         lemma::reserve(s, budget, 0)?;
@@ -738,6 +769,7 @@ impl<T: Copy + Ord> Miter<T> {
             if won.len() == count {
                 return Ok(Outcome::Unsat(Refutation {
                     miter: self,
+                    invocation,
                     evidence: Evidence::CompleteCover(won),
                 }));
             }
@@ -746,6 +778,7 @@ impl<T: Copy + Ord> Miter<T> {
         match check(None, attempt)? {
             SolveResult::Unsat(proof) => Ok(Outcome::Unsat(Refutation {
                 miter: self,
+                invocation,
                 evidence: Evidence::Monolithic(proof),
             })),
             SolveResult::Sat(model) => Ok(Outcome::FullSat(model)),

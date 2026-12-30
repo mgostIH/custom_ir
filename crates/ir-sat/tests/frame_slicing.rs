@@ -1,13 +1,14 @@
 use arch_common::MachineTarget;
 use ir_core::{
-    ast::{BlockId, ContextId as Mode},
+    ast::{BlockId, ContextId as Mode, RegId},
     provenance::Address,
 };
 use ir_sat::proof::{
-    AttemptBudget, BvVal, ContextArena, ContextId, Error, Exhaustion, ExprId, Goal, Layout,
-    ObligationId, Origin, QueryAttempt, QueryKind, QueryOutcome, QueryPurpose, QueryRun, RawArena,
-    RawGoal, RawObligationPlan, RawOp, RawOwner, RawRole, RawSort, Slice, Solver, SourceId, Term,
-    Terms, Universal, WitnessKind, Work,
+    AttemptBudget, BoundarySlot, BvVal, ContextArena, ContextId, Error, Exhaustion, ExprId, Goal,
+    Layout, ObligationId, Origin, Peaks, Procedure, QueryAttempt, QueryKind, QueryOutcome,
+    QueryPurpose, QueryRun, RawArena, RawGoal, RawObligationPlan, RawOp, RawOwner,
+    RawProcedurePlan, RawRole, RawSort, Slice, Solver, SourceId, Term, Terms, Universal,
+    WitnessKind, Work,
     frame_lemmas::{Access, CheckedConsequence, Claim, Coverage, Frame, Scope},
     slicing::{
         Evidence, Limits, LiveAssertion, Miter, Outcome, Partition, Plan, Span, Violation,
@@ -541,6 +542,69 @@ fn byte_ghost_map_fires_only_its_own_binder_not_a_ram_frame() -> Result<(), Erro
     Ok(())
 }
 
+#[test]
+fn based_ram_and_logical_map_use_different_keys_even_after_store_forwarding() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let ram = s.declare_array("ram", 64, 8);
+    let p = s.declare_array("P", 64, 8);
+    let zero = s.bv_zero(64);
+    let one = s.bv_u64(1, 64);
+    let base = s.bv_u64(16, 64);
+    let value = s.declare_bv("v", 8);
+    let ram_at_base = s.select(ram, base);
+    let p0 = s.select(p, zero);
+    let p_at_base = s.select(p, base);
+    let equal = s.eq(ram_at_base, p0);
+    let different = s.not(equal);
+    for arrays in [(ram, p), (s.store(ram, one, value), s.store(p, one, value))] {
+        let fact = Universal::new(&mut s, "mixed", zero, one, |s, j| {
+            let at = s.bvadd(base, j);
+            let a = s.select(arrays.0, at);
+            let b = s.select(arrays.1, j);
+            Ok(s.eq(a, b))
+        })?
+        .relative_to(&s, base)?;
+        for read in [ram_at_base, p0] {
+            let known = fact.selected_instances(&mut s, &[read])?;
+            assert!(matches!(
+                s.check_sat_assuming(&[known, different]),
+                SolveResult::Unsat(_)
+            ));
+        }
+        let unrelated = fact.selected_instances(&mut s, &[p_at_base])?;
+        assert!(matches!(
+            s.check_sat_assuming(&[unrelated, different]),
+            SolveResult::Sat(_)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn forwarded_store_miss_triggers_the_original_universal() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let a = s.declare_array("A", 64, 8);
+    let zero = s.bv_zero(64);
+    let one = s.bv_u64(1, 64);
+    let byte = s.bv_zero(8);
+    let value = s.declare_bv("v", 8);
+    let updated = s.store(a, one, value);
+    let fact = Universal::new(&mut s, "prefix", zero, one, |s, j| {
+        let read = s.select(updated, j);
+        Ok(s.eq(read, byte))
+    })?;
+    let read = s.select(updated, zero);
+    assert_eq!(read, s.select(a, zero));
+    let known = fact.selected_instances(&mut s, &[read])?;
+    let eq = s.eq(read, byte);
+    let violation = s.not(eq);
+    assert!(matches!(
+        s.check_sat_assuming(&[known, violation]),
+        SolveResult::Unsat(_)
+    ));
+    Ok(())
+}
+
 fn plan(raw: RawArena) -> RawObligationPlan {
     RawObligationPlan::new(
         SourceId {
@@ -764,6 +828,125 @@ fn guard_memory_and_prerequisite_support_are_transitively_closed() -> Result<(),
 }
 
 #[test]
+fn aliasing_machine_bindings_cannot_refute_an_independent_raw_query() -> Result<(), Error> {
+    use ir_sat::receipt::{MachineKind, Program};
+    let program = Program::supplied(
+        Address {
+            context: Mode(0),
+            pc: 0x1000,
+        },
+        MachineKind::X86SysVElf64,
+        MachineTarget::X86_SYSV.abi(),
+        ir_core::text::parse("fn @get() -> bv64 { entry: %0:bv64 = read_reg[0, bv64]\n ret %0 }")
+            .map_err(Error::Unsupported)?,
+    )
+    .map_err(Error::Unsupported)?;
+    let mut raw = RawArena::new(&[None])?;
+    let ctx = raw.contexts().id(0)?;
+    let x = raw.declare(ctx, RawOwner::Boundary, "x", RawSort::bv(64)?)?;
+    let y = raw.declare(ctx, RawOwner::Boundary, "y", RawSort::bv(64)?)?;
+    let tt = raw.boolean(true);
+    let eq = raw.apply(RawOp::Eq, &[x.expr(), y.expr()])?;
+    let neq = raw.apply(RawOp::Not, &[eq])?;
+    let mut p = RawObligationPlan::new(SourceId::new(&program, 0), raw);
+    let id = p.obligation(ctx, goal(neq, &[]))?;
+    let q = p.query(ctx, &[tt], &[], QueryPurpose::RejectAny(Box::new([id])))?;
+    let reg = BoundarySlot::EntryRegister(RegId(0));
+    let procedure =
+        RawProcedurePlan::new(p, Box::new([(x, reg), (y, reg)]), tt, tt, Box::default())?;
+    let p = procedure.obligations();
+    let m = Miter::capture(p, q, &[])?;
+    let mut s = Solver::new();
+    let live = Procedure::new(&mut s, &program)?;
+    let aliased = procedure.lower(&mut s, &live)?;
+    assert_eq!(aliased.term(&s, neq)?, s.ff());
+    let raw = p.arena().expressions();
+    assert!(matches!(
+        m.solve(raw, &aliased, &mut s, &mut budget(), Limits::default()),
+        Err(Error::InvalidTerm)
+    ));
+    let independent = p.lower(&mut s)?;
+    assert!(matches!(
+        m.solve(raw, &independent, &mut s, &mut budget(), Limits::default())?,
+        Outcome::FullSat(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn external_dependencies_share_one_lowering_and_consume_support_fuel() -> Result<(), Error> {
+    let mut raw = RawArena::new(&[None])?;
+    let ctx = raw.contexts().id(0)?;
+    let x = var(&mut raw, ctx, "x")?;
+    let y = var(&mut raw, ctx, "y")?;
+    let nx = raw.apply(RawOp::Not, &[x])?;
+    let ny = raw.apply(RawOp::Not, &[y])?;
+    let mut p = plan(raw);
+    let premises = [p.premise(ctx, x)?, p.premise(ctx, y)?];
+    let deps = (0..32)
+        .map(|_| p.obligation(ctx, goal(nx, &[])))
+        .collect::<Result<Vec<_>, _>>()?;
+    let other = p.obligation(ctx, goal(ny, &[]))?;
+    let a = p.obligation(ctx, goal(nx, &deps))?;
+    let b = p.obligation(ctx, goal(ny, &[other]))?;
+    let q1 = p.query(ctx, &[], &premises, QueryPurpose::RejectAny(deps.into()))?;
+    let q2 = p.query(
+        ctx,
+        &[],
+        &premises,
+        QueryPurpose::RejectAny(Box::new([other])),
+    )?;
+    let join = p.query(
+        ctx,
+        &[],
+        &premises,
+        QueryPurpose::RejectAny(Box::new([a, b])),
+    )?;
+    let left = Miter::capture(&p, q1, &[])?;
+    let right = Miter::capture(&p, q2, &[])?;
+    let raw = p.arena().expressions();
+    let mut s = Solver::new();
+    let first = p.lower(&mut s)?;
+    let second = p.lower(&mut s)?;
+    let mut attempt = budget();
+    let limits = Limits::default();
+    let Outcome::Unsat(l) = left.solve(raw, &first, &mut s, &mut attempt, limits)? else {
+        panic!("x implies x")
+    };
+    let Outcome::Unsat(alien) = right.solve(raw, &second, &mut s, &mut attempt, limits)? else {
+        panic!("y implies y")
+    };
+    assert!(matches!(
+        Miter::capture(&p, join, &[&l, &alien]),
+        Err(Error::InvalidContext)
+    ));
+    let Outcome::Unsat(r) = right.solve(raw, &first, &mut s, &mut attempt, limits)? else {
+        panic!("y implies y")
+    };
+    let m = Miter::capture(&p, join, &[&l, &r])?;
+    assert!(matches!(
+        m.solve(raw, &second, &mut s, &mut attempt, limits),
+        Err(Error::InvalidContext)
+    ));
+    assert_eq!(
+        m.partition(
+            raw,
+            Limits {
+                max_support_work: 24,
+                ..limits
+            }
+        )?,
+        Plan::Monolithic
+    );
+    assert!(matches!(m.partition(raw, limits)?, Plan::CompleteCover(_)));
+    assert!(matches!(
+        m.solve(raw, &first, &mut s, &mut attempt, limits)?,
+        Outcome::Unsat(_)
+    ));
+    Ok(())
+}
+
+#[test]
 fn unproved_prerequisites_and_witness_queries_cannot_enter_the_cover() -> Result<(), Error> {
     let mut raw = RawArena::new(&[None])?;
     let ctx = raw.contexts().id(0)?;
@@ -968,6 +1151,103 @@ fn planning_caps_fall_back_and_solver_fuel_is_aggregate() -> Result<(), Error> {
         ));
         assert_eq!(attempt.spent().checker_work, checker_work);
     }
+    Ok(())
+}
+
+fn live_span(
+    s: &mut Terms,
+    raw: &Miter<ExprId>,
+    address: Term,
+    permitted: Slice,
+    write: bool,
+) -> Result<Miter<Term>, Error> {
+    let reach = s.tt();
+    let mut layout = Layout::default();
+    if write {
+        layout.modifies.push(permitted);
+    } else {
+        layout.reads.push(permitted);
+    }
+    let transfer = Span {
+        reach,
+        address,
+        bytes: 2,
+        write,
+        layout: Arc::new(layout),
+    };
+    Miter::live(
+        s,
+        raw.context(),
+        reach,
+        &[],
+        [Violation {
+            id: raw.violations()[0].id,
+            assertion: LiveAssertion::Span(transfer),
+            dependencies: Arc::default(),
+        }],
+    )
+}
+
+#[test]
+fn span_permissions_require_the_native_pointer_ring_at_both_limits() -> Result<(), Error> {
+    let (_, raw) = fallback_case(false)?;
+    let mut s = Solver::new();
+    let ram = s.declare_array("ram", 64, 8);
+    let crossing = span(&mut s, ram, u64::from(u32::MAX), 2)?;
+    let narrow = s.bv_u64(u64::from(u32::MAX), 32);
+    assert!(matches!(
+        live_span(&mut s, &raw, narrow, crossing, false),
+        Err(Error::InvalidTerm)
+    ));
+    for (target, width, max) in [
+        (MachineTarget::GBA, 32, u64::from(u32::MAX)),
+        (MachineTarget::X86_SYSV, 64, u64::MAX),
+    ] {
+        let start = s.bv_u64(max - 1, width);
+        let last = s.bv_u64(max, width);
+        let len = s.bv_u64(2, width);
+        let permitted = Slice::new(&mut s, target, ram, start, len)?;
+        let wrong_width = s.bv_zero(if width == 32 { 64 } else { 32 });
+        assert!(matches!(
+            live_span(&mut s, &raw, wrong_width, permitted, true),
+            Err(Error::InvalidTerm)
+        ));
+        for (address, denied) in [(start, false), (last, true)] {
+            let mut m = live_span(&mut s, &raw, address, permitted, true)?;
+            assert_eq!(s.bool_value(m.violations()[0].assertion), Some(denied));
+            m.refine_span(&mut s, &mut budget(), 0)?;
+            assert_eq!(s.bool_value(m.violations()[0].assertion), Some(denied));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_live_node_reservation_does_not_consume_a_span() -> Result<(), Error> {
+    let (_, raw) = fallback_case(false)?;
+    let mut s = Solver::new();
+    let ram = s.declare_array("ram", 64, 8);
+    let permitted = span(&mut s, ram, 100, 8)?;
+    let address = s.declare_bv("address", 64);
+    let mut m = live_span(&mut s, &raw, address, permitted, false)?;
+    let fast = m.violations()[0].assertion;
+    let mut limited = budget().with_peaks(Peaks {
+        live_nodes: s.len() as u64,
+        retained_bytes: u64::MAX,
+    });
+    assert_eq!(
+        m.refine_span(&mut s, &mut limited, 0),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+    );
+    assert_eq!(m.violations()[0].assertion, fast);
+    m.refine_span(&mut s, &mut budget(), 0)?;
+    let last = s.bv_u64(107, 64);
+    let at_end = s.eq(address, last);
+    let allowed = s.not(m.violations()[0].assertion);
+    assert!(matches!(
+        s.check_sat_assuming(&[at_end, allowed]),
+        SolveResult::Unsat(_)
+    ));
     Ok(())
 }
 

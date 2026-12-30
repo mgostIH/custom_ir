@@ -3,7 +3,7 @@
 
 use super::{BvVal, Error, Sort, Term, Terms};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroU16,
     sync::{
         Arc,
@@ -395,9 +395,14 @@ impl RawExprArena {
                 return Err(Error::InvalidTerm);
             }
         }
+        // Machine substitutions may legitimately alias. Only an injective
+        // renaming preserves independent raw declarations for standalone VCs.
+        let mut variables = HashSet::new();
+        let independent = bound.values().all(|&t| s.is_var(t) && variables.insert(t));
         let mut lowering = Lowering {
             raw: self.id,
             solver: s.arena_id(),
+            independent_invocation: independent.then(fresh_arena),
             terms: Vec::with_capacity(order.len()),
         };
         for id in order {
@@ -551,6 +556,7 @@ impl RawArena {
 pub struct Lowering {
     raw: u32,
     solver: u64,
+    pub(super) independent_invocation: Option<u32>,
     // Topological order is increasing raw index, with unreachable gaps.
     terms: Vec<(u32, Term)>,
 }
