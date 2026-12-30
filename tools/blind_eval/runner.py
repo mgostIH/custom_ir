@@ -90,36 +90,68 @@ def _checked_abs_root(path: Path, label: str) -> Path:
     return path if path.is_absolute() else (Path.cwd() / path)
 
 
+def _kernel_overflow_uid() -> int | None:
+    try:
+        return int(Path("/proc/sys/kernel/overflowuid").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _ancestors_safe(candidate: Path, uid: int, overflow_uid: int | None) -> bool:
+    """Ensure every path component from `candidate` up to `/` resists directory swaps."""
+    # If the kernel's overflowuid equals our euid, ownership cannot be distinguished
+    # from unmapped foreign owners.
+    if overflow_uid is not None and uid == overflow_uid:
+        return False
+    # Check the leaf strictly: must be owned by root (0) or euid, non-symlink, and
+    # either owner-private (no group/other write) or sticky.
+    for depth, node in enumerate((candidate, *candidate.parents)):
+        if node.is_symlink() or not node.is_dir():
+            return False
+        try:
+            st = os.lstat(node)
+        except OSError:
+            return False
+        is_leaf = depth == 0
+        sticky = bool(st.st_mode & stat.S_ISVTX)
+        owner_private = (st.st_mode & 0o022) == 0
+        if is_leaf:
+            if st.st_uid not in (0, uid):
+                return False
+            if not (owner_private or sticky):
+                return False
+        else:
+            # Ancestors must be non-writable by others unless sticky; reject unmapped
+            # owners except sticky system `/tmp` where unprivileged user namespaces map
+            # host root to overflowuid.
+            if not (owner_private or sticky):
+                return False
+            if st.st_uid not in (0, uid):
+                is_sticky_sys_tmp = (
+                    overflow_uid is not None
+                    and st.st_uid == overflow_uid
+                    and sticky
+                    and node in (Path("/tmp"), Path("/var/tmp"))
+                )
+                if not is_sticky_sys_tmp:
+                    return False
+    return True
+
+
 def _trusted_snapshot_parent(cache_root: Path, explicit: Path | None = None) -> Path:
     """Select an explicit verifiably-owned temp parent outside `cache_root`."""
     uid = os.geteuid()
+    overflow_uid = _kernel_overflow_uid()
     resolved_cache = cache_root.resolve(strict=False)
     candidates = (explicit,) if explicit is not None else (Path("/tmp"), Path("/var/tmp"), cache_root.parent)
     for candidate in candidates:
         if candidate is None or candidate.is_symlink() or not candidate.is_dir():
             continue
-        try:
-            st = os.lstat(candidate)
-        except OSError:
-            continue
         resolved = candidate.resolve(strict=False)
         if resolved == resolved_cache or resolved_cache in resolved.parents:
             continue
-        # Only root (0) or current euid are trusted owners (never overflowuid 65534).
-        if st.st_uid not in (0, uid):
+        if not _ancestors_safe(candidate, uid, overflow_uid):
             continue
-        if resolved in resolved_cache.parents:
-            # Allowing a parent of `cache_root` is safe only when it is owner-private
-            # (never group/other writable) or root-owned sticky.
-            sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
-            owner_private = st.st_uid == uid and (st.st_mode & 0o022) == 0
-            if not (sticky_root or owner_private):
-                continue
-        else:
-            sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid in (0, uid)
-            owner_private = st.st_uid == uid and (st.st_mode & 0o022) == 0
-            if not (sticky_root or owner_private):
-                continue
         if os.access(candidate, os.W_OK | os.X_OK):
             return candidate
     raise SchemaError("no verifiably owned sticky or owner-only temp parent available")
