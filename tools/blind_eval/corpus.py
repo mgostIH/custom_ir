@@ -17,25 +17,27 @@ import random
 import re
 import secrets
 import shutil
-import stat
 import subprocess
 import tempfile
 
 from tools.blind_harness.adjudicate import (
     CorpusValidationError,
     _check_subject_images,
-    _with_immutable_snapshots,
+    _immutable_snapshots,
     materialize_public_package,
     validate_corpus_partitions,
     validate_negative_twin,
 )
+from tools.blind_harness.files import ancestors_safe, kernel_overflow_uid
 from tools.blind_harness.schema import (
     EvaluationBinding,
     ExpectedOutcome,
     GroundTruth,
+    IncompleteReason,
     PositiveGroundTruth,
     PrivateWitness,
     PublicTask,
+    ReplayResult,
     SubjectDescriptor,
     Track,
 )
@@ -50,7 +52,19 @@ ADDR_GUARD_POLICY = "canonical48_no_overread_v1"
 LIFTING_POLICY = "x86_64_fixed_fetch_v1"
 SUPPORTED_FRAGMENT = "x86_64_sse_ssse3_scalar_v1"
 MEMORY_MODEL = "flat_byte_ram_disjoint_io_v1"
-CORPUS_MARKER = ".blind_eval_corpus_v1"
+CONTRACT_VERSION = "w7_disjoint_io_v2"
+CORPUS_MARKER = ".blind_eval_corpus_v2"
+OBSERVATION_NAME = "RAX,out[0..64];initial_out=shared_arbitrary:v2"
+OBSERVATION_DIGEST = hashlib.sha256(OBSERVATION_NAME.encode("ascii")).hexdigest()
+
+# These are experiments, not restrictions on the quantified initial output.
+# All three values are different at *each* position, including positions 0 and 63.
+OUT_FILLS = (b"\xa5" * 64, b"\x5a" * 64, bytes(range(64)))
+REPLAY_POLICY = {
+    "initial_out_hex": [fill.hex() for fill in OUT_FILLS],
+    "logical_min_divergences": 1,
+    "robust_min_divergences": 2,
+}
 
 # Full 2x2 compiler x optimization matrix; honestly labeled "controlled" because all
 # kernels share the synthetic freestanding single-function ABI (no uncurated real binaries).
@@ -87,13 +101,15 @@ static int hexval(char c) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 5 || strlen(argv[4]) != 128) return 2;
     const char *elf_path = argv[1];
     const char *hex = argv[2];
-    int fd = open(elf_path, O_RDONLY);
+    uint64_t entry = strtoull(argv[3], NULL, 16);
+    int fd = open(elf_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return 3;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Elf64_Ehdr)) { close(fd); return 3; }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 0777) != 0400 ||
+        st.st_size < (off_t)sizeof(Elf64_Ehdr)) { close(fd); return 3; }
     size_t fsz = (size_t)st.st_size;
     uint8_t *img = (uint8_t *)malloc(fsz);
     if (!img) { close(fd); return 3; }
@@ -108,7 +124,7 @@ int main(int argc, char **argv) {
     memcpy(&eh, img, sizeof(eh));
     if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
         eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_type != ET_EXEC || eh.e_machine != EM_X86_64 ||
-        eh.e_phentsize < sizeof(Elf64_Phdr) || eh.e_phoff > fsz ||
+        eh.e_entry != entry || eh.e_phentsize < sizeof(Elf64_Phdr) || eh.e_phoff > fsz ||
         (size_t)eh.e_phnum > (fsz - eh.e_phoff) / eh.e_phentsize) {
         free(img);
         return 4;
@@ -133,7 +149,7 @@ int main(int argc, char **argv) {
         uint64_t seg_start = ph.p_vaddr & ~pmask;
         uint64_t seg_end = (seg_end_raw + pmask) & ~pmask;
         if (seg_end <= seg_start) { free(img); return 5; }
-        if ((ph.p_flags & PF_X) && eh.e_entry >= ph.p_vaddr && eh.e_entry < seg_end_raw) {
+        if ((ph.p_flags & PF_X) && entry >= ph.p_vaddr && entry - ph.p_vaddr < ph.p_filesz) {
             entry_ok = 1;
         }
         if (seg_start < min_page) min_page = seg_start;
@@ -189,8 +205,12 @@ int main(int argc, char **argv) {
         in_buf[i] = (uint8_t)((hi << 4) | lo);
     }
     uint8_t out_buf[64];
-    memset(out_buf, 0xa5, sizeof(out_buf));
-    entry_fn fn = (entry_fn)(uintptr_t)eh.e_entry;
+    for (size_t i = 0; i < sizeof(out_buf); ++i) {
+        int hi = hexval(argv[4][2 * i]), lo = hexval(argv[4][2 * i + 1]);
+        if (hi < 0 || lo < 0) { free(in_buf); return 8; }
+        out_buf[i] = (uint8_t)((hi << 4) | lo);
+    }
+    entry_fn fn = (entry_fn)(uintptr_t)entry;
     uint64_t ret = fn(in_buf, (uint64_t)len, out_buf);
     free(in_buf);
     printf("%016llx ", (unsigned long long)ret);
@@ -285,18 +305,71 @@ def _build_stripped_elf_loader(work: Path) -> Path:
 
 
 def _exec_stripped_elf_observed(
-    loader: Path, elf_path: Path, input_hex: str, observed_out_len: int
+    loader: Path, elf_path: Path, entry_pc: int, input_hex: str, fill: bytes
 ) -> tuple[str, str]:
-    proc = subprocess.run([str(loader), str(elf_path), input_hex], capture_output=True, text=True)
+    proc = subprocess.run(
+        [str(loader), str(elf_path), input_hex, hex(entry_pc), fill.hex()],
+        capture_output=True, text=True, timeout=5,
+    )
     if proc.returncode != 0:
         raise CorpusValidationError(
             f"stripped ELF execution failed for {elf_path.name} rc={proc.returncode}: {proc.stderr.strip()}"
         )
     parts = proc.stdout.strip().split()
-    if len(parts) != 2 or len(parts[1]) != 128:
+    if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{16} [0-9a-f]{128}\n", proc.stdout):
         raise CorpusValidationError(f"malformed loader output for {elf_path.name}")
-    obs_bytes = max(0, min(64, observed_out_len))
-    return (parts[0], parts[1][: obs_bytes * 2])
+    return parts[0], parts[1]
+
+
+def _replay_input(
+    loader: Path, paths: tuple[Path, ...], binding: EvaluationBinding, input_hex: str,
+) -> ReplayResult:
+    """Compare complete outcomes from both bound entries, never a private projection."""
+    if (
+        binding.contract_version != CONTRACT_VERSION
+        or binding.observation_name != OBSERVATION_NAME
+        or binding.observation_digest != OBSERVATION_DIGEST
+        or binding.environment_policy != ENV_POLICY
+        or binding.address_guard_policy != ADDR_GUARD_POLICY
+        or binding.lifting_policy != LIFTING_POLICY
+        or binding.subject_abis != (ENV_POLICY, ENV_POLICY)
+        or binding.subject_memory_models != (MEMORY_MODEL, MEMORY_MODEL)
+        or binding.subject_instruction_policies != (LIFTING_POLICY, LIFTING_POLICY)
+        or binding.target_arch != "x86_64"
+        or binding.supported_fragment != SUPPORTED_FRAGMENT
+        or len(paths) != 2
+    ):
+        return ReplayResult((), 1, IncompleteReason.UNSUPPORTED_ENVIRONMENT)
+    # Linux's per-argument limit bounds concrete replay, never the theorem domain.
+    if len(input_hex) >= 131072:
+        return ReplayResult((), 1, IncompleteReason.REPLAY_BUDGET)
+    diverged: list[bool] = []
+    work = 0
+    try:
+        for fill in OUT_FILLS:
+            work += 1
+            left = _exec_stripped_elf_observed(loader, paths[0], binding.entry_pcs[0], input_hex, fill)
+            work += 1
+            right = _exec_stripped_elf_observed(loader, paths[1], binding.entry_pcs[1], input_hex, fill)
+            diverged.append(left != right)
+    except subprocess.TimeoutExpired:
+        return ReplayResult(tuple(diverged), work, IncompleteReason.REPLAY_BUDGET)
+    except (OSError, CorpusValidationError):
+        return ReplayResult(tuple(diverged), work, IncompleteReason.REPLAY_INCONCLUSIVE)
+    return ReplayResult(tuple(diverged), work)
+
+
+def _spec_digest(spec: FamilySpec, salt: str, ref_digest: str) -> str:
+    # Salt protects the private family identity. Neither side's polarity nor
+    # the particular compiler participates in this semantic commitment.
+    statement = {
+        "contract_version": CONTRACT_VERSION, "salt": salt, "spec": spec.spec_name,
+        "reference_sha256": ref_digest, "observation_sha256": OBSERVATION_DIGEST,
+        "min_len": spec.min_len, "max_len": spec.max_len, "requires_total": spec.requires_total,
+        "abi": ENV_POLICY, "memory_model": MEMORY_MODEL, "address_guard": ADDR_GUARD_POLICY,
+        "lifter": LIFTING_POLICY, "fragment": SUPPORTED_FRAGMENT,
+    }
+    return _sha256_text(json.dumps(statement, sort_keys=True, separators=(",", ":"), allow_nan=False))
 
 
 def _verify_no_symbols_or_leaks(
@@ -319,7 +392,6 @@ def _verify_no_symbols_or_leaks(
     forbidden_tokens = (
         spec.family_id,
         spec.spec_name,
-        spec.observation_name,
         spec.mutation_desc,
         spec.disagreement_desc,
         "subject_entry",
@@ -342,38 +414,6 @@ def _verify_no_symbols_or_leaks(
         rs = str(root).lower()
         if rs and rs in pub_low:
             raise CorpusValidationError(f"public_task.json leaked root path {root}")
-
-
-def kernel_overflow_uid() -> int | None:
-    try:
-        return int(Path("/proc/sys/kernel/overflowuid").read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return None
-
-
-def ancestors_safe(candidate: Path, uid: int, overflow_uid: int | None) -> bool:
-    """Ensure every existing path component from `candidate` up to `/` is verifiably owned.
-
-    Fails closed when `/proc/sys/kernel/overflowuid` is unreadable, when
-    `overflow_uid` is `0` or `uid`, or when any component is a symlink, unmapped,
-    or group/other-writable without the sticky bit.
-    """
-    if overflow_uid is None or overflow_uid in (0, uid):
-        return False
-    for node in (candidate, *candidate.parents):
-        if node.is_symlink() or not node.is_dir():
-            return False
-        try:
-            st = os.lstat(node)
-        except OSError:
-            return False
-        sticky = bool(st.st_mode & stat.S_ISVTX)
-        owner_private = (st.st_mode & 0o022) == 0
-        if st.st_uid not in (0, uid):
-            return False
-        if not (owner_private or sticky):
-            return False
-    return True
 
 
 def _validate_target_path_before_create(path: Path, label: str) -> Path:
@@ -410,7 +450,7 @@ def _safe_reset_corpus_root(output_root: Path) -> Path:
     abs_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not ancestors_safe(abs_root, os.geteuid(), kernel_overflow_uid()):
         raise CorpusValidationError(f"refusing untrusted output_root {abs_root}")
-    (abs_root / CORPUS_MARKER).write_text("blind-eval-corpus-v1\n", encoding="utf-8")
+    (abs_root / CORPUS_MARKER).write_text("blind-eval-corpus-v2\n", encoding="utf-8")
     return abs_root
 
 
@@ -439,7 +479,7 @@ def build_corpus(
     seen_task_ids: set[str] = set()
     seen_cand_owner: dict[str, tuple[str, str, str]] = {}
 
-    spec_meta: dict[str, tuple[str, str, str]] = {}
+    spec_meta: dict[str, tuple[str, str]] = {}
     for spec in families:
         if not spec.positive_inputs_hex:
             raise CorpusValidationError(f"family {spec.family_id} has no positive input vectors")
@@ -450,11 +490,8 @@ def build_corpus(
                     f"positive vector len={vlen} outside domain [{spec.min_len}, {spec.max_len}] "
                     f"for {spec.family_id}"
                 )
-        spec_meta[spec.family_id] = (
-            _sha256_text(f"{effective_salt}:obs:{spec.observation_name}"),
-            _sha256_text(f"{effective_salt}:spec:{spec.spec_name}:{spec.min_len}:{spec.max_len}"),
-            _sha256_text(spec.ref_c),
-        )
+        ref_digest = _sha256_text(spec.ref_c)
+        spec_meta[spec.family_id] = (_spec_digest(spec, effective_salt, ref_digest), ref_digest)
 
     plan = [
         (spec, compiler, opt_level, stratum, polarity)
@@ -470,9 +507,9 @@ def build_corpus(
         build_root = Path(td)
         loader = _build_stripped_elf_loader(build_root)
         for spec, compiler, opt_level, stratum, polarity in plan:
-            obs_digest, spec_digest, ref_digest = spec_meta[spec.family_id]
-            if True:
-                variant_id = f"{spec.family_id}_{compiler}_{opt_level.lstrip('-')}_{stratum}_{polarity}"
+            spec_digest, ref_digest = spec_meta[spec.family_id]
+            variant_id = f"{spec.family_id}_{compiler}_{opt_level.lstrip('-')}_{stratum}_{polarity}"
+            with tempfile.TemporaryDirectory(dir=build_root) as variant_tmp:
                 if variant_id in seen_variant_ids:
                     raise CorpusValidationError(f"duplicate variant_id {variant_id!r}")
                 seen_variant_ids.add(variant_id)
@@ -488,8 +525,7 @@ def build_corpus(
                     ExpectedOutcome.EQUIVALENT if polarity == "pos" else ExpectedOutcome.DIFFERENT
                 )
 
-                elf_dir = build_root / f"{variant_id}_elf"
-                elf_dir.mkdir(parents=True)
+                elf_dir = Path(variant_tmp)
                 raw_ref = elf_dir / "ref.elf"
                 raw_cand = elf_dir / "cand.elf"
                 ref_pc = _compile_standalone_elf(compiler, opt_level, spec.ref_c, raw_ref)
@@ -517,7 +553,6 @@ def build_corpus(
                 seen_cand_owner.setdefault(res_cand.sha256, owner_key)
 
                 public_spec_name = f"spec-{hashlib.sha256(f'{effective_salt}:{task_id}:spec'.encode()).hexdigest()[:12]}"
-                public_obs_name = f"obs-{hashlib.sha256(f'{effective_salt}:{task_id}:obs'.encode()).hexdigest()[:12]}"
                 subj_ref = SubjectDescriptor(
                     role="reference",
                     image_filename=res_ref.image_filename,
@@ -540,6 +575,7 @@ def build_corpus(
                 )
                 binding = EvaluationBinding(
                     task_id=task_id,
+                    contract_version=CONTRACT_VERSION,
                     track=Track.SUPPLIED_ENTRY,
                     subject_sha256s=(res_ref.sha256, res_cand.sha256),
                     entry_pcs=(ref_pc, cand_pc),
@@ -549,8 +585,8 @@ def build_corpus(
                     target_arch="x86_64",
                     requested_domain_min_len=spec.min_len,
                     requested_domain_max_len=spec.max_len,
-                    observation_digest=obs_digest,
-                    observation_name=public_obs_name,
+                    observation_digest=OBSERVATION_DIGEST,
+                    observation_name=OBSERVATION_NAME,
                     spec_name=public_spec_name,
                     spec_digest=spec_digest,
                     requires_total=spec.requires_total,
@@ -613,45 +649,24 @@ def build_corpus(
 
                 # Verify directly by executing immutable 0o400 hash-verified snapshots
                 # of the stripped public ELF64 images for BOTH polarities.
+                retained: tuple[ReplayResult, ...] = ()
                 if expected == ExpectedOutcome.EQUIVALENT:
                     snapshots, _, img_err = _check_subject_images(pub_task, pub_dir)
                     if img_err is not None:
                         raise CorpusValidationError(f"positive pair {variant_id}: {img_err}")
 
-                    def _check_positive_snaps(
-                        paths: tuple[Path, ...],
-                        _spec: FamilySpec = spec,
-                        _vid: str = variant_id,
-                    ) -> tuple[bool, str]:
-                        for vec_hex in _spec.positive_inputs_hex:
-                            obs_len = _spec.observed_out_len(len(bytes.fromhex(vec_hex)))
-                            out_r = _exec_stripped_elf_observed(loader, paths[0], vec_hex, obs_len)
-                            out_c = _exec_stripped_elf_observed(loader, paths[1], vec_hex, obs_len)
-                            if out_r != out_c:
-                                return (False, f"diverged on {vec_hex}: {out_r} != {out_c}")
-                        return (True, "ok")
-
-                    ok_pos, detail_pos = _with_immutable_snapshots(
-                        snapshots, _check_positive_snaps, snapshot_parent=build_root
-                    )
-                    if not ok_pos:
-                        raise CorpusValidationError(f"stripped positive pair {variant_id} {detail_pos}")
+                    with _immutable_snapshots(snapshots, snapshot_parent=build_root) as paths:
+                        for vec_hex in spec.positive_inputs_hex:
+                            result = _replay_input(loader, paths, binding, vec_hex)
+                            if result.failure or result.logical_difference:
+                                raise CorpusValidationError(
+                                    f"stripped positive pair {variant_id} on {vec_hex}: {result}"
+                                )
                 else:
-                    def _replay_stripped(
-                        paths: tuple[Path, ...],
-                        _b: EvaluationBinding,
-                        w: PrivateWitness,
-                        _spec: FamilySpec = spec,
-                    ) -> tuple[bool, str]:
-                        obs_len = _spec.observed_out_len(len(bytes.fromhex(w.input_bytes_hex)))
-                        out_r = _exec_stripped_elf_observed(loader, paths[0], w.input_bytes_hex, obs_len)
-                        out_c = _exec_stripped_elf_observed(loader, paths[1], w.input_bytes_hex, obs_len)
-                        if out_r != out_c:
-                            return (True, f"{out_r} != {out_c}")
-                        return (False, "equal")
-
-                    validate_negative_twin(
-                        pub_task, pub_dir, truth, _replay_stripped, snapshot_parent=build_root
+                    retained = validate_negative_twin(
+                        pub_task, pub_dir, truth,
+                        lambda paths, b, w: _replay_input(loader, paths, b, w.input_bytes_hex),
+                        snapshot_parent=build_root,
                     )
 
                 tasks.append(CorpusTask(task=pub_task, truth=truth, public_dir=pub_dir))
@@ -663,8 +678,12 @@ def build_corpus(
                         "family": spec.family_id,
                         "spec_name": spec.spec_name,
                         "public_spec_name": public_spec_name,
-                        "observation_name": spec.observation_name,
-                        "public_observation_name": public_obs_name,
+                        "spec_digest": spec_digest,
+                        "observation_name": OBSERVATION_NAME,
+                        "observation_digest": OBSERVATION_DIGEST,
+                        "domain_min_len": spec.min_len,
+                        "domain_max_len": spec.max_len,
+                        "requires_total": spec.requires_total,
                         "partition": spec.partition.value,
                         "compiler": compiler,
                         "opt_level": opt_level,
@@ -680,8 +699,11 @@ def build_corpus(
                                 "input_bytes_hex": w.input_bytes_hex,
                                 "environment_choices": [list(x) for x in w.environment_choices],
                                 "expected_disagreement": w.expected_disagreement,
+                                "diverged_by_fill": replay.diverged,
+                                "logical_difference": replay.logical_difference,
+                                "robust_difference": replay.robust_difference,
                             }
-                            for w in witnesses
+                            for w, replay in zip(witnesses, retained, strict=True)
                         ],
                         "ref_sha256": res_ref.sha256,
                         "cand_sha256": res_cand.sha256,
@@ -691,7 +713,11 @@ def build_corpus(
                 )
 
     validate_corpus_partitions(tuple(truths))
-    manifest_text = json.dumps(manifest_rows, indent=2, sort_keys=True) + "\n"
+    manifest_text = json.dumps(
+        {"schema": "w7_ground_truth_v2", "contract_version": CONTRACT_VERSION,
+         "spec_salt": effective_salt, "replay_policy": REPLAY_POLICY, "tasks": manifest_rows},
+        indent=2, sort_keys=True, allow_nan=False,
+    ) + "\n"
     (private_root / "ground_truth_manifest.json").write_text(manifest_text, encoding="utf-8")
     manifest_sha = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
 

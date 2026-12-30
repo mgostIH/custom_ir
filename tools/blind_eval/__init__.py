@@ -2,9 +2,10 @@
 
 from .corpus import BuiltCorpus, CorpusTask, build_corpus
 from .families import FAMILIES, FamilySpec
-from .runner import EvalReport, run_blind_eval
+from .runner import ArmDriver, EvalReport, run_blind_eval
 
 __all__ = [
+    "ArmDriver",
     "BuiltCorpus",
     "CorpusTask",
     "EvalReport",

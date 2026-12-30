@@ -19,7 +19,6 @@ class FamilySpec:
     partition: Partition
     min_len: int
     max_len: int | None
-    observation_name: str
     spec_name: str
     requires_total: bool
     ref_c: str
@@ -29,21 +28,6 @@ class FamilySpec:
     disagreement_desc: str
     positive_inputs_hex: tuple[str, ...]
     negative_witness_hex: str
-
-    def observed_out_len(self, input_len: int) -> int:
-        if self.observation_name == "ret_and_out1":
-            return 1
-        if self.observation_name == "ret_and_out4":
-            return 4
-        if self.observation_name == "ret_and_out16":
-            return 16
-        if self.observation_name == "ret_and_out_len":
-            cap = self.max_len if self.max_len is not None else 64
-            return min(input_len, cap)
-        if self.observation_name == "ret_and_out_plus3":
-            cap = self.max_len if self.max_len is not None else 32
-            return min(input_len, cap) + 3
-        raise ValueError(f"unknown observation_name {self.observation_name!r}")
 
 
 _COMMON_HEADER = """\
@@ -724,8 +708,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.DEVELOPMENT,
         min_len=0,
         max_len=None,
-        observation_name="ret_and_out4",
-        spec_name="gf2_crc32c_lfsr_v1",
+        spec_name="gf2_crc32c_lfsr_v2",
         requires_total=True,
         ref_c=_GF2_REF,
         pos_c=_GF2_POS,
@@ -740,8 +723,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.DEVELOPMENT,
         min_len=0,
         max_len=None,
-        observation_name="ret_and_out4",
-        spec_name="mod32_affine_mul33_v1",
+        spec_name="mod32_affine_mul33_v2",
         requires_total=True,
         ref_c=_MOD_REF,
         pos_c=_MOD_POS,
@@ -756,8 +738,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.DEVELOPMENT,
         min_len=0,
         max_len=64,
-        observation_name="ret_and_out_len",
-        spec_name="byte_copy_cap64_v1",
+        spec_name="byte_copy_cap64_v2",
         requires_total=True,
         ref_c=_MEMCPY_REF,
         pos_c=_MEMCPY_POS,
@@ -773,8 +754,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.CALIBRATION,
         min_len=0,
         max_len=None,
-        observation_name="ret_and_out1",
-        spec_name="hex_semicolon_fsm_v1",
+        spec_name="hex_semicolon_fsm_v2",
         requires_total=True,
         ref_c=_VALIDATOR_REF,
         pos_c=_VALIDATOR_POS,
@@ -789,8 +769,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.CALIBRATION,
         min_len=0,
         max_len=32,
-        observation_name="ret_and_out_plus3",
-        spec_name="overlap_move_shift3_v1",
+        spec_name="overlap_move_shift3_v2",
         requires_total=True,
         ref_c=_OVERLAP_REF,
         pos_c=_OVERLAP_POS,
@@ -805,8 +784,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.CALIBRATION,
         min_len=0,
         max_len=None,
-        observation_name="ret_and_out4",
-        spec_name="piecewise_table_mix_v1",
+        spec_name="piecewise_table_mix_v2",
         requires_total=True,
         ref_c=_MIXED_REF,
         pos_c=_MIXED_POS,
@@ -822,8 +800,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.HIDDEN_EVALUATION,
         min_len=0,
         max_len=None,
-        observation_name="ret_and_out1",
-        spec_name="strict_utf8_rfc3629_v1",
+        spec_name="strict_utf8_rfc3629_v2",
         requires_total=True,
         ref_c=_UTF8_REF,
         pos_c=_UTF8_POS,
@@ -838,8 +815,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.HIDDEN_EVALUATION,
         min_len=0,
         max_len=None,
-        observation_name="ret_and_out4",
-        spec_name="unsigned_memcmp_halves_v1",
+        spec_name="unsigned_memcmp_halves_v2",
         requires_total=True,
         ref_c=_CMP_REF,
         pos_c=_CMP_POS,
@@ -854,8 +830,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.HIDDEN_EVALUATION,
         min_len=0,
         max_len=32,
-        observation_name="ret_and_out_len",
-        spec_name="prefix_xor_scan_v1",
+        spec_name="prefix_xor_scan_v2",
         requires_total=True,
         ref_c=_SCAN_REF,
         pos_c=_SCAN_POS,
@@ -870,8 +845,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.HIDDEN_EVALUATION,
         min_len=16,
         max_len=64,
-        observation_name="ret_and_out16",
-        spec_name="transpose_4x4_bytes_v1",
+        spec_name="transpose_4x4_bytes_v2",
         requires_total=True,
         ref_c=_TRANSPOSE_REF,
         pos_c=_TRANSPOSE_POS,
@@ -891,8 +865,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.DISTRIBUTION_SHIFT,
         min_len=4,
         max_len=64,
-        observation_name="ret_and_out4",
-        spec_name="sort4_unsigned_network_v1",
+        spec_name="sort4_unsigned_network_v2",
         requires_total=True,
         ref_c=_SORT_REF,
         pos_c=_SORT_POS,
@@ -907,8 +880,7 @@ FAMILIES: tuple[FamilySpec, ...] = (
         partition=Partition.DISTRIBUTION_SHIFT,
         min_len=8,
         max_len=64,
-        observation_name="ret_and_out1",
-        spec_name="quant_dot4_zpa_m3_rha_i8_v1",
+        spec_name="quant_dot4_zpa_m3_rha_i8_v2",
         requires_total=True,
         ref_c=_QUANT_REF,
         pos_c=_QUANT_POS,

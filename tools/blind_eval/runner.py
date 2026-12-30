@@ -8,9 +8,8 @@ spoofing unimplemented autonomous discovery-to-cert-v2 CLI verdicts.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-import hashlib
-import json
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import stat
@@ -21,9 +20,15 @@ from typing import Any
 
 from tools.blind_harness.adjudicate import (
     CorpusValidationError,
+    VerifierFn,
+    _check_subject_images,
+    _immutable_snapshots,
+    _strict_json,
+    _write_public_task,
     adjudicate_submission,
     prepare_arm_cache,
 )
+from tools.blind_harness.files import ancestors_safe, kernel_overflow_uid
 from tools.blind_harness.metrics import (
     compute_metrics,
     compute_paired_transitions,
@@ -32,15 +37,18 @@ from tools.blind_harness.metrics import (
 from tools.blind_harness.schema import (
     AdjudicatedRecord,
     Arm,
+    EvaluationBinding,
     IncompleteReason,
     Milestone,
     OutcomeKind,
+    PrivateWitness,
+    ReplayResult,
     ResourceMetrics,
     SchemaError,
     SubmittedResult,
 )
 
-from .corpus import BuiltCorpus, CorpusTask, ancestors_safe, kernel_overflow_uid
+from .corpus import BuiltCorpus, CorpusTask, _build_stripped_elf_loader, _replay_input
 
 
 ALL_ARMS: tuple[Arm, ...] = (
@@ -67,6 +75,18 @@ PAIRED_EDGES: tuple[tuple[Arm, Arm], ...] = (
     (Arm.E1, Arm.F1),
     (Arm.F0, Arm.F1),
 )
+
+
+@dataclass(frozen=True)
+class ArmDriver:
+    """Optional standalone discovery executable and trusted stdout decoder.
+
+    The executable receives `--arm NAME`, reads public_task.json and can write
+    only cache/. The decoder parses a submission, never an expected problem.
+    """
+
+    executable: Path
+    decode: Callable[[bytes], SubmittedResult]
 
 
 @dataclass(frozen=True)
@@ -109,23 +129,34 @@ def _trusted_snapshot_parent(cache_root: Path, explicit: Path | None = None) -> 
     raise SchemaError("no verifiably owned sticky or owner-only temp parent available")
 
 
-def _read_regular_nofollow(path: Path) -> bytes:
-    """Open and read a regular file without following symlinks or blocking on FIFOs."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError("not a regular file")
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
+def _run_isolated(
+    executable: Path, args: list[str], view: Path, cache: Path, timeout: float,
+    *, pinned_output: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    """Fail closed if a private mount/user/PID/network namespace cannot be created."""
+    # Do not expose host /proc, /tmp, cwd, environment, corpus roots, or even
+    # the directory containing the executable. Only the native runtime is shared.
+    command = [
+        "bwrap", "--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-net",
+        "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--new-session", "--die-with-parent",
+        "--cap-drop", "ALL", "--clearenv", "--ro-bind", str(executable), "/program",
+        "--ro-bind", "/lib64/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2",
+    ]
+    if pinned_output:
+        # ir_core::io::PinnedOutput requires /proc/self/fd for atomic writes.
+        # Mount a fresh procfs in the indexer's PID namespace only.
+        command.extend(("--proc", "/proc"))
+    for root in ("/lib64", "/lib/x86_64-linux-gnu"):
+        for lib in ("libc.so.6", "libm.so.6", "libgcc_s.so.1"):
+            command.extend(("--ro-bind-try", f"{root}/{lib}", f"{root}/{lib}"))
+    command.extend((
+        "--ro-bind", str(view), "/task", "--bind", str(cache), "/task/cache",
+        "--remount-ro", "/", "--chdir", "/task", "--", "/program", *args,
+    ))
+    return subprocess.run(
+        command, cwd=view, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+        env={"PATH": os.defpath},
+    )
 
 
 def _index_subject(
@@ -144,24 +175,11 @@ def _index_subject(
     prof_path = out_dir / f"{tag}.profile.json"
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(
-            [
-                str(custom_ir_bin),
-                "index",
-                "elf",
-                str(elf_path),
-                "--index-out",
-                str(idx_path),
-                "--entry",
-                hex(entry_pc),
-                "--profile-out",
-                str(prof_path),
-                "--jobs",
-                "1",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
+        proc = _run_isolated(
+            custom_ir_bin,
+            ["index", "elf", elf_path.name, "--index-out", f"cache/{idx_path.name}",
+             "--entry", hex(entry_pc), "--profile-out", f"cache/{prof_path.name}", "--jobs", "1"],
+            elf_path.parent, out_dir, timeout_s, pinned_output=True,
         )
     except subprocess.TimeoutExpired:
         return ("timeout", time.monotonic() - t0, 0, {"error": f"timeout_after_{timeout_s:.3f}s"})
@@ -169,17 +187,20 @@ def _index_subject(
         return ("failed", time.monotonic() - t0, 0, {"error": str(exc)[:240]})
     elapsed = time.monotonic() - t0
     if proc.returncode != 0:
-        return ("failed", elapsed, 0, {"error": proc.stderr.strip()[:240] or f"rc={proc.returncode}"})
-    if not idx_path.is_file() or idx_path.stat().st_size == 0:
-        return ("failed", elapsed, 0, {"error": "missing_or_empty_index"})
-    idx_bytes = idx_path.stat().st_size
-    if not prof_path.is_file():
-        return ("failed", elapsed, idx_bytes, {"error": "missing_profile_json"})
+        error = proc.stderr[:240].decode("utf-8", "replace").strip()
+        return ("failed", elapsed, 0, {"error": error or f"rc={proc.returncode}"})
     try:
-        loaded = json.loads(prof_path.read_text(encoding="utf-8"))
+        index = idx_path.lstat()
+    except OSError:
+        return ("failed", elapsed, 0, {"error": "missing_index"})
+    if not stat.S_ISREG(index.st_mode) or not index.st_size:
+        return ("failed", elapsed, 0, {"error": "invalid_or_empty_index"})
+    idx_bytes = index.st_size
+    try:
+        loaded = _strict_json(prof_path)
         if not isinstance(loaded, dict):
             return ("failed", elapsed, idx_bytes, {"error": "non_object_profile_json"})
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         return ("failed", elapsed, idx_bytes, {"error": f"corrupt_profile_json:{exc}"[:240]})
     return ("ok", elapsed, idx_bytes, loaded)
 
@@ -193,6 +214,9 @@ def run_blind_eval(
     tasks: tuple[CorpusTask, ...] | None = None,
     bootstrap_resamples: int = 200,
     snapshot_parent: Path | None = None,
+    driver: ArmDriver | None = None,
+    verifier_fn: VerifierFn | None = None,
+    live_verifier_fn: VerifierFn | None = None,
 ) -> EvalReport:
     """Execute real stripped-ELF indexing and honest adjudication per arm."""
     resolved_bin = custom_ir_bin.resolve()
@@ -207,6 +231,12 @@ def run_blind_eval(
     abs_private_root = _checked_abs_root(corpus.private_root, "private_root")
     explicit_snap = _checked_abs_root(snapshot_parent, "snapshot_parent") if snapshot_parent is not None else None
     snap_parent = _trusted_snapshot_parent(abs_cache_root, explicit_snap)
+
+    def replay(paths: tuple[Path, ...], binding: EvaluationBinding, witness: PrivateWitness) -> ReplayResult:
+        with tempfile.TemporaryDirectory(prefix="blind-loader-", dir=snap_parent) as work:
+            loader = _build_stripped_elf_loader(Path(work))
+            return _replay_input(loader, paths, binding, witness.input_bytes_hex)
+
     # Execute strictly in opaque `task_id` order so evaluation schedule never
     # leaks corpus construction or polarity ordering across arms.
     selected = tuple(sorted(corpus.tasks if tasks is None else tasks, key=lambda ct: ct.task.task_id))
@@ -245,161 +275,113 @@ def run_blind_eval(
                     f"arm cache dir is not fresh for ({arm.value}, {pub.task_id}): {sorted(existing_entries)}"
                 )
 
-            accessed: list[str] = []
+            snapshots, _, img_err = _check_subject_images(pub, abs_pub_dir)
             total_wall = 0.0
-            total_idx_bytes = 0
             all_indexed = True
             saw_timeout = False
-            fail_details: list[str] = []
-            for idx, subj in enumerate(pub.subjects):
-                raw_elf = abs_pub_dir / subj.image_filename
-                if raw_elf.is_symlink():
+            submission = None
+            milestone = "custom_ir_index_elf"
+            inc_reason = IncompleteReason.TRANSITION_RECOVERY
+            with _immutable_snapshots(snapshots, snapshot_parent=snap_parent) as paths:
+                if not img_err:
+                    view = paths[0].parent
+                    _write_public_task(pub, view).chmod(0o400)
+                    (view / "cache").mkdir(mode=0o700)
+                for idx, subj in enumerate(pub.subjects):
+                    remaining_s = pub.max_wall_seconds - total_wall
+                    if img_err:
+                        status, prof = "failed", {"error": img_err}
+                        subjects_skipped += 1
+                    elif remaining_s <= 0.0:
+                        status, prof = "timeout", {"error": "timeout_budget_exhausted"}
+                        subjects_skipped += 1
+                    else:
+                        subjects_attempted += 1
+                        status, dt, sz, prof = _index_subject(
+                            resolved_bin, paths[idx], subj.entry_pc, cdir, f"s{idx}", remaining_s
+                        )
+                        total_wall += dt
+                        index_times.append(dt)
+                        if status == "ok":
+                            indexed_ok += 1
+                            index_sizes.append(sz)
+                            profile_keys.update(str(k) for k in prof)
+                            continue
+                        if status == "timeout":
+                            subjects_timed_out += 1
                     indexed_fail += 1
                     all_indexed = False
-                    err = f"symlinked_subject_image_s{idx}"
-                    fail_details.append(err)
-                    index_failures.append(
-                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
-                    )
-                    continue
-                elf_path = raw_elf.resolve()
-                try:
-                    elf_path.relative_to(abs_pub_dir.resolve())
-                except ValueError:
-                    indexed_fail += 1
-                    all_indexed = False
-                    err = f"escaped_subject_image_s{idx}"
-                    fail_details.append(err)
-                    index_failures.append(
-                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
-                    )
-                    continue
-                accessed.append(str(raw_elf))
-                try:
-                    raw_bytes = _read_regular_nofollow(raw_elf)
-                except OSError as exc:
-                    indexed_fail += 1
-                    all_indexed = False
-                    err = f"unreadable_subject_image_s{idx}:{type(exc).__name__}"
-                    fail_details.append(err)
-                    index_failures.append(
-                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
-                    )
-                    continue
-                if hashlib.sha256(raw_bytes).hexdigest() != subj.image_sha256:
-                    indexed_fail += 1
-                    all_indexed = False
-                    err = f"subject_hash_mismatch_before_index_s{idx}"
-                    fail_details.append(err)
-                    index_failures.append(
-                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
-                    )
-                    continue
+                    saw_timeout |= status == "timeout"
+                    index_failures.append({
+                        "arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}",
+                        "error": str(prof["error"]),
+                    })
 
-                remaining_s = pub.max_wall_seconds - total_wall
-                if remaining_s <= 0.0:
-                    indexed_fail += 1
-                    subjects_skipped += 1
-                    saw_timeout = True
-                    all_indexed = False
-                    err = f"timeout_budget_exhausted_before_s{idx}"
-                    fail_details.append(f"s{idx}:{err}")
-                    index_failures.append(
-                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
-                    )
-                    continue
-
-                # Write verified bytes into an exclusive 0o700 temp directory (not the
-                # shared cache directory) so another cache writer cannot swap the file.
-                subjects_attempted += 1
-                with tempfile.TemporaryDirectory(prefix="blind-idx-", dir=snap_parent) as snap_dir:
-                    snap_path = Path(snap_dir) / f"s{idx}.input.bin"
-                    snap_path.write_bytes(raw_bytes)
-                    os.chmod(snap_path, 0o400)
-                    status, dt, sz, prof = _index_subject(
-                        resolved_bin, snap_path, subj.entry_pc, cdir, f"s{idx}", remaining_s
-                    )
-                total_wall += dt
-                total_idx_bytes += sz
-                index_times.append(dt)
-                if status == "ok":
-                    indexed_ok += 1
-                    index_sizes.append(sz)
-                    profile_keys.update(str(k) for k in prof.keys())
-                else:
-                    indexed_fail += 1
-                    all_indexed = False
-                    if status == "timeout":
-                        subjects_timed_out += 1
-                        saw_timeout = True
-                    err = str(prof.get("error", "index_failed"))
-                    fail_details.append(f"s{idx}:{err}")
-                    index_failures.append(
-                        {"arm": arm.value, "task_id": pub.task_id, "subject": f"s{idx}", "error": err}
-                    )
-
-            # Honest verdict: `custom-ir` exposes `index`/`trace-audit`/`pseudo`/`self-test`,
-            # not an autonomous stripped-ELF -> discovery -> cert-v2 CLI driver yet.
-            # Work units remain 0 (output `.index` byte size is reported separately in
-            # `index_summary.total_index_bytes`, never conflated with solver work).
-            if not all_indexed:
                 if saw_timeout:
-                    inc_reason = IncompleteReason.TIMEOUT
-                    milestone = "index_timeout"
-                else:
-                    inc_reason = IncompleteReason.TRANSITION_RECOVERY
-                    milestone = "custom_ir_index_elf"
-                note = f"index_failed: {'; '.join(fail_details)}"
-            else:
-                inc_reason = IncompleteReason.NO_APPLICABLE_THEORY
-                milestone = "autonomous_discovery_cli_missing"
-                note = (
-                    f"stripped ELF indexed ({total_idx_bytes} B); no autonomous "
-                    "blind discovery->cert-v2 CLI driver yet"
-                )
+                    inc_reason, milestone = IncompleteReason.TIMEOUT, "index_timeout"
+                elif all_indexed and driver is None:
+                    # Indexing alone establishes no theorem and no discrepancy.
+                    inc_reason = IncompleteReason.NO_APPLICABLE_THEORY
+                    milestone = "autonomous_discovery_cli_missing"
+                elif all_indexed and driver is not None:
+                    milestone = "discovery"
+                    started = time.monotonic()
+                    try:
+                        proc = _run_isolated(
+                            driver.executable.resolve(), ["--arm", arm.value], view, cdir,
+                            max(0.0, pub.max_wall_seconds - total_wall),
+                        )
+                        if proc.returncode == 0:
+                            submission = driver.decode(proc.stdout)
+                            if submission.arm != arm:
+                                submission = replace(submission, arm=arm, claimed_outcome=OutcomeKind.REJECTED,
+                                                     notes="wrong_arm")
+                    except subprocess.TimeoutExpired:
+                        inc_reason = IncompleteReason.TIMEOUT
+                    except ValueError:
+                        milestone = "malformed_submission"
+                    total_wall += time.monotonic() - started
 
-            sub = SubmittedResult(
-                task_id=pub.task_id,
-                arm=arm,
-                claimed_outcome=OutcomeKind.INCOMPLETE,
-                subject_sha256s=binding.subject_sha256s,
-                entry_pcs=binding.entry_pcs,
-                domain_min_len=binding.requested_domain_min_len,
-                domain_max_len=binding.requested_domain_max_len,
-                observation_name=binding.observation_name,
-                observation_digest=binding.observation_digest,
-                spec_name=binding.spec_name,
-                spec_digest=binding.spec_digest,
-                is_total=binding.requires_total,
-                environment_policy=binding.environment_policy,
-                address_guard_policy=binding.address_guard_policy,
-                lifting_policy=binding.lifting_policy,
-                cache_arm_owner=arm,
-                cache_task_id=pub.task_id,
-                proof_origin="none",
-                incomplete_reason=inc_reason,
-                first_failed_milestone=milestone,
-                milestones=(
-                    Milestone(name="index_stripped_elf", wall_seconds=total_wall, work_units=0),
-                ),
-                metrics=ResourceMetrics(
-                    wall_seconds=total_wall,
-                    work_units=0,
-                ),
-                accessed_paths=tuple(accessed),
-                notes=note,
-            )
+            if submission is None:
+                submission = SubmittedResult(
+                    task_id=pub.task_id,
+                    contract_version=binding.contract_version,
+                    arm=arm,
+                    claimed_outcome=(OutcomeKind.REJECTED if milestone == "malformed_submission"
+                                     else OutcomeKind.INCOMPLETE),
+                    subject_sha256s=binding.subject_sha256s,
+                    entry_pcs=binding.entry_pcs,
+                    domain_min_len=binding.requested_domain_min_len,
+                    domain_max_len=binding.requested_domain_max_len,
+                    observation_name=binding.observation_name,
+                    observation_digest=binding.observation_digest,
+                    spec_name=binding.spec_name,
+                    spec_digest=binding.spec_digest,
+                    is_total=binding.requires_total,
+                    environment_policy=binding.environment_policy,
+                    address_guard_policy=binding.address_guard_policy,
+                    lifting_policy=binding.lifting_policy,
+                    cache_arm_owner=arm,
+                    cache_task_id=pub.task_id,
+                    proof_origin="none",
+                    incomplete_reason=inc_reason,
+                    first_failed_milestone=milestone,
+                    milestones=(Milestone(name=milestone, wall_seconds=total_wall, work_units=0),),
+                    metrics=ResourceMetrics(wall_seconds=total_wall),
+                    notes=milestone,
+                )
             rec = adjudicate_submission(
-                pub,
-                abs_pub_dir,
-                ct.truth,
-                sub,
-                discovery_root=abs_pub_dir,
+                pub, abs_pub_dir, ct.truth, submission,
+                discovery_root=Path("/task"),
                 arm_cache_dir=cdir,
                 cache_root=abs_cache_root,
                 private_paths=(abs_private_root,),
                 runner_wall_seconds=total_wall,
                 runner_work_units=0,
+                verifier_fn=verifier_fn,
+                live_verifier_fn=live_verifier_fn,
+                witness_replay_fn=replay,
+                snapshot_parent=snap_parent,
             )
             if rec.outcome == OutcomeKind.REJECTED:
                 rejected_count += 1
