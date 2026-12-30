@@ -838,23 +838,22 @@ mod driver {
             req.registers.insert(ir_core::ast::RegId(u16::MAX), 0);
             assert!(fixed(s, p, file, &req, LratProfile::RupOnly).is_err());
             req.registers.remove(&ir_core::ast::RegId(u16::MAX));
-            if let Some((&narrow, &width)) = p
+            let (&narrow, &width) = p
                 .machine_body()
                 .expect("machine")
                 .registers
                 .iter()
                 .find(|(_, w)| w.bits() < 64)
-            {
-                let prev = req.registers.insert(narrow, 1u64 << width.bits());
-                assert!(matches!(
-                    fixed(s, p, file, &req, LratProfile::RupOnly),
-                    Err(Error::InvalidTerm)
-                ));
-                if let Some(old) = prev {
-                    req.registers.insert(narrow, old);
-                } else {
-                    req.registers.remove(&narrow);
-                }
+                .expect("narrow register");
+            let prev = req.registers.insert(narrow, 1u64 << width.bits());
+            assert!(matches!(
+                fixed(s, p, file, &req, LratProfile::RupOnly),
+                Err(Error::InvalidTerm)
+            ));
+            if let Some(old) = prev {
+                req.registers.insert(narrow, old);
+            } else {
+                req.registers.remove(&narrow);
             }
         }
         println!(

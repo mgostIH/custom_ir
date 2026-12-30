@@ -49,40 +49,11 @@ pub(super) fn prove(query: &ProofQuery, limits: ElaborationLimits) -> Result<Out
     {
         return Err(failure("original size"));
     }
-    let profile = query.profile();
-    let nodes = query.expressions();
-    let word_bits = nodes
-        .iter()
-        .try_fold(0usize, |acc, n| acc.checked_add(n.sort.width() as usize))
-        .ok_or_else(|| failure("evidence bytes"))?;
-    // CanonicalCnf keeps its exact remaining counters crate-private in sat-smt;
-    // deduct every observable CNF, node, word and declaration charge here
-    // (plus DRAT capture below) before solving and before serializing SLR1.
-    let canonical_bytes = query
-        .declarations()
-        .len()
-        .checked_mul(size_of::<Option<sat_types::Var>>())
-        .and_then(|b| b.checked_add(nodes.len().checked_mul(size_of::<Vec<Lit>>())?))
-        .and_then(|b| b.checked_add(word_bits.checked_mul(size_of::<Lit>())?))
-        .and_then(|b| b.checked_add(cnf.num_clauses().checked_mul(size_of::<usize>())?))
-        .and_then(|b| b.checked_add(cnf.num_lits().checked_mul(size_of::<Lit>())?))
-        .ok_or_else(|| failure("evidence bytes"))?;
-    let remaining_bytes = profile
-        .max_evidence_bytes
-        .checked_sub(canonical_bytes)
-        .ok_or_else(|| failure("evidence bytes"))?;
-    let canonical_ticks = (nodes.len() as u64)
-        .checked_add(word_bits as u64)
-        .and_then(|t| t.checked_add(cnf.num_clauses() as u64))
-        .and_then(|t| t.checked_add(cnf.num_lits() as u64))
-        .ok_or_else(|| failure("proof tick limit"))?;
-    let ticks = profile
-        .max_proof_ticks
-        .checked_sub(canonical_ticks)
-        .ok_or_else(|| failure("proof tick limit"))?;
+    let ticks = canonical.remaining_ticks();
     if ticks == 0 {
         return Err(failure("proof tick limit"));
     }
+    let remaining_bytes = canonical.remaining_bytes();
     let capture_limit = remaining_bytes.min(limits.max_input_bytes);
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let mut solver = Solver::new(Config {
@@ -126,9 +97,6 @@ pub(super) fn prove(query: &ProofQuery, limits: ElaborationLimits) -> Result<Out
         original: canonical.original(),
         steps: db.finish(cnf.num_clauses())?,
     };
-    if proof.original != canonical.original() {
-        return Err(failure("original mismatch"));
-    }
     let out_limits = ElaborationLimits {
         max_output_bytes,
         ..limits
@@ -557,49 +525,114 @@ mod tests {
         ] {
             assert!(run(&c, &[], limits).is_err());
         }
-        // DRAT decoding and assumption scans charge literal visits too.
+        // DRAT decoding and assumption scans charge literal visits: verify the
+        // exact inclusive/exclusive threshold (pass at exact, fail with
+        // "literal visits" at exact - 1).
         let drat = [b'a', 2, 0];
         let c2 = cnf(&[&[1, 2], &[-1, 2], &[1, -2], &[-1, -2]]);
-        let tight = ElaborationLimits {
-            max_literal_visits: 9,
-            ..ElaborationLimits::default()
-        };
-        assert!(run(&c2, &drat, tight).is_err());
+        let exact = 33;
+        assert!(
+            run(
+                &c2,
+                &drat,
+                ElaborationLimits {
+                    max_literal_visits: exact,
+                    ..ElaborationLimits::default()
+                },
+            )
+            .is_ok(),
+            "exact literal visits"
+        );
+        assert!(matches!(
+            run(
+                &c2,
+                &drat,
+                ElaborationLimits {
+                    max_literal_visits: exact - 1,
+                    ..ElaborationLimits::default()
+                },
+            ),
+            Err(Error::Unsupported(m)) if m.contains("literal visits")
+        ));
     }
     #[test]
-    fn prove_enforces_aggregate_query_profile_limits() {
-        use sat_smt::proof::{ProofProfile, RawNode, RawOp};
+    fn prove_enforces_exact_canonical_remaining_ticks_and_bytes() {
+        use sat_smt::proof::{ProofProfile, RawDeclaration, RawNode, RawOp};
         use sat_smt::{Kind, Sort};
-        let node = RawNode {
-            sort: Sort::Bool,
-            op: RawOp::Builtin(Kind::Bool(false)),
+        let x = RawNode {
+            sort: Sort::BitVec(64),
+            op: RawOp::Variable(0),
             args: Box::default(),
         };
-        let exhausted_ticks = ProofQuery::from_raw(
-            vec![],
-            vec![node.clone()],
-            &[0],
+        let eq = RawNode {
+            sort: Sort::Bool,
+            op: RawOp::Builtin(Kind::Eq),
+            args: Box::new([0, 0]),
+        };
+        let not_eq = RawNode {
+            sort: Sort::Bool,
+            op: RawOp::Builtin(Kind::Not),
+            args: Box::new([1]),
+        };
+        // canonical_cnf() spends 73 structural + 128 simplified XOR/AND = 201 ticks.
+        let at_201 = ProofQuery::from_raw(
+            vec![RawDeclaration {
+                id: 0,
+                name: Some("x".into()),
+                sort: Sort::BitVec(64),
+            }],
+            vec![x.clone(), eq.clone(), not_eq.clone()],
+            &[2],
             &[],
             &[],
             ProofProfile {
-                max_proof_ticks: 0,
+                max_proof_ticks: 201,
                 ..ProofProfile::default()
             },
         )
         .expect("query");
-        assert!(prove(&exhausted_ticks, ElaborationLimits::default()).is_err());
-        let exhausted_bytes = ProofQuery::from_raw(
-            vec![],
-            vec![node],
-            &[0],
+        let canonical = at_201.canonical_cnf().expect("canonical fits in 201 ticks");
+        assert_eq!(canonical.remaining_ticks(), 0);
+        assert!(matches!(
+            prove(&at_201, ElaborationLimits::default()),
+            Err(Error::Unsupported(m)) if m.contains("proof tick limit")
+        ));
+        let generous = ProofQuery::from_raw(
+            vec![RawDeclaration {
+                id: 0,
+                name: Some("x".into()),
+                sort: Sort::BitVec(64),
+            }],
+            vec![x.clone(), eq.clone(), not_eq.clone()],
+            &[2],
+            &[],
+            &[],
+            ProofProfile::default(),
+        )
+        .expect("query");
+        let used_bytes =
+            ProofProfile::default().max_evidence_bytes - generous.canonical_cnf().expect("ok").remaining_bytes();
+        let tight_bytes = ProofQuery::from_raw(
+            vec![RawDeclaration {
+                id: 0,
+                name: Some("x".into()),
+                sort: Sort::BitVec(64),
+            }],
+            vec![x, eq, not_eq],
+            &[2],
             &[],
             &[],
             ProofProfile {
-                max_evidence_bytes: 0,
+                max_evidence_bytes: used_bytes,
                 ..ProofProfile::default()
             },
         )
         .expect("query");
-        assert!(prove(&exhausted_bytes, ElaborationLimits::default()).is_err());
+        assert_eq!(tight_bytes.canonical_cnf().expect("fits").remaining_bytes(), 0);
+        assert!(prove(&tight_bytes, ElaborationLimits::default()).is_err());
+        assert!(matches!(
+            prove(&generous, ElaborationLimits::default()),
+            Ok(Outcome::Unsat(_))
+        ));
     }
 }
