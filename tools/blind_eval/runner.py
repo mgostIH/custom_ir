@@ -51,6 +51,12 @@ from tools.blind_harness.schema import (
     SubmittedResult,
     Track,
 )
+from tools.blind_harness.verify import (
+    ExpectedProblemBuilder,
+    decode_submission,
+    make_live_verifier,
+    make_standalone_verifier,
+)
 
 from .corpus import BuiltCorpus, CorpusTask, _build_stripped_elf_loader, _replay_input
 
@@ -85,12 +91,42 @@ PAIRED_EDGES: tuple[tuple[Arm, Arm], ...] = (
 class ArmDriver:
     """Optional standalone discovery executable and trusted stdout decoder.
 
-    The executable receives `--arm NAME`, reads public_task.json and can write
-    only cache/. The decoder parses a submission, never an expected problem.
+    The executable receives `(*base_args, "--arm", NAME)`, reads
+    `public_task.json`, and can write only `cache/`. The decoder parses a
+    submission, never an expected problem.
     """
 
     executable: Path
-    decode: Callable[[bytes], SubmittedResult]
+    decode: Callable[[bytes], SubmittedResult] | None = None
+    base_args: tuple[str, ...] = ()
+    decode_with_context: Callable[[bytes, Path, Arm], SubmittedResult] | None = None
+
+    def __post_init__(self) -> None:
+        if (self.decode is None) == (self.decode_with_context is None):
+            raise SchemaError("ArmDriver requires exactly one of decode or decode_with_context")
+        if not isinstance(self.base_args, tuple) or any(
+            not isinstance(arg, str) or "\x00" in arg for arg in self.base_args
+        ):
+            raise SchemaError("ArmDriver.base_args must be a tuple of NUL-free strings")
+
+
+def make_blind_equiv_driver(
+    custom_ir_bin: Path,
+    cache_dir_name: str = "cache",
+) -> ArmDriver:
+    """Create an `ArmDriver` invoking `<custom_ir_bin> blind-equiv --arm <ARM>`."""
+    if cache_dir_name != "cache":
+        raise SchemaError(
+            f"unsupported cache_dir_name {cache_dir_name!r}; isolated mount exposes only 'cache'"
+        )
+    return ArmDriver(
+        executable=custom_ir_bin,
+        decode=None,
+        base_args=("blind-equiv",),
+        decode_with_context=lambda raw, cache_dir, arm: decode_submission(
+            raw, cache_dir=cache_dir, expected_arm=arm
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -250,6 +286,9 @@ def run_blind_eval(
     driver: ArmDriver | None = None,
     verifier_fn: VerifierFn | None = None,
     live_verifier_fn: VerifierFn | None = None,
+    checker_bin: Path | None = None,
+    expected_problem_builder: ExpectedProblemBuilder | None = None,
+    live_check_fn: VerifierFn | None = None,
 ) -> EvalReport:
     """Execute real stripped-ELF indexing and honest adjudication per arm."""
     resolved_bin = custom_ir_bin.resolve()
@@ -259,6 +298,18 @@ def run_blind_eval(
         raise SchemaError("duplicate arms supplied to run_blind_eval")
     if not arms:
         raise SchemaError("at least one arm is required")
+
+    effective_verifier = verifier_fn
+    if effective_verifier is None and checker_bin is not None:
+        effective_verifier = make_standalone_verifier(
+            checker_bin,
+            expected_problem_builder=expected_problem_builder,
+        )
+    effective_live_verifier = (
+        live_verifier_fn
+        if live_verifier_fn is not None
+        else make_live_verifier(live_check_fn)
+    )
 
     abs_cache_root = _checked_abs_root(cache_root, "cache_root")
     abs_private_root = _checked_abs_root(corpus.private_root, "private_root")
@@ -278,7 +329,8 @@ def run_blind_eval(
 
         return _run_arms(
             corpus.tasks if tasks is None else tasks, arms, resolved_bin, abs_cache_root,
-            abs_private_root, snap_parent, bootstrap_resamples, driver, verifier_fn, live_verifier_fn, replay,
+            abs_private_root, snap_parent, bootstrap_resamples, driver,
+            effective_verifier, effective_live_verifier, replay,
         )
 
 
@@ -380,14 +432,21 @@ def _run_arms(
                     started = time.monotonic()
                     try:
                         proc = _run_isolated(
-                            driver.executable.resolve(), ["--arm", arm.value], view, cdir,
+                            driver.executable.resolve(),
+                            [*driver.base_args, "--arm", arm.value],
+                            view,
+                            cdir,
                             max(0.0, pub.max_wall_seconds - total_wall),
                         )
                         if proc.returncode != 0:
                             inc_reason = IncompleteReason.DRIVER_FAILED
                             milestone = f"driver_exit_{proc.returncode}"
                         else:
-                            submission = driver.decode(proc.stdout)
+                            if driver.decode_with_context is not None:
+                                submission = driver.decode_with_context(proc.stdout, cdir, arm)
+                            else:
+                                assert driver.decode is not None
+                                submission = driver.decode(proc.stdout)
                             if submission.arm != arm:
                                 submission = replace(submission, arm=arm, claimed_outcome=OutcomeKind.REJECTED,
                                                      notes="wrong_arm")

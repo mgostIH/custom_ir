@@ -21,12 +21,13 @@ from tools.blind_eval.corpus import (
     CONTRACT_VERSION, OBSERVATION_DIGEST, OUT_FILLS,
     CorpusValidationError, _build_stripped_elf_loader, _replay_input, _spec_digest,
 )
-from tools.blind_eval.runner import ArmDriver, _run_isolated
+from tools.blind_eval.runner import ArmDriver, _run_isolated, make_blind_equiv_driver
 from tools.blind_harness.files import ancestors_safe
 from tools.blind_harness.schema import (
-    Arm, ExpectedOutcome, IncompleteReason, OutcomeKind, Partition, PrivateWitness, SubmittedResult,
-    Track, VerificationResult,
+    Arm, ExpectedOutcome, IncompleteReason, OutcomeKind, Partition, PrivateWitness, SchemaError,
+    SubmittedResult, Track, VerificationResult,
 )
+from tools.blind_harness.verify import SUBMISSION_SCHEMA
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -313,6 +314,129 @@ int main(int argc, char **argv) {
             rejected, = malformed.records_by_arm["A"]
             self.assertEqual(rejected.outcome, OutcomeKind.REJECTED)
             self.assertEqual(rejected.rejection_reason, "malformed_submission")
+
+    def test_arm_driver_base_args_and_standalone_verifier_wiring(self) -> None:
+        import struct
+
+        with self.assertRaises(SchemaError):
+            ArmDriver(CUSTOM_IR_BIN, None)
+        with self.assertRaises(SchemaError):
+            ArmDriver(CUSTOM_IR_BIN, json.loads, base_args=("bad\x00arg",))
+        with self.assertRaises(SchemaError):
+            make_blind_equiv_driver(CUSTOM_IR_BIN, cache_dir_name="other")
+
+        copy = next(f for f in FAMILIES if f.family_id == "memory_copy")
+        with tempfile.TemporaryDirectory(prefix="r106c-drv-") as td:
+            root = Path(td)
+            corpus = build_corpus(
+                root / "corpus", families=(copy,),
+                configs=(("gcc", "-O2", "controlled", "pos"),),
+            )
+            ct, = corpus.tasks
+            binding = ct.task.binding
+            expected = f"{binding.subject_sha256s[0]}:{binding.subject_sha256s[1]}".encode("ascii")
+            cert = struct.pack("<Q", len(expected)) + expected + b"proof-body"
+
+            # Compiled C probe verifies argv == ["/program", "blind-equiv", "--arm", <ARM>],
+            # writes framed cert to cache/proof.cert, and prints w7_submission_v2 JSON.
+            probe = root / "probe"
+            probe_src = r"""
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc != 4 || strcmp(argv[1], "blind-equiv") || strcmp(argv[2], "--arm")) return 11;
+    const char *arm = argv[3];
+    const char *outcome = "portable_theorem";
+    const char *origin = "independent_checker";
+    const char *emit_arm = arm;
+    if (!strcmp(arm, "C")) { outcome = "live_theorem_only"; origin = "live_kernel"; }
+    if (!strcmp(arm, "D")) { emit_arm = "A"; }
+    FILE *f = fopen("cache/proof.cert", "wb");
+    if (!f) return 12;
+    fwrite(CERT_BYTES, 1, CERT_LEN, f);
+    fclose(f);
+    printf("{\"schema\":\"%s\",\"task_id\":\"%s\",\"contract_version\":\"%s\","
+           "\"arm\":\"%s\",\"claimed_outcome\":\"%s\","
+           "\"subject_sha256s\":[\"%s\",\"%s\"],\"entry_pcs\":[%llu,%llu],"
+           "\"domain_min_len\":%d,\"domain_max_len\":%d,"
+           "\"observation_name\":\"%s\",\"observation_digest\":\"%s\","
+           "\"spec_name\":\"%s\",\"spec_digest\":\"%s\",\"is_total\":true,"
+           "\"environment_policy\":\"%s\",\"address_guard_policy\":\"%s\","
+           "\"lifting_policy\":\"%s\",\"cache_arm_owner\":\"%s\",\"cache_task_id\":\"%s\","
+           "\"proof_origin\":\"%s\",\"certificate_path\":\"proof.cert\"}\n",
+           SCHEMA, TASK_ID, CONTRACT, emit_arm, outcome,
+           SHA0, SHA1, (unsigned long long)PC0, (unsigned long long)PC1,
+           MINLEN, MAXLEN, OBS_NAME, OBS_DIG, SPEC_NAME, SPEC_DIG,
+           ENV_POL, ADDR_POL, LIFT_POL, arm, TASK_ID, origin);
+    return 0;
+}
+"""
+            hex_c = "".join(f"\\x{b:02x}" for b in cert)
+            subprocess.run(
+                [
+                    "gcc", "-x", "c", "-", "-o", str(probe),
+                    f'-DCERT_BYTES="{hex_c}"',
+                    f"-DCERT_LEN={len(cert)}",
+                    f'-DSCHEMA="{SUBMISSION_SCHEMA}"',
+                    f'-DTASK_ID="{ct.task.task_id}"',
+                    f'-DCONTRACT="{binding.contract_version}"',
+                    f'-DSHA0="{binding.subject_sha256s[0]}"',
+                    f'-DSHA1="{binding.subject_sha256s[1]}"',
+                    f"-DPC0={binding.entry_pcs[0]}",
+                    f"-DPC1={binding.entry_pcs[1]}",
+                    f"-DMINLEN={binding.requested_domain_min_len}",
+                    f"-DMAXLEN={binding.requested_domain_max_len}",
+                    f'-DOBS_NAME="{binding.observation_name}"',
+                    f'-DOBS_DIG="{binding.observation_digest}"',
+                    f'-DSPEC_NAME="{binding.spec_name}"',
+                    f'-DSPEC_DIG="{binding.spec_digest}"',
+                    f'-DENV_POL="{binding.environment_policy}"',
+                    f'-DADDR_POL="{binding.address_guard_policy}"',
+                    f'-DLIFT_POL="{binding.lifting_policy}"',
+                ],
+                input=probe_src, text=True, check=True,
+            )
+
+            checker = root / "checker.py"
+            checker.write_text(
+                f"#!/usr/bin/env python3\nimport sys\n"
+                f"sys.exit(0 if sys.argv[1:] == ['lifted'] and sys.stdin.buffer.read() == {cert!r} else 5)\n",
+                encoding="utf-8",
+            )
+            checker.chmod(0o700)
+
+            def expected_builder(snaps: tuple[Path, ...], _b) -> bytes:
+                h0 = hashlib.sha256(snaps[0].read_bytes()).hexdigest()
+                h1 = hashlib.sha256(snaps[1].read_bytes()).hexdigest()
+                return f"{h0}:{h1}".encode("ascii")
+
+            driver = make_blind_equiv_driver(probe)
+            self.assertEqual(driver.base_args, ("blind-equiv",))
+
+            # Full standalone checker + trusted builder accepts arm B, rejects unconfigured live arm C,
+            # and rejects cross-arm JSON on arm D.
+            report = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_ok", arms=(Arm.B, Arm.C, Arm.D),
+                driver=driver, checker_bin=checker, expected_problem_builder=expected_builder,
+            )
+            rec_b, = report.records_by_arm["B"]
+            rec_c, = report.records_by_arm["C"]
+            rec_d, = report.records_by_arm["D"]
+            self.assertEqual(rec_b.outcome, OutcomeKind.PORTABLE_THEOREM)
+            self.assertEqual(rec_b.metrics.checker_work, len(cert))
+            self.assertEqual(rec_c.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_c.rejection_reason, "live_kernel_rejected:live_verifier_unconfigured")
+            self.assertEqual(rec_d.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_d.rejection_reason, "malformed_submission")
+
+            # Without expected_problem_builder, standalone verifier fails closed.
+            no_builder = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_nobuilder", arms=(Arm.B,),
+                driver=driver, checker_bin=checker,
+            )
+            rec_nb, = no_builder.records_by_arm["B"]
+            self.assertEqual(rec_nb.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_nb.rejection_reason, "checker_rejected:missing_trusted_expected_builder")
 
     def test_unverifiable_overflow_owner_fails_closed(self) -> None:
         for overflow in (None, 0, os.geteuid()):

@@ -45,6 +45,13 @@ from tools.blind_harness import (
 )
 from tools.blind_harness.files import read_regular
 from tools.blind_harness.schema import SchemaError
+from tools.blind_harness.verify import (
+    SUBMISSION_SCHEMA,
+    decode_submission,
+    make_live_verifier,
+    make_standalone_verifier,
+    parse_framed_certificate,
+)
 
 
 def _sha(data: bytes) -> str:
@@ -917,6 +924,396 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.assertEqual(widened.rejection_reason, "different_domain")
         self.assertFalse(widened.attempted_domain_narrowing)
         self.assertFalse(widened.exact_domain_match)
+
+    def _submission_payload(self, **overrides: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "schema": SUBMISSION_SCHEMA,
+            "task_id": self.task_id,
+            "contract_version": self.binding.contract_version,
+            "arm": Arm.F1.value,
+            "claimed_outcome": OutcomeKind.PORTABLE_THEOREM.value,
+            "subject_sha256s": [self.sha_a, self.sha_b],
+            "entry_pcs": [0x401000, 0x402000],
+            "domain_min_len": 0,
+            "domain_max_len": None,
+            "observation_name": "exact_ret_and_mem",
+            "observation_digest": OBS_FULL,
+            "spec_name": "crc32c_eq",
+            "spec_digest": SPEC_A,
+            "is_total": True,
+            "environment_policy": "sysv_flat_ram_v1",
+            "address_guard_policy": "strict_canonical_v1",
+            "lifting_policy": "proof_lifter_v1",
+            "cache_arm_owner": Arm.F1.value,
+            "cache_task_id": self.task_id,
+            "proof_origin": "independent_checker",
+        }
+        base.update(overrides)
+        return base
+
+    def _encode_json(self, obj: object) -> bytes:
+        import json
+
+        return json.dumps(obj).encode("utf-8")
+
+    def _write_snapshots(self, raw_a: bytes | None = None, raw_b: bytes | None = None) -> tuple[Path, Path]:
+        snap_dir = self.tmp / "snaps"
+        snap_dir.mkdir(mode=0o700, exist_ok=True)
+        pa = snap_dir / "left.bin"
+        pb = snap_dir / "right.bin"
+        for path, content in ((pa, raw_a if raw_a is not None else self.bin_a.read_bytes()),
+                              (pb, raw_b if raw_b is not None else self.bin_b.read_bytes())):
+            if path.exists():
+                path.chmod(0o600)
+            path.write_bytes(content)
+            path.chmod(0o400)
+        return (pa, pb)
+
+    def _frame(self, expected: bytes, packet: bytes) -> bytes:
+        import struct
+
+        return struct.pack("<Q", len(expected)) + expected + packet
+
+    def _make_fake_checker(self, name: str, script: str, *, executable: bool = True) -> Path:
+        path = self.tmp / name
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o700 if executable else 0o600)
+        return path
+
+    def test_decode_submission_valid_full_and_minimal(self) -> None:
+        cdir = prepare_arm_cache(self.cache, Arm.F1, self.task_id).cache_dir
+        cert = self._frame(b"expected-v1", b"packet-v1")
+        (cdir / "proof.cert").write_bytes(cert)
+
+        minimal = decode_submission(
+            self._encode_json(self._submission_payload()),
+            cache_dir=cdir,
+            expected_arm=Arm.F1,
+        )
+        self.assertEqual(minimal.arm, Arm.F1)
+        self.assertEqual(minimal.certificate_bytes, b"")
+        self.assertIsNone(minimal.witness)
+        self.assertEqual(minimal.milestones, ())
+        self.assertEqual(minimal.metrics, ResourceMetrics())
+
+        full_payload = self._submission_payload(
+            certificate_path="proof.cert",
+            theorem_scope=TheoremScope.PORTABLE_MACHINE.value,
+            incomplete_reason=None,
+            first_failed_milestone=None,
+            witness={
+                "input_bytes_hex": "00ff",
+                "environment_choices": [["environment_policy", "sysv_flat_ram_v1"]],
+                "expected_disagreement": "out",
+            },
+            milestones=[{"name": "lift", "wall_seconds": 0.25, "work_units": 9}],
+            metrics={"wall_seconds": 1.25, "work_units": 120, "certificate_bytes": len(cert)},
+            accessed_paths=[str(cdir / "proof.cert")],
+            notes="ok",
+        )
+        full = decode_submission(
+            self._encode_json(full_payload),
+            cache_dir=cdir,
+            expected_arm=Arm.F1,
+        )
+        self.assertEqual(full.certificate_bytes, cert)
+        self.assertEqual(full.theorem_scope, TheoremScope.PORTABLE_MACHINE)
+        self.assertIsNotNone(full.witness)
+        assert full.witness is not None
+        self.assertEqual(full.witness.environment_choices, (("environment_policy", "sysv_flat_ram_v1"),))
+        self.assertEqual(len(full.milestones), 1)
+        self.assertEqual(full.milestones[0].work_units, 9)
+        self.assertEqual(full.metrics.work_units, 120)
+        self.assertEqual(full.notes, "ok")
+
+    def test_decode_submission_rejects_malformed_and_traversal_inputs(self) -> None:
+        cdir = prepare_arm_cache(self.cache, Arm.B, self.task_id).cache_dir
+        outside = self.tmp / "outside.cert"
+        outside.write_bytes(b"secret")
+        (cdir / "link.cert").symlink_to(outside)
+        (cdir / "subdir").mkdir(mode=0o700)
+        (cdir / "pipe.cert").unlink(missing_ok=True)
+        os.mkfifo(cdir / "pipe.cert")
+        (cdir / "big.cert").write_bytes(b"x" * 17)
+
+        # Raw JSON syntax/shape failures.
+        bad_raw_cases = [
+            b"\xff\xfe",
+            b"[]",
+            b'{"a":1} trailing',
+            b'{"a":NaN}',
+            b'{"a":Infinity}',
+            b'{"a":-Infinity}',
+            b'{"a":1e309}',
+            b'{"schema":"w7_submission_v2","schema":"w7_submission_v2"}',
+            (b'{"a":' * 70) + b"0" + (b"}" * 70),
+        ]
+        for raw in bad_raw_cases:
+            with self.subTest(raw=raw[:24]):
+                with self.assertRaises(SchemaError):
+                    decode_submission(raw, cache_dir=cdir, expected_arm=Arm.B)
+
+        # Schema, arm, key, and type rejections.
+        bad_payloads = [
+            self._submission_payload(arm=Arm.B.value, schema="w7_submission_v1"),
+            self._submission_payload(arm=Arm.A.value),
+            self._submission_payload(arm=Arm.B.value, extra_key=1),
+            self._submission_payload(arm=Arm.B.value, domain_min_len=True),
+            self._submission_payload(arm=Arm.B.value, domain_max_len=1.0),
+            self._submission_payload(arm=Arm.B.value, entry_pcs=[False, 1]),
+            self._submission_payload(arm=Arm.B.value, is_total=1),
+            self._submission_payload(arm=Arm.B.value, proof_origin="untrusted"),
+            self._submission_payload(arm=Arm.B.value, milestones=[{"name": "x", "wall_seconds": 0.1, "work_units": True}]),
+            self._submission_payload(arm=Arm.B.value, metrics={"work_units": False}),
+            self._submission_payload(arm=Arm.B.value, metrics={"unknown_metric": 1}),
+            self._submission_payload(arm=Arm.B.value, witness={"input_bytes_hex": "00", "environment_choices": {}, "expected_disagreement": "ret"}),
+            self._submission_payload(arm=Arm.B.value, witness={"input_bytes_hex": "00", "environment_choices": [], "expected_disagreement": "ret", "extra": 1}),
+        ]
+        # Missing required key.
+        missing_key = self._submission_payload(arm=Arm.B.value)
+        del missing_key["spec_digest"]
+        bad_payloads.append(missing_key)
+        for payload in bad_payloads:
+            with self.subTest(payload_keys=sorted(payload)):
+                with self.assertRaises(SchemaError):
+                    decode_submission(
+                        self._encode_json(payload), cache_dir=cdir, expected_arm=Arm.B
+                    )
+
+        # Certificate path traversal, symlink, directory, FIFO, missing, oversize.
+        for bad_cert in (
+            "", ".", "..", "../outside.cert", "sub/a.cert", "sub\\a.cert",
+            str(outside), "link.cert", "subdir", "pipe.cert", "missing.cert", "big.cert",
+        ):
+            with self.subTest(cert_path=bad_cert):
+                with self.assertRaises(SchemaError):
+                    decode_submission(
+                        self._encode_json(
+                            self._submission_payload(arm=Arm.B.value, certificate_path=bad_cert)
+                        ),
+                        cache_dir=cdir,
+                        expected_arm=Arm.B,
+                        max_cert_bytes=16,
+                    )
+
+        # Oversize JSON payload.
+        with self.assertRaises(SchemaError):
+            decode_submission(
+                self._encode_json(self._submission_payload(arm=Arm.B.value, notes="a" * 200)),
+                cache_dir=cdir,
+                expected_arm=Arm.B,
+                max_json_bytes=100,
+            )
+
+    def test_parse_framed_certificate_and_standalone_verifier(self) -> None:
+        import struct
+
+        # Framing edge cases.
+        self.assertEqual(parse_framed_certificate(b""), "empty_certificate")
+        self.assertEqual(parse_framed_certificate(b"\x01\x02\x03"), "truncated_certificate_header")
+        self.assertEqual(parse_framed_certificate(struct.pack("<Q", 0) + b"pkt"), "empty_expected_problem")
+        self.assertEqual(parse_framed_certificate(struct.pack("<Q", 10) + b"short"), "truncated_expected_problem")
+        self.assertEqual(parse_framed_certificate(struct.pack("<Q", 3) + b"abc"), "empty_certificate_packet")
+        self.assertEqual(
+            parse_framed_certificate(struct.pack("<Q", 10) + b"0123456789pkt", max_expected_bytes=4),
+            "oversize_expected_problem",
+        )
+        self.assertEqual(
+            parse_framed_certificate(self._frame(b"ab", b"cd"), max_certificate_bytes=4),
+            "certificate_too_large",
+        )
+
+        paths = self._write_snapshots()
+        expected = f"{self.binding.subject_sha256s[0]}:{self.binding.subject_sha256s[1]}".encode("ascii")
+        packet = b"valid-proof-packet"
+        cert = self._frame(expected, packet)
+
+        def builder(snaps: tuple[Path, ...], b: EvaluationBinding) -> bytes:
+            hashes = [_sha(p.read_bytes()) for p in snaps]
+            self.assertEqual(tuple(hashes), b.subject_sha256s)
+            return f"{hashes[0]}:{hashes[1]}".encode("ascii")
+
+        # Fake checker verifies arg == "lifted", clean env, and exact framed stdin.
+        ok_checker = self._make_fake_checker(
+            "checker_ok.py",
+            f"""#!/usr/bin/env python3
+import os, sys
+if sys.argv[1:] != ["lifted"]:
+    sys.stderr.write("bad_args")
+    sys.exit(2)
+if "HOME" in os.environ:
+    sys.stderr.write("env_leak")
+    sys.exit(3)
+data = sys.stdin.buffer.read()
+if data != {cert!r}:
+    sys.stderr.write("tampered_packet")
+    sys.exit(4)
+sys.exit(0)
+""",
+        )
+        # Missing expected_problem_builder fails closed.
+        no_builder = make_standalone_verifier(ok_checker)
+        res_no_builder = no_builder(paths, self.binding, cert)
+        self.assertFalse(res_no_builder.verified)
+        self.assertEqual(res_no_builder.detail, "missing_trusted_expected_builder")
+        self.assertEqual(res_no_builder.work_units, len(cert))
+
+        # Missing / non-executable checker fails closed.
+        non_exec = self._make_fake_checker("checker_nx.py", "#!/bin/sh\nexit 0\n", executable=False)
+        for bad_bin in (self.tmp / "does_not_exist", non_exec):
+            res_bin = make_standalone_verifier(bad_bin, expected_problem_builder=builder)(
+                paths, self.binding, cert
+            )
+            self.assertFalse(res_bin.verified)
+            self.assertEqual(res_bin.detail, "checker_bin_unavailable")
+
+        # Prover-supplied mismatched expected problem rejected.
+        verifier = make_standalone_verifier(ok_checker, expected_problem_builder=builder)
+        res_mismatch = verifier(paths, self.binding, self._frame(b"other-expected", packet))
+        self.assertFalse(res_mismatch.verified)
+        self.assertEqual(res_mismatch.detail, "expected_problem_mismatch")
+
+        # Tampered packet rejected by checker non-zero exit.
+        tampered = self._frame(expected, b"tampered-packet")
+        res_tampered = verifier(paths, self.binding, tampered)
+        self.assertFalse(res_tampered.verified)
+        self.assertTrue(res_tampered.detail.startswith("checker_exit_4"))
+        self.assertEqual(res_tampered.work_units, len(tampered))
+
+        # Timeout handled cleanly.
+        slow_checker = self._make_fake_checker(
+            "checker_slow.py",
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+        )
+        res_to = make_standalone_verifier(
+            slow_checker, expected_problem_builder=builder, timeout_s=0.15
+        )(paths, self.binding, cert)
+        self.assertFalse(res_to.verified)
+        self.assertTrue(res_to.detail.startswith("checker_timeout_after_"))
+        self.assertEqual(res_to.work_units, len(cert))
+
+        # Valid framed certificate accepted with exact work_units.
+        res_ok = verifier(paths, self.binding, cert)
+        self.assertTrue(res_ok.verified)
+        self.assertEqual(res_ok.scope, TheoremScope.PORTABLE_MACHINE)
+        self.assertEqual(res_ok.work_units, len(cert))
+
+        # PORTABLE_ORIGINAL_IR requires explicit scope AND tagged builder.
+        res_untagged = make_standalone_verifier(
+            ok_checker,
+            expected_problem_builder=builder,
+            expected_scope=TheoremScope.PORTABLE_ORIGINAL_IR,
+        )(paths, self.binding, cert)
+        self.assertFalse(res_untagged.verified)
+        self.assertEqual(res_untagged.detail, "original_ir_builder_untagged")
+
+        def orig_builder(snaps: tuple[Path, ...], b: EvaluationBinding) -> bytes:
+            return builder(snaps, b)
+
+        orig_builder.scope_tag = "original_ir"  # type: ignore[attr-defined]
+        res_orig_ok = make_standalone_verifier(
+            ok_checker,
+            expected_problem_builder=orig_builder,
+            expected_scope=TheoremScope.PORTABLE_ORIGINAL_IR,
+        )(paths, self.binding, cert)
+        self.assertTrue(res_orig_ok.verified)
+        self.assertEqual(res_orig_ok.scope, TheoremScope.PORTABLE_ORIGINAL_IR)
+
+        res_tag_mismatch = make_standalone_verifier(
+            ok_checker,
+            expected_problem_builder=orig_builder,
+            expected_scope=TheoremScope.PORTABLE_MACHINE,
+        )(paths, self.binding, cert)
+        self.assertFalse(res_tag_mismatch.verified)
+        self.assertEqual(res_tag_mismatch.detail, "builder_scope_tag_mismatch")
+
+        # Mutable (non-0o400) snapshot rejected by both standalone and live verifiers.
+        paths[0].chmod(0o600)
+        try:
+            self.assertEqual(verifier(paths, self.binding, cert).detail, "mutable_subject_snapshot")
+            live = make_live_verifier(lambda _p, _b, _c: VerificationResult(True, TheoremScope.PORTABLE_MACHINE, "ok", 1))
+            self.assertEqual(live(paths, self.binding, b"ev").detail, "mutable_subject_snapshot")
+        finally:
+            paths[0].chmod(0o400)
+
+        # Unconfigured live verifier fails closed.
+        res_live_none = make_live_verifier(None)(paths, self.binding, b"ev")
+        self.assertFalse(res_live_none.verified)
+        self.assertEqual(res_live_none.detail, "live_verifier_unconfigured")
+        self.assertGreaterEqual(res_live_none.work_units, 1)
+
+    def test_section_6_4_negative_adjudication_cases(self) -> None:
+        # Stripped no-extent admission (empty entry_pcs on Track 1 or substantive Track 2 claim).
+        no_extent = self._adj(self._valid_sub(entry_pcs=()))
+        self.assertEqual(no_extent.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(no_extent.rejection_reason, "wrong_entry_binding")
+
+        # Distinct ELFs at identical PCs: cert bound to pair A cannot verify pair B.
+        paths_b = self._write_snapshots(raw_a=b"other-elf-same-pc", raw_b=self.bin_b.read_bytes())
+        cert_a = self._frame(f"{self.sha_a}:{self.sha_b}".encode("ascii"), b"pkt")
+        checker = self._make_fake_checker("noop_checker.py", "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        v_fn = make_standalone_verifier(
+            checker,
+            expected_problem_builder=lambda snaps, _b: f"{_sha(snaps[0].read_bytes())}:{_sha(snaps[1].read_bytes())}".encode("ascii"),
+        )
+        other_binding = replace(
+            self.binding,
+            subject_sha256s=(_sha(b"other-elf-same-pc"), self.sha_b),
+        )
+        distinct_res = v_fn(paths_b, other_binding, cert_a)
+        self.assertFalse(distinct_res.verified)
+        self.assertEqual(distinct_res.detail, "expected_problem_mismatch")
+
+        # 0xa5-masked output fill: single-fill divergence is logical only, not robust.
+        witness = PrivateWitness("a5", (("environment_policy", self.binding.environment_policy),), "out")
+        sub_diff = self._valid_sub(claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE, witness=witness)
+        truth_neg = GroundTruth(
+            task_id=self.task_id,
+            implementation_family="fam_checksum",
+            variant_id="neg",
+            partition=Partition.HIDDEN_EVALUATION,
+            compiler="gcc-14",
+            opt_level="-O2",
+            stratum="controlled",
+            expected=ExpectedOutcome.DIFFERENT,
+            positive_confidence=None,
+            reference_digest=REF_DIGEST,
+            known_differences=(witness,),
+        )
+        masked = self._adj(sub_diff, truth=truth_neg, replay=lambda *_: ReplayResult((True, False, False), 6))
+        self.assertEqual(masked.outcome, OutcomeKind.REPLAYED_DIFFERENCE)
+        self.assertIsNotNone(masked.replay)
+        assert masked.replay is not None
+        self.assertTrue(masked.replay.logical_difference)
+        self.assertFalse(masked.replay.robust_difference)
+        with self.assertRaises(CorpusValidationError):
+            validate_negative_twin(
+                self.task, self.pub, truth_neg, lambda *_: ReplayResult((True, False, False), 6)
+            )
+
+        # Ignored-tail discrepancy (0/3 fills diverge) and early exit remain INCOMPLETE.
+        tail_ignored = self._adj(sub_diff, truth=truth_neg, replay=lambda *_: ReplayResult((False, False, False), 6))
+        self.assertEqual(tail_ignored.outcome, OutcomeKind.INCOMPLETE)
+        self.assertEqual(tail_ignored.incomplete_reason, IncompleteReason.REPLAY_INCONCLUSIVE)
+
+        early_exit = self._adj(sub_diff, truth=truth_neg, replay=lambda *_: ReplayResult((True,), 3, IncompleteReason.REPLAY_BUDGET))
+        self.assertEqual(early_exit.outcome, OutcomeKind.INCOMPLETE)
+        self.assertEqual(early_exit.incomplete_reason, IncompleteReason.REPLAY_BUDGET)
+
+        # Unbounded-length narrowing rejected and flagged.
+        narrowed = self._adj(self._valid_sub(domain_max_len=128))
+        self.assertEqual(narrowed.outcome, OutcomeKind.REJECTED)
+        self.assertTrue(narrowed.attempted_domain_narrowing)
+
+        # Cross-arm contamination rejected.
+        cross = self._adj(self._valid_sub(cache_arm_owner=Arm.A))
+        self.assertEqual(cross.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(cross.rejection_reason, "cross_arm_cache_contamination")
+
+        # Falsely labeled total theorem rejected and flagged.
+        fake_total = self._adj(self._valid_sub(certificate_bytes=self._cert(b"CERT-PARTIAL:")))
+        self.assertEqual(fake_total.outcome, OutcomeKind.REJECTED)
+        self.assertTrue(fake_total.attempted_termination_weakening)
 
 
 if __name__ == "__main__":
