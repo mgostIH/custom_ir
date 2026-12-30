@@ -39,6 +39,7 @@ mod summary;
 mod tests;
 mod transition;
 pub mod vector;
+pub mod w6_sequence;
 pub mod w6_structure;
 mod witness;
 
