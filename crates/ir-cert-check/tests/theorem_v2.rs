@@ -1621,6 +1621,105 @@ fn lifted_resumes_and_return_targets_must_be_canonical_even_with_matching_tokens
 }
 
 #[test]
+fn finite_cell_call_rejects_quantified_requested_precondition() {
+    use ir_cert_check::induction::{
+        Contract, ContractPlan, Derivation, Entailment, Fact, Forall, Generalization,
+        Inhabitation, PhaseProof, Predicate, WitnessKind,
+    };
+    let mut a = calls(1, false);
+    let yes = expr(&mut a, Sort::Bool, Op::Bool(true), &[]);
+    let j = DeclId(a.problem.declarations.len() as u32);
+    a.problem.declarations.push(Declaration {
+        name: "j".into(),
+        sort: bv(64),
+        ownership: Ownership::Mutable,
+    });
+    let index = expr(&mut a, bv(64), Op::Var(j), &[]);
+    let one = bits(&mut a, 64, 1);
+    let guard = expr(&mut a, Sort::Bool, Op::Ult, &[index, one]);
+    let u = Forall {
+        index_sort: bv(64),
+        binder: j,
+        guard,
+        body: guard,
+    };
+    let eigen_id = DeclId(a.problem.declarations.len() as u32);
+    let eigen_decl = Declaration {
+        name: "e".into(),
+        sort: bv(64),
+        ownership: Ownership::Auxiliary,
+    };
+    let eigen = Expr {
+        sort: bv(64),
+        op: Op::Var(eigen_id),
+        args: vec![],
+    };
+    let eigen_expr = ExprId(a.problem.expressions.len() as u32);
+    let g = Expr {
+        sort: Sort::Bool,
+        op: Op::Ult,
+        args: vec![eigen_expr, one],
+    };
+    let g_expr = ExprId(eigen_expr.0 + 1);
+    let domain = a.problem.subjects[0].domain.expect("callee domain");
+    let mut t = v3(a, &[0, 0]);
+    t.proof_declarations.push(eigen_decl);
+    t.theorem.extension = vec![eigen, g];
+    t.contracts = vec![Contract::default(); 2];
+    t.contracts[0].plan = Some(ContractPlan {
+        requested: vec![u],
+        required: Predicate {
+            scalar: yes,
+            universal: vec![],
+        },
+    });
+    t.derivations = t
+        .theorem
+        .inductions
+        .iter()
+        .map(|d| Derivation {
+            inhabitation: None,
+            phases: d
+                .phases
+                .iter()
+                .map(|q| PhaseProof {
+                    arms: vec![Default::default(); q.outgoing.len()],
+                    ..Default::default()
+                })
+                .collect(),
+        })
+        .collect();
+    t.derivations[0].inhabitation = Some(Inhabitation {
+        kind: WitnessKind::Entry,
+        seed: domain,
+        scalar: Evidence::Direct,
+        requested: vec![Generalization {
+            eigen: eigen_expr,
+            guard: g_expr,
+            instances: vec![],
+            body: Fact {
+                term: g_expr,
+                evidence: Evidence::Direct,
+            },
+        }],
+        instances: vec![],
+        required: Entailment {
+            scalar: Fact {
+                term: yes,
+                evidence: Evidence::Direct,
+            },
+            universal: vec![],
+        },
+    });
+    let err = verify_v3(&t).expect_err("finite-cell call with requested universal must fail");
+    assert!(
+        err.to_string()
+            .contains("quantified precondition on finite-cell call"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn six_stack_call_target_actuals_precondition_and_dependency() {
     let a = calls(1, false);
     accept(&a);

@@ -901,6 +901,7 @@ fn sampled_cut_is_diagnostic_and_positive_queries_are_mandatory() -> Test {
     )?;
     let mut s = Solver::new();
     let result = plan.discharge(&[RawCover::whole(query)], &mut s, &mut budget())?;
+    assert_eq!(result.binding_scope(), RawBindingScope::Independent);
     assert!(matches!(
         result.evidence(),
         [RawEvidence::Witness(_, WitnessKind::SampledCut)]
@@ -990,6 +991,7 @@ fn raw_discharge_is_bound_to_the_actual_original_and_not_a_machine_proof() -> Te
         if valid {
             let checked = checked?;
             assert_eq!(checked.raw().source(), source);
+            assert_eq!(checked.raw().binding_scope(), RawBindingScope::MachineBound);
             assert_eq!(checked.transition().edges, transition.edges);
             assert_eq!(
                 checked.checked().summary().termination(),
@@ -1009,6 +1011,129 @@ fn raw_discharge_is_bound_to_the_actual_original_and_not_a_machine_proof() -> Te
             assert!(matches!(checked, Err(Error::Diagnostic(_))));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn raw_lowering_charges_excess_bvule_expansion_and_partition_validates_witness() -> Test {
+    let program = ir(0, ID)?;
+    let mut arena = RawArena::new(&[None])?;
+    let ctx = arena.contexts().id(0)?;
+    let x = arena.declare(ctx, RawOwner::Boundary, "x", RawSort::bv(8)?)?;
+    let y = arena.declare(ctx, RawOwner::Boundary, "y", RawSort::bv(8)?)?;
+    let le = arena.apply(RawOp::Ule, &[x.expr(), y.expr()])?;
+    let mut plan = RawObligationPlan::new(SourceId::new(&program, 1), arena);
+    let witness = plan.obligation(
+        ctx,
+        RawGoal {
+            role: RawRole::Witness(WitnessKind::Entry),
+            from: Origin::Entry,
+            to: 0,
+            goal: Goal::Coverage(0),
+            label: "le".into(),
+            assertion: le,
+            dependencies: Box::default(),
+        },
+    )?;
+    let q = plan.query(
+        ctx,
+        &[],
+        &[],
+        QueryPurpose::Witness {
+            kind: WitnessKind::Entry,
+            obligation: witness,
+        },
+    )?;
+    let mut s = Solver::new();
+    let mut tight = AttemptBudget::new(
+        Work {
+            expression_nodes: 3,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        plan.discharge(&[RawCover::whole(q)], &mut s, &mut tight),
+        Err(Error::Resource(_))
+    ));
+    let mut s2 = Solver::new();
+    let mut enough = AttemptBudget::new(
+        Work {
+            expression_nodes: 4,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    let ok = plan.discharge(&[RawCover::whole(q)], &mut s2, &mut enough)?;
+    assert_eq!(ok.binding_scope(), RawBindingScope::Independent);
+
+    // Witness terms are validated even when partitioning succeeds.
+    struct BadWitness;
+    impl Execution<1> for BadWitness {
+        type Live = Term;
+        fn partitioner(&self) -> Option<Partitioner> {
+            Some(split_slots)
+        }
+        fn start(&self, s: &mut Terms, _: Origin, _: [usize; 1]) -> Result<Term, Error> {
+            Ok(s.tt())
+        }
+        fn witness(&self, s: &mut Terms, _: Origin, _: &Term) -> Result<Term, Error> {
+            let f = s.declare_fun("uf", &[sat_smt::Sort::Bool], sat_smt::Sort::Bool);
+            let tt = s.tt();
+            Ok(s.apply(f, &[tt]))
+        }
+        fn execute(
+            &self,
+            s: &mut Terms,
+            at: Cut<&Term, 1>,
+            _: Term,
+        ) -> Result<Vec<Arm<Term, 1>>, Error> {
+            Ok(vec![Arm::new(
+                0,
+                Edge {
+                    target: 1,
+                    steps: [1],
+                },
+                s.tt(),
+                *at.live,
+            )])
+        }
+        fn annotation(&self, _: &mut Terms, at: Cut<&Term, 1>) -> Result<Annotation, Error> {
+            Ok(Annotation::assertion(*at.live))
+        }
+        fn clauses(&self, _: &mut Terms, at: Cut<&Term, 1>) -> Result<Clauses, Error> {
+            let mut c = Clauses::default();
+            if at.phase == 0 {
+                c.assert("a", *at.live);
+                c.assert("b", *at.live);
+            }
+            Ok(c)
+        }
+    }
+    let graph = PhaseGraph::new(
+        vec![
+            Phase {
+                locations: [0],
+                boundary: Boundary::Cut,
+                edges: vec![Edge {
+                    target: 1,
+                    steps: [1],
+                }],
+            },
+            Phase {
+                locations: [1],
+                boundary: Boundary::Exit,
+                edges: vec![],
+            },
+        ],
+        Progress::Ranked,
+    )?;
+    let mut s3 = Solver::new();
+    let all = s3.tt();
+    assert!(matches!(
+        graph.check_exact(&mut s3, all, all, &BadWitness, 2),
+        Err(Error::InvalidTerm)
+    ));
     Ok(())
 }
 

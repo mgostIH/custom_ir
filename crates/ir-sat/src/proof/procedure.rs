@@ -1053,10 +1053,24 @@ impl<'a> RawProcedurePlan<'a> {
             + Lowering::storage_for(order.len())
             + self.obligations.obligations().len() * size_of::<super::RawEvidence>();
         attempt.with_retained(bytes, |attempt| {
+            let prepaid = order.len();
+            let before = s.len();
             let lowering = self.lower_order(s, &plan, order)?;
-            let raw = self
-                .obligations
-                .discharge_lowered(covers, &lowering, s, attempt)?;
+            let extra = s.len().saturating_sub(before).saturating_sub(prepaid);
+            if extra > 0 {
+                attempt.charge_batch(super::Work {
+                    expression_nodes: extra as u64,
+                    ..super::Work::default()
+                })?;
+            }
+            super::lemma::reserve(s, attempt, 0)?;
+            let raw = self.obligations.discharge_lowered(
+                covers,
+                &lowering,
+                super::RawBindingScope::MachineBound,
+                s,
+                attempt,
+            )?;
             plan.requested = lowering.term(s, self.requested)?;
             plan.requires = lowering.term(s, self.requires)?;
             for &(label, x) in &self.ensures {

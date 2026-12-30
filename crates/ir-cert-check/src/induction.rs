@@ -364,7 +364,7 @@ impl Kernel<'_> {
     }
 }
 
-fn graph(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
+fn graph(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<Vec<bool>> {
     let blocks = &p.original.blocks;
     if blocks.is_empty() || d.phases.is_empty() || d.phases[0].block != 0 {
         return Err(k.at.invalid("missing entry"));
@@ -436,7 +436,7 @@ fn graph(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
     if reached.contains(&false) {
         return Err(k.at.invalid("disconnected phase"));
     }
-    Ok(())
+    Ok(cut)
 }
 
 fn entry(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
@@ -652,7 +652,7 @@ pub(crate) fn check(
     mut owners: Option<&mut [bool]>,
 ) -> Result<()> {
     let (p, d) = (&subjects[index], &proofs[index]);
-    graph(k, p, d)?;
+    let cuts = graph(k, p, d)?;
     entry(k, p, d)?;
     for block in &p.original.blocks {
         if let Terminator::Call { site, .. } = &block.term {
@@ -669,7 +669,7 @@ pub(crate) fn check(
             let info = trace.map(|t| &t.phases[i]);
             if info.is_some_and(|q| {
                 (i == 0 && !q.universal.is_empty())
-                    || (q.sample.is_some() && !d.cuts.contains(&phase.block))
+                    || (q.sample.is_some() && !cuts[phase.block as usize])
             }) {
                 return Err(k.at.invalid("uninitiated universal or sample outside cut"));
             }
@@ -875,7 +875,7 @@ pub(crate) fn check(
                             let mut grade = p.progress;
                             if grade == Progress::Ranked
                                 && descent.is_none()
-                                && !d.cuts.contains(&target.block)
+                                && !cuts[target.block as usize]
                             {
                                 for (x, &y) in q.rank.iter().zip(&a.rank) {
                                     if !k.same_rank(x.value, y)? {

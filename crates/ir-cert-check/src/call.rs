@@ -325,6 +325,15 @@ pub(crate) fn apply(
     {
         return Err(k.at.invalid("call subject, context, ABI or continuation"));
     }
+    if k.profile
+        .and_then(|prof| prof.contracts.get(i))
+        .and_then(|c| c.plan.as_ref())
+        .is_some_and(|plan| !plan.requested.is_empty())
+    {
+        return Err(k
+            .at
+            .invalid("quantified precondition on finite-cell call"));
+    }
     // Compare the entire input bank in addition to the ABI argument vector.
     // Imports are read simultaneously before ANY opened witness is installed.
     k.budget.charge(inv.bindings.len(), k.at)?;

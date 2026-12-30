@@ -107,7 +107,7 @@ pub(super) fn reserve(s: &Solver, attempt: &mut AttemptBudget, nodes: usize) -> 
     Ok(attempt.reserve_nodes(s.len(), nodes)?)
 }
 
-fn lower_charged(
+pub(super) fn lower_charged(
     raw: &RawExprArena,
     s: &mut Solver,
     order: Vec<ExprId>,

@@ -49,7 +49,7 @@ mod witness;
 
 pub use binding::{CallBinding, CheckedInvocation, ImportActual};
 pub use budget::{AttemptBudget, Exhaustion, Peaks, ProofProductionFailure, Work};
-pub use check::{Checked, EvidenceKind, Execution, RawDischarge, RawEvidence};
+pub use check::{Checked, EvidenceKind, Execution, RawBindingScope, RawDischarge, RawEvidence};
 pub use context::{ContextArena, ContextId, Judgment, ProofNodeId, ScopedFacts, Use};
 pub use contract::{CheckedInhabitation, ContractPlan, EntryContract, InhabitationSeed};
 pub use cut::{Annotation, Cut, Origin, Progress};

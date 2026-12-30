@@ -149,11 +149,21 @@ impl Checked {
     }
 }
 
+/// How raw declarations were lowered when producing a [`RawDischarge`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawBindingScope {
+    /// Every raw declaration maps to a distinct fresh solver variable.
+    Independent,
+    /// Declarations were bound to machine registers/slots (aliasing possible).
+    MachineBound,
+}
+
 /// Only successful attempts. Failed sliced searches remain in telemetry;
 /// there is deliberately no model or machine-theorem conversion here.
 #[derive(Debug)]
 pub struct RawDischarge {
     source: super::SourceId,
+    binding_scope: RawBindingScope,
     evidence: Vec<RawEvidence>,
 }
 
@@ -166,6 +176,9 @@ pub enum RawEvidence {
 impl RawDischarge {
     pub fn source(&self) -> super::SourceId {
         self.source
+    }
+    pub fn binding_scope(&self) -> RawBindingScope {
+        self.binding_scope
     }
     pub fn evidence(&self) -> &[RawEvidence] {
         &self.evidence
@@ -197,8 +210,15 @@ impl RawObligationPlan {
         let bytes = super::Lowering::storage_for(order.len())
             + self.obligations().len() * size_of::<RawEvidence>();
         attempt.with_retained(bytes, |attempt| {
-            let lowered = raw.lower_bound(s, order, &[])?;
-            self.discharge_lowered(covers, &lowered, s, attempt)
+            let prepaid = order.len();
+            let lowered = super::lemma::lower_charged(raw, s, order, &[], prepaid, attempt)?;
+            self.discharge_lowered(
+                covers,
+                &lowered,
+                RawBindingScope::Independent,
+                s,
+                attempt,
+            )
         })
     }
 
@@ -206,6 +226,7 @@ impl RawObligationPlan {
         &self,
         covers: &[RawCover],
         lowered: &super::Lowering,
+        binding_scope: RawBindingScope,
         s: &mut Solver,
         attempt: &mut AttemptBudget,
     ) -> Result<RawDischarge, Error> {
@@ -263,6 +284,7 @@ impl RawObligationPlan {
         }
         Ok(RawDischarge {
             source: self.source(),
+            binding_scope,
             evidence,
         })
     }
@@ -1169,6 +1191,10 @@ impl<const N: usize> PhaseGraph<N> {
                 let missing = s.not(covered);
                 let bad = s.and2(path, missing);
                 miter.reject(phase, Goal::Coverage(phase), String::new(), bad, &ground);
+            }
+            if exact {
+                logic::validate(s, &[domain, premise, witness], None)?;
+                logic::validate(s, &miter.segment.violations, None)?;
             }
             let partitioner = execution.partitioner();
             let partitioned = if let Some(partition) = partitioner {
