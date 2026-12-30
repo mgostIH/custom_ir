@@ -104,7 +104,7 @@ def _ancestors_safe(candidate: Path, uid: int, overflow_uid: int | None) -> bool
     matches `overflow_uid`, or when any ancestor is a symlink, unmapped, or
     group/other-writable without the sticky bit.
     """
-    if overflow_uid is None or uid == overflow_uid:
+    if overflow_uid is None or overflow_uid in (0, uid):
         return False
     for node in (candidate, *candidate.parents):
         if node.is_symlink() or not node.is_dir():
