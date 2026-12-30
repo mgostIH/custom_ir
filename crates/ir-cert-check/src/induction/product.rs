@@ -281,6 +281,7 @@ pub(crate) fn product(
         let mut visible = Vec::new();
         let mut alternatives = [[None; 2]; 2];
         let mut counts = [1usize; 2];
+        let mut stutter = None;
         for side in 0..2 {
             let moves = node.movement & (1 << side) != 0;
             let Some(q) = phase[side] else {
@@ -306,6 +307,8 @@ pub(crate) fn product(
                         counts[side] += 1;
                     }
                 }
+            } else {
+                stutter = Some(q);
             }
         }
         if node.edges.len() != counts[0] * counts[1] || node.edges.is_empty() {
@@ -320,7 +323,11 @@ pub(crate) fn product(
                 .get(edge.target as usize)
                 .ok_or_else(|| k.at.invalid("unknown product target"))?;
             let mut next = positions;
-            let mut map = Vec::new();
+            let mut map = if let Some(q) = stutter {
+                super::symbolic::identities(k, q.entry_env.slots())?
+            } else {
+                Vec::new()
+            };
             let selected = [
                 alternatives[0][j / counts[1]],
                 alternatives[1][j % counts[1]],
@@ -340,14 +347,6 @@ pub(crate) fn product(
                         Conclusion::Exit(_) => next[side] = None,
                         Conclusion::Unreachable(_) => {
                             return Err(k.at.invalid("excluded product edge"));
-                        }
-                    }
-                } else if let Some(q) = phase[side] {
-                    for x in q.entry_env.slots() {
-                        if let Op::Var(d) = k.expr(x)?.op
-                            && k.core.declarations[d.0 as usize].ownership == Ownership::Mutable
-                        {
-                            k.budget.push(&mut map, (d, x), k.at)?;
                         }
                     }
                 }

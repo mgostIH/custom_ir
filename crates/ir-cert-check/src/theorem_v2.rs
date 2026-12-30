@@ -381,7 +381,12 @@ pub(crate) fn check(
     let roots = match goal {
         Goal::Equation { .. } => [None, None],
         Goal::Procedure(i) => [Some(i), None],
-        Goal::Simulation { left, right } => [Some(left), Some(right)],
+        Goal::Simulation { left, right } => {
+            if left == right {
+                return Err(at.invalid("simulation requires distinct subjects"));
+            }
+            [Some(left), Some(right)]
+        }
     };
     let mut used = k.budget.filled(subjects.len(), false, at)?;
     for id in roots.into_iter().flatten() {
@@ -429,9 +434,12 @@ pub(crate) fn check(
             None
         }
         (Goal::Procedure(i), None) => Some(subject(i)?.progress),
-        (Goal::Simulation { left, right }, None) if left != right => Some(
-            crate::monitor::composition(&mut k, &subjects, left as usize, right as usize)?,
-        ),
+        (Goal::Simulation { left, right }, None) => Some(crate::monitor::composition(
+            &mut k,
+            &subjects,
+            left as usize,
+            right as usize,
+        )?),
         _ => return Err(at.invalid("wrong final theorem composition")),
     };
     k.at = at;

@@ -452,6 +452,26 @@ pub(super) fn contract(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Resu
     Ok(true)
 }
 
+/// Distinct DAG leaves can name the same variable. Coalesce only these
+/// identities, never bindings from moving arms or another projection.
+pub(super) fn identities(
+    k: &mut Kernel<'_>,
+    slots: impl Iterator<Item = ExprId>,
+) -> Result<Vec<(DeclId, ExprId)>> {
+    let mut pairs = Vec::new();
+    for x in slots {
+        if let Op::Var(d) = k.expr(x)?.op
+            && k.core.declarations[d.0 as usize].ownership == Ownership::Mutable
+        {
+            k.budget.push(&mut pairs, (d, x), k.at)?;
+        }
+    }
+    k.budget.charge(pairs.len().saturating_mul(32), k.at)?;
+    pairs.sort_unstable_by_key(|x| x.0);
+    pairs.dedup_by_key(|x| x.0);
+    Ok(pairs)
+}
+
 pub(super) fn phase_scope(
     k: &mut Kernel<'_>,
     phase: &BlockDerivation,
@@ -462,23 +482,13 @@ pub(super) fn phase_scope(
     {
         return Err(k.at.invalid("missing phase arms or monitor point"));
     }
-    let mut pairs = Vec::new();
     let slots = || {
         phase
             .entry_env
             .slots()
             .chain(proof.stream.iter().flat_map(|s| [s.cursor, s.state]))
     };
-    for x in slots() {
-        if let Op::Var(d) = k.expr(x)?.op
-            && k.core.declarations[d.0 as usize].ownership == Ownership::Mutable
-        {
-            k.budget.push(&mut pairs, (d, x), k.at)?;
-        }
-    }
-    k.budget.charge(pairs.len().saturating_mul(32), k.at)?;
-    pairs.sort_unstable_by_key(|x| x.0);
-    pairs.dedup();
+    let pairs = identities(k, slots())?;
     let mut locals = k.budget.reserve(pairs.len(), k.at)?;
     locals.extend(pairs.iter().map(|x| x.0));
     k.scoped(

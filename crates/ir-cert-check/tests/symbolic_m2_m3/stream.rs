@@ -318,7 +318,29 @@ fn product_bitset_and_unilateral_progress_are_not_totality() {
         let ranked = streams(Progress::Ranked);
         m.theorem = ranked.theorem;
     });
+}
+
+#[test]
+fn stutter_coalesces_only_same_phase_variable_slots() {
     let mut both = streams(Progress::Matched);
+    let zero = both.derivations[0].phases[0].stream.expect("point").cursor;
+    let initial = both.contracts[0].stream.as_ref().expect("stream").initial;
+    let actual = both.theorem.problem.subjects[0].entry.regs[0];
+    let (d, x) = local(&mut both.theorem, bv(8));
+    let alias = expr(&mut both.theorem, bv(8), Op::Var(d), &[]);
+    let ghosts = [initial, initial, initial, actual];
+    for i in [0, 1] {
+        both.theorem.problem.subjects[i].entry.ghosts.extend(ghosts);
+        for phase in &mut both.theorem.inductions[i].phases {
+            phase.entry_env.ghosts.extend(ghosts);
+        }
+    }
+    let left = &mut both.theorem.inductions[0].phases;
+    left[1].entry_env.ghosts[..3].copy_from_slice(&[x, x, alias]);
+    let Conclusion::Next { bindings, .. } = &mut left[0].outgoing[0].conclusion else {
+        panic!("next")
+    };
+    bindings.push((d, initial));
     both.product = Some(ProductGraph {
         nodes: vec![
             node(Some(0), Some(0), true, 1, zero, edge(1, zero, false)),
@@ -339,6 +361,18 @@ fn product_bitset_and_unilateral_progress_are_not_totality() {
         ],
     });
     verify_v3(&both).expect("both projections moved across the whole segment");
+    bad(&both, |m| {
+        // The right move cannot bind the left stuttering variable to a different value.
+        let right = &mut m.theorem.inductions[1].phases;
+        right[1].entry_env.ghosts[3] = alias;
+        let Conclusion::Next { bindings, .. } = &mut right[0].outgoing[0].conclusion else {
+            panic!("next")
+        };
+        bindings.push((d, actual));
+    });
+    bad(&both, |m| {
+        m.theorem.problem.goal = Goal::Simulation { left: 0, right: 0 }
+    });
 }
 
 #[test]

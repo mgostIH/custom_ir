@@ -468,6 +468,9 @@ impl Miter {
                 .iter()
                 .map(|&i| violations[i].assertion)
                 .collect::<Vec<_>>());
+            if super::budget::terms_over_limit(s) {
+                return Err(Error::Solver(Reason::TermLimit));
+            }
             let roots = [domain, premise, bad];
             logic::validate(s, &roots, None)?;
             telemetry::site(|| QuerySite {
