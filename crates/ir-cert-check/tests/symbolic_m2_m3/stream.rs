@@ -320,28 +320,8 @@ fn product_bitset_and_unilateral_progress_are_not_totality() {
     });
 }
 
-#[test]
-fn stutter_coalesces_only_same_phase_variable_slots() {
-    let mut both = streams(Progress::Matched);
-    let zero = both.derivations[0].phases[0].stream.expect("point").cursor;
-    let initial = both.contracts[0].stream.as_ref().expect("stream").initial;
-    let actual = both.theorem.problem.subjects[0].entry.regs[0];
-    let (d, x) = local(&mut both.theorem, bv(8));
-    let alias = expr(&mut both.theorem, bv(8), Op::Var(d), &[]);
-    let ghosts = [initial, initial, initial, actual];
-    for i in [0, 1] {
-        both.theorem.problem.subjects[i].entry.ghosts.extend(ghosts);
-        for phase in &mut both.theorem.inductions[i].phases {
-            phase.entry_env.ghosts.extend(ghosts);
-        }
-    }
-    let left = &mut both.theorem.inductions[0].phases;
-    left[1].entry_env.ghosts[..3].copy_from_slice(&[x, x, alias]);
-    let Conclusion::Next { bindings, .. } = &mut left[0].outgoing[0].conclusion else {
-        panic!("next")
-    };
-    bindings.push((d, initial));
-    both.product = Some(ProductGraph {
+fn alternating(zero: ExprId) -> ProductGraph {
+    ProductGraph {
         nodes: vec![
             node(Some(0), Some(0), true, 1, zero, edge(1, zero, false)),
             node(Some(1), Some(0), false, 2, zero, edge(2, zero, false)),
@@ -359,8 +339,200 @@ fn stutter_coalesces_only_same_phase_variable_slots() {
             ),
             terminal(),
         ],
+    }
+}
+
+#[test]
+fn product_charges_each_immutable_projection_and_stutter_slot() {
+    let extra_work = |n| {
+        let mut t = streams(Progress::Matched);
+        let zero = t.derivations[0].phases[0].stream.expect("point").cursor;
+        for i in [0, 1] {
+            t.theorem.problem.subjects[i].entry.ghosts.resize(n, zero);
+            for phase in &mut t.theorem.inductions[i].phases {
+                phase.entry_env.ghosts.resize(n, zero);
+            }
+        }
+        let plain = verify_v3(&t).expect("projections").budget().work();
+        t.product = Some(alternating(zero));
+        verify_v3(&t).expect("product").budget().work() - plain
+    };
+    // Three active pairs, with one stuttering projection on each of two edges.
+    assert!(extra_work(64) >= extra_work(0) + 64 * (6 + 2));
+}
+
+#[test]
+fn finite_and_stream_products_cannot_combine_contradictory_local_facts() {
+    for stream in [false, true] {
+        let mut t = streams(Progress::Matched);
+        let a = &mut t.theorem;
+        let zero = bits(a, 8, 0);
+        let one = bits(a, 8, 1);
+        let (d, x) = local(a, bv(8));
+        let (e, y) = local(a, bv(8));
+        for (i, id, var, value) in [(0, d, x, zero), (1, e, y, one)] {
+            let inv = expr(a, Sort::Bool, Op::Eq, &[var, value]);
+            let image = expr(a, Sort::Bool, Op::Eq, &[value, value]);
+            let evidence = Evidence::Core(proof(a, value, value, Rule::Refl));
+            let p = &mut a.problem.subjects[i];
+            let spec = t.contracts[i].stream.as_mut().expect("stream");
+            let phases = &mut a.inductions[i].phases;
+            if stream {
+                spec.initial = zero;
+                let points = &mut t.derivations[i].phases;
+                points[0].stream.as_mut().expect("entry").state = zero;
+                // The left parameter is visible only through the stream.
+                points[1].stream.as_mut().expect("next").state = if i == 0 { x } else { zero };
+            } else {
+                t.machines[i].ram = None;
+                p.entry.memory.clear();
+                let initial = p.entry.regs[0];
+                p.entry.monitor = Some(Point {
+                    cursor: 0,
+                    state: initial,
+                });
+                p.reference = Some(Reference {
+                    base: 0,
+                    length: 0,
+                    initial,
+                    state: spec.state,
+                    byte: spec.byte,
+                    step: spec.step,
+                    observe: spec.observe,
+                    result: 0,
+                });
+                phases[1].outgoing[0] = exit(1);
+            }
+            p.entry.ghosts = vec![zero, one];
+            phases[0].entry_env.clone_from(&p.entry);
+            phases[1].entry_env.clone_from(&p.entry);
+            if !stream || i == 1 {
+                phases[1].entry_env.ghosts[i] = var;
+            }
+            phases[1].invariant = Some(inv);
+            phases[0].outgoing[0].conclusion = Conclusion::Next {
+                phase: 1,
+                bindings: vec![(id, value)],
+                invariant: Some((image, evidence)),
+                descent: None,
+            };
+        }
+        if !stream {
+            t.contracts.clear();
+            t.derivations.clear();
+        }
+        let mut graph = alternating(zero);
+        graph.nodes[1].rank[0].value = x;
+        graph.nodes[1].edges[0].rank[0] = x;
+        graph.nodes[2].rank[0].value = x;
+        t.product = Some(graph);
+        verify_v3(&t).expect("independent phase parameters including the stuttering state");
+
+        let a = &mut t.theorem;
+        let left = a.inductions[0].phases[1].invariant.expect("left");
+        let right = expr(a, Sort::Bool, Op::Eq, &[x, one]);
+        let phases = &mut a.inductions[1].phases;
+        phases[1].entry_env.ghosts[1] = x;
+        phases[1].invariant = Some(right);
+        let Conclusion::Next { bindings, .. } = &mut phases[0].outgoing[0].conclusion else {
+            panic!("next")
+        };
+        bindings[0].0 = d;
+        // A genuine refutation of x=0, x=1, !(1<=0) cannot justify the
+        // underflow: the two x's belong to independent subjects.
+        let diff = expr(a, bv(8), Op::Sub, &[zero, one]);
+        let term = expr(a, Sort::Bool, Op::Ule, &[one, zero]);
+        let neg = expr(a, Sort::Bool, Op::Not, &[term]);
+        let formula = expr(a, Sort::Bool, Op::And, &[left, right, neg]);
+        use ir_cert_check::exchange::{Algebraic, Contradiction, RowOrigin};
+        use ir_cert_check::gf2::{Gf2Row, Gf2Rule, Gf2System};
+        let row = |expr, rhs| Gf2Row {
+            origin: RowOrigin::Input { expr, bit: 0 },
+            rule: Gf2Rule::PositiveWordEquality,
+            coefficients: vec![1],
+            rhs,
+        };
+        let evidence = Evidence::Core(ProofId(a.proofs.len() as u32));
+        a.proofs.push(ProofNode {
+            conclusion: Judgment::Refutation { formula },
+            rule: Rule::Algebraic(Algebraic {
+                exchanges: vec![],
+                contradiction: Contradiction::Gf2 {
+                    system: Gf2System {
+                        round: 1,
+                        columns: vec![Bit { expr: x, bit: 0 }],
+                        rows: vec![row(left, false), row(right, true)],
+                    },
+                    lambda: vec![3],
+                },
+            }),
+        });
+        let nodes = &mut t.product.as_mut().expect("product").nodes;
+        nodes[1].rank[0].value = zero;
+        nodes[1].edges[0].rank[0] = diff;
+        nodes[2].rank[0] = Unsigned {
+            value: diff,
+            nonnegative: vec![Fact { term, evidence }],
+        };
+        assert_eq!(
+            verify_v3(&t).expect_err("shared parameter").reason,
+            "shared phase-local declaration"
+        );
+        if !stream {
+            // Without a derivation table, the left invariant must not
+            // smuggle a free parameter through an extra edge binding.
+            t.theorem.inductions[0].phases[1].entry_env.ghosts[0] = zero;
+            assert_eq!(
+                verify_v3(&t).expect_err("foreign invariant").reason,
+                "declaration outside lexical scope"
+            );
+        }
+    }
+}
+
+#[test]
+fn stutter_coalesces_only_same_phase_variable_slots() {
+    let mut both = streams(Progress::Matched);
+    let initial = both.contracts[0].stream.as_ref().expect("stream").initial;
+    let actual = both.theorem.problem.subjects[0].entry.regs[0];
+    let (d, x) = local(&mut both.theorem, bv(8));
+    let alias = expr(&mut both.theorem, bv(8), Op::Var(d), &[]);
+    let ghosts = [initial, initial, initial, actual];
+    for i in [0, 1] {
+        both.theorem.problem.subjects[i].entry.ghosts.extend(ghosts);
+        for phase in &mut both.theorem.inductions[i].phases {
+            phase.entry_env.ghosts.extend(ghosts);
+        }
+    }
+    let left = &mut both.theorem.inductions[0].phases;
+    left[1].entry_env.ghosts[..3].copy_from_slice(&[x, x, alias]);
+    let Conclusion::Next { bindings, .. } = &mut left[0].outgoing[0].conclusion else {
+        panic!("next")
+    };
+    bindings.push((d, initial));
+    let mut graph = alternating(initial);
+    graph.nodes[2].cut = false;
+    for node in &mut graph.nodes[..3] {
+        let values = if node.left == Some(0) {
+            [initial; 2]
+        } else {
+            [x, alias]
+        };
+        node.rank = values
+            .map(|value| Unsigned {
+                value,
+                nonnegative: vec![],
+            })
+            .into();
+    }
+    graph.nodes[0].edges[0].rank = vec![initial; 2];
+    graph.nodes[1].edges[0].rank = vec![alias, x];
+    both.product = Some(graph);
+    verify_v3(&both).expect("distinct variable nodes denote one unchanged in-flight value");
+    bad(&both, |m| {
+        // The moving arm maps d to initial, not to an arbitrary Var(d).
+        m.product.as_mut().expect("graph").nodes[0].edges[0].rank[1] = alias;
     });
-    verify_v3(&both).expect("both projections moved across the whole segment");
     bad(&both, |m| {
         // The right move cannot bind the left stuttering variable to a different value.
         let right = &mut m.theorem.inductions[1].phases;

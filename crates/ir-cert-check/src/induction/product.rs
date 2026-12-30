@@ -1,9 +1,9 @@
 //! Schedule a product of checked original CFG projections. A bit is set only
 //! by taking a real arm of that component. Movement accumulates until a cut.
-use super::{Bindings, Conclusion, Fact, Induction, Procedure, Progress};
+use super::{Bindings, Conclusion, Derivation, Fact, Induction, Procedure, Progress, symbolic};
 use crate::error::Result;
 use crate::theorem_v2::{Evidence, Kernel};
-use crate::{ExprId, Judgment, Op, Ownership};
+use crate::{ExprId, Judgment, Op};
 
 /// A natural expression over unsigned leaves. Subtractions are visited once
 /// each in descending DAG order, including in the unused lexicographic tail.
@@ -145,7 +145,7 @@ fn lex(
     }
     let Evidence::Core(id) = proof else {
         for (a, &b) in before.iter().zip(after) {
-            if k.same(a.value, b)? {
+            if k.same_rank(a.value, b)? {
                 continue;
             }
             let x = k.evaluate(a.value, &[])?;
@@ -242,6 +242,7 @@ pub(crate) fn product(
     k: &mut Kernel<'_>,
     subjects: [&Procedure; 2],
     proofs: [&Induction; 2],
+    traces: [Option<&Derivation>; 2],
     graph: &ProductGraph,
 ) -> Result<()> {
     let nodes = &graph.nodes;
@@ -292,10 +293,9 @@ pub(crate) fn product(
             };
             facts.extend(subjects[side].domain);
             facts.extend(q.invariant);
-            for x in q.entry_env.slots() {
-                if let Op::Var(d) = k.expr(x)?.op
-                    && k.core.declarations[d.0 as usize].ownership == Ownership::Mutable
-                {
+            let info = traces[side].and_then(|d| d.phases.get(positions[side]? as usize));
+            for x in symbolic::slots(q, info) {
+                if let Some(d) = symbolic::mutable_slot(k, x)? {
                     k.budget.push(&mut visible, d, k.at)?;
                 }
             }
@@ -308,7 +308,7 @@ pub(crate) fn product(
                     }
                 }
             } else {
-                stutter = Some(q);
+                stutter = Some((q, info));
             }
         }
         if node.edges.len() != counts[0] * counts[1] || node.edges.is_empty() {
@@ -323,8 +323,8 @@ pub(crate) fn product(
                 .get(edge.target as usize)
                 .ok_or_else(|| k.at.invalid("unknown product target"))?;
             let mut next = positions;
-            let mut map = if let Some(q) = stutter {
-                super::symbolic::identities(k, q.entry_env.slots())?
+            let mut map = if let Some((q, info)) = stutter {
+                symbolic::identities(k, symbolic::slots(q, info))?
             } else {
                 Vec::new()
             };
@@ -382,7 +382,7 @@ pub(crate) fn product(
                 // proves a strict decrease. It cannot reset a cut's rank.
                 if !target.cut && edge.descent.is_none() {
                     for (a, &b) in node.rank.iter().zip(&edge.rank) {
-                        if !k.same(a.value, b)? {
+                        if !k.same_rank(a.value, b)? {
                             return Err(k.at.invalid("changed in-flight product rank"));
                         }
                     }

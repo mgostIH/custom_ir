@@ -1,9 +1,9 @@
 //! Original SSA semantics. A block proof is shared by every incoming edge.
 //! No symbolic ghost, proof declaration or post-state is an IR operand.
 use crate::error::Result;
-use crate::induction::{BlockDerivation, Conclusion, Environment, Induction, Procedure};
+use crate::induction::{BlockDerivation, Conclusion, Environment, Induction, Procedure, Sequent};
 use crate::theorem_v2::{Evidence, Kernel};
-use crate::{ExprId, Op, Ownership};
+use crate::{DeclId, ExprId, Op, Ownership};
 
 mod expansion;
 pub use expansion::{Builder, Expansion};
@@ -480,7 +480,7 @@ impl<'a> Kernel<'a> {
     // A phase is a universally quantified step. Each choice is disjoint from
     // the incoming sequent, even on a back edge. Its value can cross an edge
     // only as a checked substitution for the next phase's state.
-    fn undefined_choice(&mut self, x: ExprId, phase: &BlockDerivation) -> Result<()> {
+    fn undefined_choice(&mut self, x: ExprId, phase: &BlockDerivation) -> Result<DeclId> {
         let Op::Var(d) = self.expr(x)?.op else {
             return Err(self.at.invalid("undefined input must be a fresh variable"));
         };
@@ -489,7 +489,11 @@ impl<'a> Kernel<'a> {
                 .budget
                 .filled(self.core.declarations.len(), false, self.at)?;
         }
-        if self.core.declarations[d.0 as usize].ownership != Ownership::Auxiliary
+        if self
+            .core
+            .declarations
+            .get(d.0 as usize)
+            .is_none_or(|decl| decl.ownership != Ownership::Auxiliary)
             || std::mem::replace(&mut self.events[d.0 as usize], true)
         {
             return Err(self.at.invalid("reused undefined input"));
@@ -516,7 +520,7 @@ impl<'a> Kernel<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(d)
     }
 
     // Edge propagation, not proof table order: joins must agree, and an
@@ -761,7 +765,7 @@ impl<'a> Kernel<'a> {
         block: &Block,
         phase: &BlockDerivation,
         mut cursor: usize,
-        facts: &[ExprId],
+        seq: &mut Sequent<'_>,
     ) -> Result<()> {
         let steps = &phase.instructions;
         if steps.len() != block.instructions.len() {
@@ -803,7 +807,8 @@ impl<'a> Kernel<'a> {
                         expected == Some(&(id, *x))
                     }
                     InputKind::Undefined => {
-                        self.undefined_choice(*x, phase)?;
+                        let choice = self.undefined_choice(*x, phase)?;
+                        self.budget.push(&mut seq.visible, choice, self.at)?;
                         true
                     }
                 },
@@ -825,7 +830,7 @@ impl<'a> Kernel<'a> {
                         if write { &step.access } else { results },
                         Some(proof.safe),
                     )?;
-                    self.check_safety(*proof, facts)?;
+                    self.check_safety(*proof, &seq.facts)?;
                     if write {
                         env.memory[0] = step.access[0];
                     }

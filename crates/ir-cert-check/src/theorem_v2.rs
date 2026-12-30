@@ -340,6 +340,12 @@ pub(crate) fn check(
     if subjects.len() != inductions.len() {
         return Err(at.invalid("missing procedure derivation"));
     }
+    // A product combines facts from independently checked projections.
+    // Their phase variables must be disjoint even without a contract table.
+    let mut owners = symbolic
+        .filter(|s| !s.derivations.is_empty() || s.product.is_some())
+        .map(|_| k.budget.filled(core.declarations.len(), false, at))
+        .transpose()?;
     let mut grade = Grade::Mathematical;
     let mut symbolic_ram = false;
     for (i, p) in subjects.iter().enumerate() {
@@ -366,7 +372,7 @@ pub(crate) fn check(
         k.subject = i;
         k.contract = symbolic.as_ref().map(|s| &s.machines[i]);
         symbolic_ram |= k.ram().is_some();
-        crate::induction::check(&mut k, &subjects, &inductions, i)?;
+        crate::induction::check(&mut k, &subjects, &inductions, i, owners.as_deref_mut())?;
     }
     if !k.faults.is_empty() {
         return Err(at.invalid("extra transfer safety evidence"));
@@ -416,6 +422,7 @@ pub(crate) fn check(
             &mut k,
             [subject(left)?, subject(right)?],
             [&inductions[left as usize], &inductions[right as usize]],
+            [left, right].map(|i| symbolic.and_then(|s| s.derivations.get(i as usize))),
             product,
         )?;
     }

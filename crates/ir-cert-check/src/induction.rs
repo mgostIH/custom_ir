@@ -194,6 +194,22 @@ impl Kernel<'_> {
         self.fixed(x)?;
         Ok(x)
     }
+    fn parameter_alias(&self, x: ExprId, y: ExprId) -> Result<bool> {
+        Ok(matches!(self.expr(x)?.op, Op::Var(d)
+            if self.expr(y)?.op == Op::Var(d)
+                && self.core.declarations.get(d.0 as usize)
+                    .is_some_and(|decl| decl.ownership == Ownership::Mutable)))
+    }
+    fn same_rank(&mut self, x: ExprId, y: ExprId) -> Result<bool> {
+        Ok(self.same(x, y)? || self.parameter_alias(x, y)?)
+    }
+    fn slot_matches(&self, x: ExprId, image: ExprId, map: &Bindings) -> Result<bool> {
+        let expected = self.slot(x, map)?;
+        // Only d -> Var(d) is an identity. A moving substitution must
+        // still supply its exact image, not an alias of its source.
+        Ok(expected == image
+            || (self.parameter_alias(x, expected)? && self.expr(x)?.op == self.expr(image)?.op))
+    }
     pub(crate) fn instance(
         &mut self,
         root: ExprId,
@@ -206,7 +222,7 @@ impl Kernel<'_> {
         }
         if self.expr(root)?.args.is_empty() {
             self.budget.charge(32, self.at)?;
-            return if self.slot(root, map)? == image {
+            return if self.slot_matches(root, image, map)? {
                 Ok(())
             } else {
                 Err(self.at.invalid("wrong parameter image"))
@@ -220,13 +236,13 @@ impl Kernel<'_> {
         while let Some((a, b)) = pending.pop() {
             self.budget.charge(32, self.at)?;
             let (x, y) = (self.expr(a)?, self.expr(b)?);
-            if let Some(old) = seen[a.0 as usize].replace(b) {
+            if x.args.is_empty() {
+                if !self.slot_matches(a, b, map)? {
+                    return Err(self.at.invalid("wrong substitution"));
+                }
+            } else if let Some(old) = seen[a.0 as usize].replace(b) {
                 if old != b {
                     return Err(self.at.invalid("inconsistent shared image"));
-                }
-            } else if x.args.is_empty() {
-                if self.slot(a, map)? != b {
-                    return Err(self.at.invalid("wrong substitution"));
                 }
             } else {
                 if x.op != y.op || x.args.len() != y.args.len() || x.sort != y.sort {
@@ -633,6 +649,7 @@ pub(crate) fn check(
     subjects: &[Procedure],
     proofs: &[Induction],
     index: usize,
+    mut owners: Option<&mut [bool]>,
 ) -> Result<()> {
     let (p, d) = (&subjects[index], &proofs[index]);
     graph(k, p, d)?;
@@ -645,28 +662,23 @@ pub(crate) fn check(
     let mut exits = 0;
     let trace = k.derivation();
     let mut scopes = k.budget.reserve(d.phases.len(), k.at)?;
-    let mut owners = k.budget.filled(
-        if trace.is_some() {
-            k.core.declarations.len()
-        } else {
-            0
-        },
-        false,
-        k.at,
-    )?;
     let tuples = trace.is_some_and(|t| t.phases.iter().any(|q| !q.rank.is_empty()));
     for (i, phase) in d.phases.iter().enumerate() {
         phase.entry_env.shape(k, p)?;
-        if let Some(t) = trace {
-            let info = &t.phases[i];
-            if (i == 0 && !info.universal.is_empty())
-                || (info.sample.is_some() && !d.cuts.contains(&phase.block))
-            {
+        if let Some(owners) = &mut owners {
+            let info = trace.map(|t| &t.phases[i]);
+            if info.is_some_and(|q| {
+                (i == 0 && !q.universal.is_empty())
+                    || (q.sample.is_some() && !d.cuts.contains(&phase.block))
+            }) {
                 return Err(k.at.invalid("uninitiated universal or sample outside cut"));
             }
             let pairs = symbolic::phase_scope(k, phase, info)?;
             for &(id, _) in &pairs {
-                if std::mem::replace(&mut owners[id.0 as usize], true) {
+                let claimed = owners
+                    .get_mut(id.0 as usize)
+                    .ok_or_else(|| k.at.invalid("unknown phase-local declaration"))?;
+                if std::mem::replace(claimed, true) {
                     return Err(k.at.invalid("shared phase-local declaration"));
                 }
             }
@@ -693,7 +705,7 @@ pub(crate) fn check(
         }
         let info = trace.map(|t| &t.phases[phase_index]);
         let pairs = scopes.get(phase_index).map_or(&[][..], Vec::as_slice);
-        let source = symbolic::start(k, p, phase, info, pairs)?;
+        let mut source = symbolic::start(k, p, phase, info, pairs)?;
         if let Some(q) = info {
             product::defined(k, &q.rank, &source.facts)?;
         }
@@ -704,7 +716,7 @@ pub(crate) fn check(
             block,
             phase,
             cursors.get(phase_index).copied().unwrap_or(0),
-            &source.facts,
+            &mut source,
         )?;
         for (i, arm) in phase.outgoing.iter().enumerate() {
             let edge = block.term.edges().nth(i);
@@ -727,6 +739,9 @@ pub(crate) fn check(
                         || k.number(g.args[1], 1)? != u64::from(i == 0)
                     {
                         return Err(k.at.invalid("wrong arm guard"));
+                    }
+                    if owners.is_some() {
+                        k.scoped([guard], &seq.visible, true)?;
                     }
                     seq.add(k, guard)?;
                 } else {
@@ -840,11 +855,7 @@ pub(crate) fn check(
                         }
                         _ => return Err(k.at.invalid("missing preservation obligation")),
                     }
-                    if let (Some(t), Some(q), Some(a)) = (trace, info, extra) {
-                        if a.returned.is_some() || a.ensures.is_some() || a.frame.is_some() {
-                            return Err(k.at.invalid("terminal evidence on an internal edge"));
-                        }
-                        let next = &t.phases[*to as usize];
+                    if owners.is_some() {
                         if !bindings
                             .iter()
                             .map(|x| x.0)
@@ -853,6 +864,12 @@ pub(crate) fn check(
                             return Err(k.at.invalid("bindings outside successor scope"));
                         }
                         k.scoped(bindings.iter().map(|x| x.1), &seq.visible, true)?;
+                    }
+                    if let (Some(t), Some(q), Some(a)) = (trace, info, extra) {
+                        if a.returned.is_some() || a.ensures.is_some() || a.frame.is_some() {
+                            return Err(k.at.invalid("terminal evidence on an internal edge"));
+                        }
+                        let next = &t.phases[*to as usize];
                         seq.prove(k, &next.universal, bindings, &a.universal)?;
                         if tuples {
                             let mut grade = p.progress;
@@ -861,7 +878,7 @@ pub(crate) fn check(
                                 && !d.cuts.contains(&target.block)
                             {
                                 for (x, &y) in q.rank.iter().zip(&a.rank) {
-                                    if !k.same(x.value, y)? {
+                                    if !k.same_rank(x.value, y)? {
                                         return Err(k.at.invalid("changed in-flight rank"));
                                     }
                                 }

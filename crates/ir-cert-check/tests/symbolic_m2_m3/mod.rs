@@ -273,6 +273,66 @@ fn seed_implications_requested_instances_and_sample_are_disjoint() {
 }
 
 #[test]
+fn checked_undefined_choice_crosses_an_ssa_edge_only_by_binding() {
+    let mut a = raw();
+    let zero = bits(&mut a, 8, 0);
+    let (d, param) = local(&mut a, bv(8));
+    let choice = fresh(&mut a, bv(8));
+    let foreign = fresh(&mut a, bv(8));
+    let read = Operation::ReadInput {
+        id: 3,
+        kind: InputKind::Undefined,
+    };
+    let start = block(
+        vec![instr(read, &[], Some(bind(0, 8)))],
+        Terminator::Jump(Edge {
+            block: 1,
+            args: vec![V(0)],
+        }),
+    );
+    let mut end = block(vec![], Terminator::Return(vec![]));
+    end.params.push(bind(1, 8));
+    let p = procedure(vec![start, end], Environment::default());
+    let mut step = next(1, 1);
+    step.arguments.push(choice);
+    let Conclusion::Next { bindings, .. } = &mut step.conclusion else {
+        panic!("next")
+    };
+    bindings.push((d, choice));
+    let target = Environment {
+        ssa: vec![(1, param)],
+        ..Environment::default()
+    };
+    add(
+        &mut a,
+        p,
+        vec![
+            phase(0, Environment::default(), zero, &[Some(choice)], vec![step]),
+            phase(1, target, zero, &[], vec![exit(0)]),
+        ],
+    );
+    let t = packet(a, &[0]);
+    verify_v3(&t).expect("fresh read bound to a successor parameter");
+    for hidden in [choice, foreign] {
+        bad(&t, |m| {
+            m.theorem.inductions[0].phases[1].entry_env.ssa[0].1 = hidden
+        });
+    }
+    bad(&t, |m| {
+        m.theorem.problem.subjects[0].original.blocks[1]
+            .instructions
+            .push(instr(read, &[], Some(bind(2, 8))));
+        m.theorem.inductions[0].phases[1]
+            .instructions
+            .push(InstructionDerivation {
+                ordinal: 0,
+                results: vec![choice],
+                access: vec![],
+            });
+    });
+}
+
+#[test]
 fn parallel_array_updates_use_frozen_ghost_slots() {
     let mut a = raw();
     let zero = bits(&mut a, 64, 0);

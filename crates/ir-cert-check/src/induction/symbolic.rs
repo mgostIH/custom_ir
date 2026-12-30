@@ -425,7 +425,10 @@ pub(super) fn contract(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Resu
     k.fixed(proof.seed)?;
     if k.expr(proof.seed)?.sort != Sort::Bool
         || d.seed.iter().any(|(id, _)| {
-            k.core.declarations[id.0 as usize].ownership != Ownership::ImmutableFormal
+            k.core
+                .declarations
+                .get(id.0 as usize)
+                .is_none_or(|d| d.ownership != Ownership::ImmutableFormal)
         })
         || k.evaluate(proof.seed, &d.seed)?.little_endian() != [1]
     {
@@ -452,6 +455,33 @@ pub(super) fn contract(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Resu
     Ok(true)
 }
 
+pub(super) fn slots<'a>(
+    phase: &'a BlockDerivation,
+    proof: Option<&PhaseProof>,
+) -> impl Iterator<Item = ExprId> + 'a {
+    phase.entry_env.slots().chain(
+        proof
+            .and_then(|q| q.stream)
+            .into_iter()
+            .flat_map(|s| [s.cursor, s.state]),
+    )
+}
+
+pub(super) fn mutable_slot(k: &mut Kernel<'_>, x: ExprId) -> Result<Option<DeclId>> {
+    // Every visit costs work, even for an immutable slot repeated across
+    // many product nodes or movement masks.
+    k.budget.charge(1, k.at)?;
+    if let Op::Var(d) = k.expr(x)?.op
+        && k.core
+            .declarations
+            .get(d.0 as usize)
+            .is_some_and(|decl| decl.ownership == Ownership::Mutable)
+    {
+        return Ok(Some(d));
+    }
+    Ok(None)
+}
+
 /// Distinct DAG leaves can name the same variable. Coalesce only these
 /// identities, never bindings from moving arms or another projection.
 pub(super) fn identities(
@@ -460,9 +490,7 @@ pub(super) fn identities(
 ) -> Result<Vec<(DeclId, ExprId)>> {
     let mut pairs = Vec::new();
     for x in slots {
-        if let Op::Var(d) = k.expr(x)?.op
-            && k.core.declarations[d.0 as usize].ownership == Ownership::Mutable
-        {
+        if let Some(d) = mutable_slot(k, x)? {
             k.budget.push(&mut pairs, (d, x), k.at)?;
         }
     }
@@ -475,31 +503,26 @@ pub(super) fn identities(
 pub(super) fn phase_scope(
     k: &mut Kernel<'_>,
     phase: &BlockDerivation,
-    proof: &PhaseProof,
+    proof: Option<&PhaseProof>,
 ) -> Result<Vec<(DeclId, ExprId)>> {
-    if proof.arms.len() != phase.outgoing.len()
-        || proof.stream.is_some() != k.spec().is_some_and(|s| s.stream.is_some())
-    {
+    if proof.is_some_and(|q| {
+        q.arms.len() != phase.outgoing.len()
+            || q.stream.is_some() != k.spec().is_some_and(|s| s.stream.is_some())
+    }) {
         return Err(k.at.invalid("missing phase arms or monitor point"));
     }
-    let slots = || {
-        phase
-            .entry_env
-            .slots()
-            .chain(proof.stream.iter().flat_map(|s| [s.cursor, s.state]))
-    };
-    let pairs = identities(k, slots())?;
+    let pairs = identities(k, slots(phase, proof))?;
     let mut locals = k.budget.reserve(pairs.len(), k.at)?;
     locals.extend(pairs.iter().map(|x| x.0));
     k.scoped(
-        slots()
+        slots(phase, proof)
             .chain(phase.invariant)
             .chain(phase.rank.map(|x| x.measure))
-            .chain(proof.rank.iter().map(|x| x.value)),
+            .chain(proof.into_iter().flat_map(|q| &q.rank).map(|x| x.value)),
         &locals,
         true,
     )?;
-    for u in &proof.universal {
+    for u in proof.into_iter().flat_map(|q| &q.universal) {
         u.check(k, &locals)?;
     }
     Ok(pairs)
@@ -521,10 +544,10 @@ pub(super) fn start<'a, 'k: 'a>(
         seq.add(k, plan.required.scalar)?;
         seq.premises(k, &plan.required.universal, &[])?;
     }
+    for &(d, _) in pairs {
+        k.budget.push(&mut seq.visible, d, k.at)?;
+    }
     if let Some(info) = info {
-        for &(d, _) in pairs {
-            k.budget.push(&mut seq.visible, d, k.at)?;
-        }
         seq.premises(k, &info.universal, pairs)?;
         if let Some(sample) = &info.sample {
             let expected = if seq.universal.is_empty() {
