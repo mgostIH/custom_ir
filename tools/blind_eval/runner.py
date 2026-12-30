@@ -50,6 +50,14 @@ from tools.blind_harness.schema import (
     SchemaError,
     SubmittedResult,
     Track,
+    VerificationResult,
+)
+from tools.blind_harness.verify import (
+    ExpectedProblemBuilder,
+    _pin_checker_abs_path,
+    decode_submission,
+    make_live_verifier,
+    make_standalone_verifier,
 )
 
 from .corpus import BuiltCorpus, CorpusTask, _build_stripped_elf_loader, _replay_input
@@ -85,12 +93,48 @@ PAIRED_EDGES: tuple[tuple[Arm, Arm], ...] = (
 class ArmDriver:
     """Optional standalone discovery executable and trusted stdout decoder.
 
-    The executable receives `--arm NAME`, reads public_task.json and can write
-    only cache/. The decoder parses a submission, never an expected problem.
+    The executable receives `(*base_args, "--arm", NAME)`, reads
+    `public_task.json`, and can write only `cache/`. The decoder parses a
+    submission, never an expected problem.
     """
 
     executable: Path
-    decode: Callable[[bytes], SubmittedResult]
+    decode: Callable[[bytes], SubmittedResult] | None = None
+    base_args: tuple[str, ...] = ()
+    decode_with_context: Callable[[bytes, Path, Arm], SubmittedResult] | None = None
+    pinned_output: bool = False
+
+    def __post_init__(self) -> None:
+        if (self.decode is None) == (self.decode_with_context is None):
+            raise SchemaError("ArmDriver requires exactly one of decode or decode_with_context")
+        if not isinstance(self.base_args, tuple) or any(
+            not isinstance(arg, str) or "\x00" in arg for arg in self.base_args
+        ):
+            raise SchemaError("ArmDriver.base_args must be a tuple of NUL-free strings")
+        if type(self.pinned_output) is not bool:
+            raise SchemaError("ArmDriver.pinned_output must be boolean")
+
+
+def make_blind_equiv_driver(
+    custom_ir_bin: Path,
+    cache_dir_name: str = "cache",
+    *,
+    pinned_output: bool = False,
+) -> ArmDriver:
+    """Create an `ArmDriver` invoking `<custom_ir_bin> blind-equiv --arm <ARM>`."""
+    if cache_dir_name != "cache":
+        raise SchemaError(
+            f"unsupported cache_dir_name {cache_dir_name!r}; isolated mount exposes only 'cache'"
+        )
+    return ArmDriver(
+        executable=custom_ir_bin,
+        decode=None,
+        base_args=("blind-equiv",),
+        decode_with_context=lambda raw, cache_dir, arm: decode_submission(
+            raw, cache_dir=cache_dir, expected_arm=arm
+        ),
+        pinned_output=pinned_output,
+    )
 
 
 @dataclass(frozen=True)
@@ -250,6 +294,9 @@ def run_blind_eval(
     driver: ArmDriver | None = None,
     verifier_fn: VerifierFn | None = None,
     live_verifier_fn: VerifierFn | None = None,
+    checker_bin: Path | None = None,
+    expected_problem_builder: ExpectedProblemBuilder | None = None,
+    live_check_fn: VerifierFn | None = None,
 ) -> EvalReport:
     """Execute real stripped-ELF indexing and honest adjudication per arm."""
     resolved_bin = custom_ir_bin.resolve()
@@ -259,6 +306,19 @@ def run_blind_eval(
         raise SchemaError("duplicate arms supplied to run_blind_eval")
     if not arms:
         raise SchemaError("at least one arm is required")
+
+    if verifier_fn is not None and (checker_bin is not None or expected_problem_builder is not None):
+        raise SchemaError("cannot combine verifier_fn with checker_bin or expected_problem_builder")
+    if checker_bin is None and expected_problem_builder is not None:
+        raise SchemaError("expected_problem_builder requires checker_bin")
+    if live_verifier_fn is not None and live_check_fn is not None:
+        raise SchemaError("cannot combine live_verifier_fn with live_check_fn")
+
+    effective_live_verifier = (
+        live_verifier_fn
+        if live_verifier_fn is not None
+        else make_live_verifier(live_check_fn)
+    )
 
     abs_cache_root = _checked_abs_root(cache_root, "cache_root")
     abs_private_root = _checked_abs_root(corpus.private_root, "private_root")
@@ -278,7 +338,10 @@ def run_blind_eval(
 
         return _run_arms(
             corpus.tasks if tasks is None else tasks, arms, resolved_bin, abs_cache_root,
-            abs_private_root, snap_parent, bootstrap_resamples, driver, verifier_fn, live_verifier_fn, replay,
+            abs_private_root, snap_parent, bootstrap_resamples, driver,
+            verifier_fn, effective_live_verifier, replay,
+            checker_bin=checker_bin,
+            expected_problem_builder=expected_problem_builder,
         )
 
 
@@ -287,6 +350,9 @@ def _run_arms(
     abs_cache_root: Path, abs_private_root: Path, snap_parent: Path, bootstrap_resamples: int,
     driver: ArmDriver | None, verifier_fn: VerifierFn | None,
     live_verifier_fn: VerifierFn | None, replay: WitnessReplayFn | None,
+    *,
+    checker_bin: Path | None = None,
+    expected_problem_builder: ExpectedProblemBuilder | None = None,
 ) -> EvalReport:
     # Execute strictly in opaque `task_id` order so evaluation schedule never
     # leaks corpus construction or polarity ordering across arms.
@@ -380,14 +446,22 @@ def _run_arms(
                     started = time.monotonic()
                     try:
                         proc = _run_isolated(
-                            driver.executable.resolve(), ["--arm", arm.value], view, cdir,
+                            driver.executable.resolve(),
+                            [*driver.base_args, "--arm", arm.value],
+                            view,
+                            cdir,
                             max(0.0, pub.max_wall_seconds - total_wall),
+                            pinned_output=driver.pinned_output,
                         )
                         if proc.returncode != 0:
                             inc_reason = IncompleteReason.DRIVER_FAILED
                             milestone = f"driver_exit_{proc.returncode}"
                         else:
-                            submission = driver.decode(proc.stdout)
+                            if driver.decode_with_context is not None:
+                                submission = driver.decode_with_context(proc.stdout, cdir, arm)
+                            else:
+                                assert driver.decode is not None
+                                submission = driver.decode(proc.stdout)
                             if submission.arm != arm:
                                 submission = replace(submission, arm=arm, claimed_outcome=OutcomeKind.REJECTED,
                                                      notes="wrong_arm")
@@ -429,6 +503,28 @@ def _run_arms(
                     metrics=ResourceMetrics(wall_seconds=total_wall),
                     notes=milestone,
                 )
+            if verifier_fn is not None:
+                task_verifier: VerifierFn | None = verifier_fn
+            elif checker_bin is not None:
+                eff_wall = max(submission.metrics.wall_seconds, total_wall)
+                eff_work = max(submission.metrics.work_units, 0)
+                remaining_wall = max(0.0, pub.max_wall_seconds - eff_wall)
+                remaining_work = max(0, pub.max_work_units - eff_work)
+                if remaining_wall <= 0.0:
+                    pinned_checker = _pin_checker_abs_path(checker_bin)
+                    pinned_cmd = [str(pinned_checker if pinned_checker is not None else checker_bin), "lifted"]
+
+                    def task_verifier(_p: tuple[Path, ...], _b: EvaluationBinding, _c: bytes) -> VerificationResult:
+                        raise subprocess.TimeoutExpired(pinned_cmd, pub.max_wall_seconds)
+                else:
+                    task_verifier = make_standalone_verifier(
+                        checker_bin,
+                        expected_problem_builder=expected_problem_builder,
+                        timeout_s=remaining_wall,
+                        max_work_units=remaining_work,
+                    )
+            else:
+                task_verifier = None
             rec = adjudicate_submission(
                 pub, abs_pub_dir, ct.truth, submission,
                 discovery_root=Path("/task"),
@@ -437,7 +533,7 @@ def _run_arms(
                 private_paths=(abs_private_root,),
                 runner_wall_seconds=total_wall,
                 runner_work_units=0,
-                verifier_fn=verifier_fn,
+                verifier_fn=task_verifier,
                 live_verifier_fn=live_verifier_fn,
                 witness_replay_fn=replay,
                 snapshot_parent=snap_parent,

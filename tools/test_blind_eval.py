@@ -21,12 +21,13 @@ from tools.blind_eval.corpus import (
     CONTRACT_VERSION, OBSERVATION_DIGEST, OUT_FILLS,
     CorpusValidationError, _build_stripped_elf_loader, _replay_input, _spec_digest,
 )
-from tools.blind_eval.runner import ArmDriver, _run_isolated
+from tools.blind_eval.runner import ArmDriver, _run_isolated, make_blind_equiv_driver
 from tools.blind_harness.files import ancestors_safe
 from tools.blind_harness.schema import (
-    Arm, ExpectedOutcome, IncompleteReason, OutcomeKind, Partition, PrivateWitness, SubmittedResult,
-    Track, VerificationResult,
+    Arm, ExpectedOutcome, IncompleteReason, OutcomeKind, Partition, PrivateWitness, SchemaError,
+    SubmittedResult, Track, VerificationResult,
 )
+from tools.blind_harness.verify import SUBMISSION_SCHEMA
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -313,6 +314,293 @@ int main(int argc, char **argv) {
             rejected, = malformed.records_by_arm["A"]
             self.assertEqual(rejected.outcome, OutcomeKind.REJECTED)
             self.assertEqual(rejected.rejection_reason, "malformed_submission")
+
+    def test_arm_driver_base_args_and_standalone_verifier_wiring(self) -> None:
+        import struct
+
+        with self.assertRaises(SchemaError):
+            ArmDriver(CUSTOM_IR_BIN, None)
+        with self.assertRaises(SchemaError):
+            ArmDriver(CUSTOM_IR_BIN, json.loads, base_args=("bad\x00arg",))
+        with self.assertRaises(SchemaError):
+            ArmDriver(CUSTOM_IR_BIN, json.loads, pinned_output="yes")  # type: ignore[arg-type]
+        with self.assertRaises(SchemaError):
+            make_blind_equiv_driver(CUSTOM_IR_BIN, cache_dir_name="other")
+
+        copy = next(f for f in FAMILIES if f.family_id == "memory_copy")
+        with tempfile.TemporaryDirectory(prefix="r106c-drv-") as td:
+            root = Path(td)
+            corpus = build_corpus(
+                root / "corpus", families=(copy,),
+                configs=(("gcc", "-O2", "controlled", "pos"),),
+            )
+            ct, = corpus.tasks
+            binding = ct.task.binding
+            expected = f"{binding.subject_sha256s[0]}:{binding.subject_sha256s[1]}".encode("ascii")
+            cert = struct.pack("<Q", len(expected)) + expected + b"proof-body"
+
+            # Conflicting verifier/checker kwargs must fail fast.
+            dummy_checker = root / "dummy"
+            dummy_checker.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            dummy_checker.chmod(0o700)
+            noop_v = lambda _p, _b, _c: VerificationResult(False, None, "no", 1)
+            for kwargs in (
+                {"verifier_fn": noop_v, "checker_bin": dummy_checker},
+                {"verifier_fn": noop_v, "expected_problem_builder": lambda _p, _b: b"x"},
+                {"expected_problem_builder": lambda _p, _b: b"x"},
+                {"live_verifier_fn": noop_v, "live_check_fn": noop_v},
+            ):
+                with self.subTest(kwargs=sorted(kwargs)):
+                    with self.assertRaises(SchemaError):
+                        run_blind_eval(corpus, CUSTOM_IR_BIN, root / "bad_kw", arms=(Arm.B,), **kwargs)
+
+            # Compiled C probe verifies argv == ["/program", "blind-equiv", "--arm", <ARM>],
+            # writes framed cert to cache/proof.cert, and prints w7_submission_v2 JSON.
+            probe = root / "probe"
+            probe_src = r"""
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc != 4 || strcmp(argv[1], "blind-equiv") || strcmp(argv[2], "--arm")) return 11;
+    const char *arm = argv[3];
+    const char *outcome = "portable_theorem";
+    const char *origin = "independent_checker";
+    const char *emit_arm = arm;
+    if (!strcmp(arm, "C")) { outcome = "live_theorem_only"; origin = "live_kernel"; }
+    if (!strcmp(arm, "D")) { emit_arm = "A"; }
+    FILE *f = fopen("cache/proof.cert", "wb");
+    if (!f) return 12;
+    fwrite(CERT_BYTES, 1, CERT_LEN, f);
+    fclose(f);
+    printf("{\"schema\":\"%s\",\"task_id\":\"%s\",\"contract_version\":\"%s\","
+           "\"arm\":\"%s\",\"claimed_outcome\":\"%s\","
+           "\"subject_sha256s\":[\"%s\",\"%s\"],\"entry_pcs\":[%llu,%llu],"
+           "\"domain_min_len\":%d,\"domain_max_len\":%d,"
+           "\"observation_name\":\"%s\",\"observation_digest\":\"%s\","
+           "\"spec_name\":\"%s\",\"spec_digest\":\"%s\",\"is_total\":true,"
+           "\"environment_policy\":\"%s\",\"address_guard_policy\":\"%s\","
+           "\"lifting_policy\":\"%s\",\"cache_arm_owner\":\"%s\",\"cache_task_id\":\"%s\","
+           "\"proof_origin\":\"%s\",\"certificate_path\":\"proof.cert\"}\n",
+           SCHEMA, TASK_ID, CONTRACT, emit_arm, outcome,
+           SHA0, SHA1, (unsigned long long)PC0, (unsigned long long)PC1,
+           MINLEN, MAXLEN, OBS_NAME, OBS_DIG, SPEC_NAME, SPEC_DIG,
+           ENV_POL, ADDR_POL, LIFT_POL, arm, TASK_ID, origin);
+    return 0;
+}
+"""
+            hex_c = "".join(f"\\x{b:02x}" for b in cert)
+            subprocess.run(
+                [
+                    "gcc", "-x", "c", "-", "-o", str(probe),
+                    f'-DCERT_BYTES="{hex_c}"',
+                    f"-DCERT_LEN={len(cert)}",
+                    f'-DSCHEMA="{SUBMISSION_SCHEMA}"',
+                    f'-DTASK_ID="{ct.task.task_id}"',
+                    f'-DCONTRACT="{binding.contract_version}"',
+                    f'-DSHA0="{binding.subject_sha256s[0]}"',
+                    f'-DSHA1="{binding.subject_sha256s[1]}"',
+                    f"-DPC0={binding.entry_pcs[0]}",
+                    f"-DPC1={binding.entry_pcs[1]}",
+                    f"-DMINLEN={binding.requested_domain_min_len}",
+                    f"-DMAXLEN={binding.requested_domain_max_len}",
+                    f'-DOBS_NAME="{binding.observation_name}"',
+                    f'-DOBS_DIG="{binding.observation_digest}"',
+                    f'-DSPEC_NAME="{binding.spec_name}"',
+                    f'-DSPEC_DIG="{binding.spec_digest}"',
+                    f'-DENV_POL="{binding.environment_policy}"',
+                    f'-DADDR_POL="{binding.address_guard_policy}"',
+                    f'-DLIFT_POL="{binding.lifting_policy}"',
+                ],
+                input=probe_src, text=True, check=True,
+            )
+
+            checker = root / "checker.py"
+            checker.write_text(
+                f"#!/usr/bin/env python3\nimport sys\n"
+                f"sys.exit(0 if sys.argv[1:] == ['lifted'] and sys.stdin.buffer.read() == {cert!r} else 5)\n",
+                encoding="utf-8",
+            )
+            checker.chmod(0o700)
+
+            def expected_builder(snaps: tuple[Path, ...], _b) -> bytes:
+                h0 = hashlib.sha256(snaps[0].read_bytes()).hexdigest()
+                h1 = hashlib.sha256(snaps[1].read_bytes()).hexdigest()
+                return f"{h0}:{h1}".encode("ascii")
+
+            driver = make_blind_equiv_driver(probe)
+            self.assertEqual(driver.base_args, ("blind-equiv",))
+
+            # Full standalone checker + trusted builder accepts arm B, rejects unconfigured live arm C,
+            # and rejects cross-arm JSON on arm D.
+            report = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_ok", arms=(Arm.B, Arm.C, Arm.D),
+                driver=driver, checker_bin=checker, expected_problem_builder=expected_builder,
+            )
+            rec_b, = report.records_by_arm["B"]
+            rec_c, = report.records_by_arm["C"]
+            rec_d, = report.records_by_arm["D"]
+            self.assertEqual(rec_b.outcome, OutcomeKind.PORTABLE_THEOREM)
+            self.assertEqual(rec_b.metrics.checker_work, len(cert))
+            self.assertEqual(rec_c.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_c.rejection_reason, "live_kernel_rejected:live_verifier_unconfigured")
+            self.assertEqual(rec_d.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_d.rejection_reason, "malformed_submission")
+
+            # Without expected_problem_builder, standalone verifier fails closed.
+            no_builder = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_nobuilder", arms=(Arm.B,),
+                driver=driver, checker_bin=checker,
+            )
+            rec_nb, = no_builder.records_by_arm["B"]
+            self.assertEqual(rec_nb.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_nb.rejection_reason, "checker_rejected:missing_trusted_expected_builder")
+
+            # runner.py deducts submission.metrics.wall_seconds and work_units before sizing verifier.
+            import time
+
+            def _budget_driver(wall_val: float, work_val: int) -> ArmDriver:
+                def _decode(_raw: bytes) -> SubmittedResult:
+                    return SubmittedResult(
+                        task_id=ct.task.task_id,
+                        contract_version=binding.contract_version,
+                        arm=Arm.B,
+                        claimed_outcome=OutcomeKind.PORTABLE_THEOREM,
+                        subject_sha256s=binding.subject_sha256s,
+                        entry_pcs=binding.entry_pcs,
+                        domain_min_len=binding.requested_domain_min_len,
+                        domain_max_len=binding.requested_domain_max_len,
+                        observation_name=binding.observation_name,
+                        observation_digest=binding.observation_digest,
+                        spec_name=binding.spec_name,
+                        spec_digest=binding.spec_digest,
+                        is_total=binding.requires_total,
+                        environment_policy=binding.environment_policy,
+                        address_guard_policy=binding.address_guard_policy,
+                        lifting_policy=binding.lifting_policy,
+                        cache_arm_owner=Arm.B,
+                        cache_task_id=ct.task.task_id,
+                        proof_origin="independent_checker",
+                        certificate_bytes=cert,
+                        metrics=ResourceMetrics(wall_seconds=wall_val, work_units=work_val),
+                    )
+
+                return ArmDriver(probe, _decode, base_args=("blind-equiv",))
+
+            from unittest import mock
+            from tools.blind_eval import runner as runner_mod
+            from tools.blind_harness.schema import ResourceMetrics
+
+            work_builder_calls: list[int] = []
+            work_zero = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_w0", arms=(Arm.B,),
+                driver=_budget_driver(0.0, ct.task.max_work_units),
+                checker_bin=checker,
+                expected_problem_builder=lambda _p, _b: (work_builder_calls.append(1) or b"unexpected"),
+            )
+            self.assertEqual(work_builder_calls, [])
+            rec_w0, = work_zero.records_by_arm["B"]
+            self.assertEqual(rec_w0.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_w0.rejection_reason, "resource_budget_exceeded")
+            self.assertEqual(rec_w0.metrics.checker_work, len(cert))
+
+            wall_builder_calls: list[int] = []
+            wall_zero = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_t0", arms=(Arm.B,),
+                driver=_budget_driver(ct.task.max_wall_seconds, 0),
+                checker_bin=checker,
+                expected_problem_builder=lambda _p, _b: (wall_builder_calls.append(1) or b"unexpected"),
+            )
+            self.assertEqual(wall_builder_calls, [])
+            rec_t0, = wall_zero.records_by_arm["B"]
+            self.assertEqual(rec_t0.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_t0.rejection_reason, "resource_budget_exceeded")
+            self.assertEqual(rec_t0.metrics.checker_work, 1)
+
+            slow_checker = root / "slow_checker.py"
+            slow_checker.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+            slow_checker.chmod(0o700)
+            real_factory = runner_mod.make_standalone_verifier
+            captured: dict[str, float] = {}
+
+            def _timing_factory(*args, **kwargs):
+                captured["timeout_s"] = kwargs["timeout_s"]
+                fn = real_factory(*args, **kwargs)
+
+                def _timed(paths, b, c):
+                    t0 = time.monotonic()
+                    try:
+                        return fn(paths, b, c)
+                    finally:
+                        captured["checker_elapsed"] = time.monotonic() - t0
+
+                return _timed
+
+            with mock.patch.object(runner_mod, "make_standalone_verifier", side_effect=_timing_factory):
+                wall_short = run_blind_eval(
+                    corpus, CUSTOM_IR_BIN, root / "caches_tshort", arms=(Arm.B,),
+                    driver=_budget_driver(ct.task.max_wall_seconds - 0.25, 0),
+                    checker_bin=slow_checker,
+                    expected_problem_builder=expected_builder,
+                )
+            self.assertGreater(captured["timeout_s"], 0.0)
+            self.assertLessEqual(captured["timeout_s"], 0.25)
+            self.assertLess(captured["checker_elapsed"], 1.0)
+            rec_ts, = wall_short.records_by_arm["B"]
+            self.assertEqual(rec_ts.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_ts.rejection_reason, "resource_budget_exceeded")
+            self.assertEqual(rec_ts.metrics.checker_work, 1)
+
+            # ArmDriver.pinned_output=True mounts a fresh PID-namespace /proc
+            # containing only PID 1 and PID 2 (/program), never host PIDs.
+            proc_probe = root / "proc_probe"
+            subprocess.run(
+                [
+                    "gcc", "-x", "c", "-", "-o", str(proc_probe),
+                ],
+                input=r"""
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(void) {
+    if (access("/proc/self/fd", F_OK) != 0) return 19;
+    if (getpid() != 2) return 20;
+    int fd1 = open("/proc/1/cmdline", O_RDONLY);
+    int fd2 = open("/proc/2/cmdline", O_RDONLY);
+    if (fd1 < 0 || fd2 < 0) return 21;
+    char b1[64] = {0}, b2[64] = {0};
+    ssize_t n1 = read(fd1, b1, sizeof(b1) - 1);
+    ssize_t n2 = read(fd2, b2, sizeof(b2) - 1);
+    close(fd1);
+    close(fd2);
+    if (n1 <= 0) return 22;
+    if (n2 <= 0 || strcmp(b2, "/program") != 0) return 23;
+    DIR *d = opendir("/proc");
+    if (!d) return 24;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        char *end = NULL;
+        long pid = strtol(e->d_name, &end, 10);
+        if (*e->d_name && end && *end == '\0' && pid != 1 && pid != 2) { closedir(d); return 25; }
+    }
+    closedir(d);
+    return 0;
+}
+""",
+                text=True, check=True,
+            )
+            pinned_off = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_pin_off", arms=(Arm.B,),
+                driver=ArmDriver(proc_probe, json.loads, pinned_output=False),
+            )
+            self.assertEqual(pinned_off.records_by_arm["B"][0].first_failed_milestone, "driver_exit_19")
+            pinned_on = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_pin_on", arms=(Arm.B,),
+                driver=ArmDriver(proc_probe, json.loads, pinned_output=True),
+            )
+            self.assertEqual(pinned_on.records_by_arm["B"][0].rejection_reason, "malformed_submission")
+            self.assertTrue(make_blind_equiv_driver(probe, pinned_output=True).pinned_output)
 
     def test_unverifiable_overflow_owner_fails_closed(self) -> None:
         for overflow in (None, 0, os.geteuid()):
