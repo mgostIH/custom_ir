@@ -4,6 +4,7 @@
 
 - [`README.md`](../README.md) — project overview, quick start, and workspace layout.
 - [`crates/ir-sdk/API.md`](../crates/ir-sdk/API.md) — public typed `ir-sdk` API reference.
+- [`docs/rounds/R106.md`](rounds/R106.md) — Round 106 completion report (`sat_solver` `47ee5437`, `custom_ir` `f52609fb`), autonomous blind discovery driver (`ir-sdk::blind`), `custom-ir blind-equiv`, composable `blind_engines`, W7 verifier wiring, `24/24` dev+cal negative twins refuted (`0` false eq/diff), and `21/21` V34 parity.
 - [`docs/rounds/R105.md`](rounds/R105.md) — Round 105 completion report (`sat_solver` `47ee5437`, `custom_ir` `b96b32fe`), scoped online `DPLL(T)` + `O4` ledger, full symbolic `v3r3` `export_v2` & compact watched RUP, standalone `ir-cert-check` crown gates (`rle_roundtrip` `2.02 s` replay vs. `~21 s` live), and `21/21` V34 parity.
 - [`docs/rounds/R104.md`](rounds/R104.md) — Round 104 completion report (`sat_solver` `03cdc3c7`, `custom_ir` `66d2d022`), `B1+` & `O1` `sat-cdcl::theory`, `v3r3` `M2`/`M3`/`V1` (`ProductGraph`/`StreamMonitor`/`RawDischarge`), `H3`/`H4` frame lemmas & premise slicing, crown `11` `-16.0%` (`47.20 s`), and `21/21` V34 parity.
 - [`docs/rounds/R103.md`](rounds/R103.md) — Round 103 completion report (`sat_solver` `2cc70425`, `custom_ir` `23cfaee5`), `C1` normative CNF parity, `H1`/`H2` solver hygiene & embedded substitution, `M1`/`A1` symbolic `Array` RAM & Path 1 array bridge (`v3r2`), `W2` `DisjointIoDomain` & 3-fill falsifier, and `21/21` V34 parity.
