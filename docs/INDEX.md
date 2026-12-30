@@ -4,6 +4,7 @@
 
 - [`README.md`](../README.md) — project overview, quick start, and workspace layout.
 - [`crates/ir-sdk/API.md`](../crates/ir-sdk/API.md) — public typed `ir-sdk` API reference.
+- [`docs/rounds/R99.md`](rounds/R99.md) — Round 99 completion report (`sat_solver` `9b28d49c`, `custom_ir` `889848a0`), standalone `custom-ir-theorem-cert-v2` checker, SSSE3 UTF-8 continuations & vector lemmas, relational ICE Stages 1–3 & Frozen-DFA coordinator, and `21/21` V34 parity.
 - [`docs/rounds/R98.md`](rounds/R98.md) — Round 98 completion report (`sat_solver` `9b28d49c`, `custom_ir` `b4259ba8`), standalone array/circuit/LRAT checker (`ir-cert-check`), `sat-proof-elab`, transition slicer, residual `L*`, `C7–C11` end-to-end verification, and `21/21` V34 parity.
 - [`docs/rounds/R97H.md`](rounds/R97H.md) — Round 97H completion report (`sat_solver` `e6d6673a`, `custom_ir` `b16bdfb6`), structural hardening, `B1` scaling (`14`: `14.63 s → 8.75 s`, `11+12+14`: `86.99 s → 76.37 s`), `ReadMap` trigger classification, and `21/21` V34 parity.
 - [`docs/rounds/R97T.md`](rounds/R97T.md) — Round 97T checkpoint (`sat_solver` `169802ed`, `custom_ir` `dea57add`), `B1` relational bounds + `B2`/`B3` linear bridge, `-10.2%` CRC32C SAT gates, `21/21` V34 parity, and `R97H` handoff notes.
