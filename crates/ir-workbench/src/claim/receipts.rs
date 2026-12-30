@@ -1403,6 +1403,27 @@ mod stripped_elf_tests {
     }
 
     #[test]
+    fn stripped_refuses_incomplete_sectionless_eh_headers() {
+        for (addr, len, header) in [
+            (TEXT, 8, [1, 3, 0xff, 0xff]), // omitted search table
+            (TEXT, 20, [1, 3, 0xff, 3]),
+            (TEXT, 20, [1, 3, 3, 0xff]),
+            (TEXT, 8, [1, 3, 3, 3]), // truncated count
+            (TEXT, 20, [2, 3, 3, 3]),
+            (TEXT, 3, [1, 3, 3, 3]),
+            (TEXT + 0x200, 20, [1, 3, 3, 3]), // unmapped header
+        ] {
+            let mut raw = sectionless_frames();
+            second_header(&mut raw, 0x6474_e550, 4, FILE as u64, addr, len);
+            raw[FILE..FILE + 4].copy_from_slice(&header);
+            raw[FILE + 0x20] = 0xc3; // before eh_frame_ptr, outside the old tail fence
+            put(&mut raw, 24, TEXT + 0x20);
+            let image = elf::Executable::load(&raw, None).expect("sectionless ELF");
+            assert!(matches!(lift(&image, &raw, at(0x20)), Err(Refusal::MappingMismatch)));
+        }
+    }
+
+    #[test]
     fn stripped_refuses_unbounded_sectionless_frame_records() {
         for (record, inside) in [(0x40, 0x4f), (0x60, 0x7f)] {
             for length in [0u32, u32::MAX] {

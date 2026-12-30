@@ -1764,9 +1764,9 @@ impl Executable {
         let mut table = BTreeMap::new();
         let has_eh_section = self.structural_spans.iter().any(|&(_, _, r)| r == "ELF unwind frame table");
         let guard_fallback = |this: &mut Self, ptr: u64| {
-            if !has_eh_section
-                && let Some((VAddr(seg_start), seg)) = this.memory.iter().rev().find(|(start, _)| start.0 <= ptr)
-            {
+            if has_eh_section { return; }
+            this.unbounded_patch_metadata = Some("ELF unwind frame table");
+            if let Some((VAddr(seg_start), seg)) = this.memory.iter().rev().find(|(start, _)| start.0 <= ptr) {
                 let seg_end = seg_start.saturating_add(seg.len() as u64);
                 this.structural_spans.push((ptr, seg_end, "ELF unwind frame table"));
             }
