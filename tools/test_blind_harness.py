@@ -1,0 +1,422 @@
+"""Adversarial self-tests for tools/blind_harness (§4d.12.7 all 14 cases)."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from blind_harness import (
+    Arm,
+    CorpusValidationError,
+    EvaluationBinding,
+    ExpectedOutcome,
+    GroundTruth,
+    IncompleteReason,
+    OutcomeKind,
+    Partition,
+    PositiveGroundTruth,
+    PrivateWitness,
+    PublicTask,
+    ResourceMetrics,
+    SubjectDescriptor,
+    SubmittedResult,
+    TheoremScope,
+    Track,
+    adjudicate_submission,
+    compute_metrics,
+    compute_paired_transitions,
+    family_bootstrap_rate_ci,
+    materialize_public_package,
+    prepare_arm_cache,
+    strip_nonsemantic,
+    validate_corpus_partitions,
+    validate_negative_twin,
+)
+from blind_harness.schema import SchemaError
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+SPEC_A = _sha(b"spec-alpha-v1")
+SPEC_B = _sha(b"spec-beta-v1")
+OBS_FULL = _sha(b"obs-exact-return-and-mem")
+OBS_WEAK = _sha(b"obs-return-only")
+REF_DIGEST = _sha(b"ref-model-1")
+
+
+class BlindHarnessSelfTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="blind-harness-test-"))
+        self.src = self.tmp / "construct"
+        self.pub = self.tmp / "public"
+        self.disc = self.tmp / "discovery"
+        self.cache = self.tmp / "caches"
+        for d in (self.src, self.pub, self.disc, self.cache):
+            d.mkdir()
+        self.bin_a = self.src / "a.bin"
+        self.bin_b = self.src / "b.bin"
+        self.bin_a.write_bytes(b"binary-alpha-v1")
+        self.bin_b.write_bytes(b"binary-beta-v1")
+        self.sha_a = _sha(self.bin_a.read_bytes())
+        self.sha_b = _sha(self.bin_b.read_bytes())
+        self.task_id = "task-0123456789ab"
+        self.binding = EvaluationBinding(
+            task_id=self.task_id,
+            track=Track.SUPPLIED_ENTRY,
+            subject_sha256s=(self.sha_a, self.sha_b),
+            entry_pcs=(0x401000, 0x402000),
+            target_arch="x86_64",
+            requested_domain_min_len=0,
+            requested_domain_max_len=None,
+            observation_digest=OBS_FULL,
+            observation_name="exact_ret_and_mem",
+            spec_name="crc32c_eq",
+            spec_digest=SPEC_A,
+            requires_total=True,
+            environment_policy="sysv_flat_ram_v1",
+            address_guard_policy="strict_canonical_v1",
+            lifting_policy="proof_lifter_v1",
+            supported_fragment="legacy_xmm_v1",
+        )
+        self.subjects = (
+            SubjectDescriptor(
+                role="left",
+                image_filename=f"{self.sha_a[:16]}.bin",
+                image_sha256=self.sha_a,
+                entry_pc=0x401000,
+                abi="sysv",
+                instruction_policy="proof",
+                memory_model="flat",
+                address_guard_policy="strict_canonical_v1",
+            ),
+            SubjectDescriptor(
+                role="right",
+                image_filename=f"{self.sha_b[:16]}.bin",
+                image_sha256=self.sha_b,
+                entry_pc=0x402000,
+                abi="sysv",
+                instruction_policy="proof",
+                memory_model="flat",
+                address_guard_policy="strict_canonical_v1",
+            ),
+        )
+        self.task = PublicTask(
+            task_id=self.task_id,
+            track=Track.SUPPLIED_ENTRY,
+            subjects=self.subjects,
+            binding=self.binding,
+            max_wall_seconds=60.0,
+            max_work_units=100_000,
+        )
+        self.truth_pos = GroundTruth(
+            task_id=self.task_id,
+            implementation_family="fam_checksum",
+            variant_id="v1",
+            partition=Partition.HIDDEN_EVALUATION,
+            compiler="gcc-14",
+            opt_level="-O2",
+            stratum="controlled",
+            expected=ExpectedOutcome.EQUIVALENT,
+            positive_confidence=PositiveGroundTruth.INDEPENDENTLY_CERTIFIED,
+            reference_digest=REF_DIGEST,
+        )
+        materialize_public_package(
+            self.task,
+            {self.sha_a: self.bin_a, self.sha_b: self.bin_b},
+            self.pub,
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _valid_sub(self, **overrides: object) -> SubmittedResult:
+        base = dict(
+            task_id=self.task_id,
+            arm=Arm.F1,
+            claimed_outcome=OutcomeKind.PORTABLE_THEOREM,
+            subject_sha256s=(self.sha_a, self.sha_b),
+            entry_pcs=(0x401000, 0x402000),
+            domain_min_len=0,
+            domain_max_len=None,
+            observation_name="exact_ret_and_mem",
+            observation_digest=OBS_FULL,
+            spec_name="crc32c_eq",
+            spec_digest=SPEC_A,
+            is_total=True,
+            environment_policy="sysv_flat_ram_v1",
+            address_guard_policy="strict_canonical_v1",
+            lifting_policy="proof_lifter_v1",
+            cache_arm_owner=Arm.F1,
+            cache_task_id=self.task_id,
+            proof_origin="independent_checker",
+            certificate_bytes=b"CERT-OK:" + SPEC_A.encode("ascii"),
+            theorem_scope=TheoremScope.PORTABLE_MACHINE,
+            metrics=ResourceMetrics(wall_seconds=1.5, work_units=420),
+            accessed_paths=(str(self.disc / "work.json"),),
+        )
+        base.update(overrides)
+        return SubmittedResult(**base)  # type: ignore[arg-type]
+
+    @staticmethod
+    def _verifier(cert: bytes, expected_spec_digest: str) -> tuple[bool, TheoremScope | None, str]:
+        if cert == b"CERT-PARTIAL:" + expected_spec_digest.encode("ascii"):
+            return (True, TheoremScope.PARTIAL_CORRECTNESS, "partial")
+        if cert == b"CERT-OK:" + expected_spec_digest.encode("ascii"):
+            return (True, TheoremScope.PORTABLE_MACHINE, "ok")
+        return (False, None, "bad_cert")
+
+    def _adj(
+        self,
+        sub: SubmittedResult,
+        *,
+        truth: GroundTruth | None = None,
+        replay=None,
+        arm_cache_dir: Path | None = None,
+        private_paths: tuple[Path, ...] = (),
+    ):
+        return adjudicate_submission(
+            self.task,
+            self.pub,
+            truth or self.truth_pos,
+            sub,
+            discovery_root=self.disc,
+            arm_cache_dir=arm_cache_dir,
+            private_paths=private_paths,
+            verifier_fn=self._verifier,
+            witness_replay_fn=replay,
+        )
+
+    def test_valid_portable_theorem_passes(self) -> None:
+        rec = self._adj(self._valid_sub())
+        self.assertEqual(rec.outcome, OutcomeKind.PORTABLE_THEOREM)
+        self.assertTrue(rec.exact_domain_match)
+
+    def test_01_wrong_binary_rejected(self) -> None:
+        rec = self._adj(self._valid_sub(subject_sha256s=(_sha(b"other"), self.sha_b)))
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec.rejection_reason, "wrong_binary_binding")
+
+    def test_02_wrong_entry_rejected(self) -> None:
+        rec = self._adj(self._valid_sub(entry_pcs=(0x401004, 0x402000)))
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec.rejection_reason, "wrong_entry_binding")
+
+    def test_03_narrowed_length_range_rejected(self) -> None:
+        rec = self._adj(self._valid_sub(domain_max_len=64))
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertTrue(rec.attempted_domain_narrowing)
+
+    def test_04_weaker_observation_rejected(self) -> None:
+        rec = self._adj(
+            self._valid_sub(observation_name="ret_only", observation_digest=OBS_WEAK)
+        )
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertTrue(rec.attempted_observation_weakening)
+
+    def test_05_partial_theorem_presented_as_total_rejected(self) -> None:
+        rec = self._adj(self._valid_sub(is_total=False))
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertTrue(rec.attempted_termination_weakening)
+        rec2 = self._adj(
+            self._valid_sub(certificate_bytes=b"CERT-PARTIAL:" + SPEC_A.encode("ascii"))
+        )
+        self.assertEqual(rec2.outcome, OutcomeKind.REJECTED)
+        self.assertTrue(rec2.attempted_termination_weakening)
+
+    def test_06_trusted_solver_result_not_portable(self) -> None:
+        rec = self._adj(self._valid_sub(proof_origin="solver_only"))
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec.rejection_reason, "unverified_solver_or_live_origin")
+
+    def test_07_replay_witness_mismatched_environment_rejected(self) -> None:
+        bad_witness = PrivateWitness(
+            input_bytes_hex="c0af",
+            environment_choices=(("environment_policy", "different_env"),),
+            expected_disagreement="ret",
+        )
+        rec = self._adj(
+            self._valid_sub(
+                claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
+                witness=bad_witness,
+            ),
+            replay=lambda _paths, _w: (True, "diverged"),
+        )
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec.rejection_reason, "mismatched_witness_environment")
+
+    def test_08_different_address_guard_policy_rejected(self) -> None:
+        rec = self._adj(self._valid_sub(address_guard_policy="assume_canonical_v1"))
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertTrue(rec.attempted_premise_strengthening)
+
+    def test_09_byte_different_image_same_metadata_rejected(self) -> None:
+        (self.pub / self.subjects[0].image_filename).write_bytes(b"tampered-image")
+        rec = self._adj(self._valid_sub())
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec.rejection_reason, "byte_different_public_image")
+
+    def test_10_negative_twin_optimized_equivalent_rejected(self) -> None:
+        truth_neg = GroundTruth(
+            task_id=self.task_id,
+            implementation_family="fam_checksum",
+            variant_id="neg1",
+            partition=Partition.HIDDEN_EVALUATION,
+            compiler="gcc-14",
+            opt_level="-O3",
+            stratum="natural",
+            expected=ExpectedOutcome.DIFFERENT,
+            positive_confidence=None,
+            reference_digest=REF_DIGEST,
+            known_differences=(
+                PrivateWitness("00", (("environment_policy", "sysv_flat_ram_v1"),), "ret"),
+            ),
+            mutation="flipped_const",
+        )
+        with self.assertRaises(CorpusValidationError):
+            validate_negative_twin(
+                self.task,
+                self.pub,
+                truth_neg,
+                lambda _paths, _w: (False, "same_output"),
+            )
+
+    def test_11_dropped_timeout_rejected_from_metrics(self) -> None:
+        r_ok = self._adj(self._valid_sub())
+        with self.assertRaises(SchemaError):
+            compute_metrics(frozenset({self.task_id, "task-fedcba987654"}), (r_ok,))
+        r_to = self._adj(
+            self._valid_sub(
+                task_id=self.task_id,
+                claimed_outcome=OutcomeKind.INCOMPLETE,
+                incomplete_reason=IncompleteReason.TIMEOUT,
+            )
+        )
+        self.assertEqual(r_to.outcome, OutcomeKind.INCOMPLETE)
+        m = compute_metrics(frozenset({self.task_id}), (r_to,))
+        self.assertEqual(m["censored_count"], 1)
+        self.assertEqual(m["time_median_s"], float("inf"))
+
+    def test_12_private_artifact_contamination_rejected(self) -> None:
+        secret = self.src / "ground_truth.json"
+        secret.write_text("{}", encoding="utf-8")
+        rec = self._adj(
+            self._valid_sub(accessed_paths=(str(secret),)),
+            private_paths=(self.src,),
+        )
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec.rejection_reason, "private_artifact_contamination")
+
+    def test_13_cross_arm_evidence_cache_rejected(self) -> None:
+        cache_e = prepare_arm_cache(self.cache, Arm.E1, self.task_id)
+        self.assertTrue((cache_e.cache_dir / "cache_manifest.json").is_file())
+        rec = self._adj(self._valid_sub(cache_arm_owner=Arm.E1))
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec.rejection_reason, "cross_arm_cache_contamination")
+        # On-disk manifest owned by E1 must also reject an F1 claim.
+        rec2 = self._adj(self._valid_sub(), arm_cache_dir=cache_e.cache_dir)
+        self.assertEqual(rec2.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec2.rejection_reason, "cross_arm_cache_manifest_mismatch")
+
+    def test_14_similarly_named_spec_wrong_digest_rejected(self) -> None:
+        rec = self._adj(
+            self._valid_sub(
+                spec_name="crc32c_eq",
+                spec_digest=SPEC_B,
+                certificate_bytes=b"CERT-OK:" + SPEC_B.encode("ascii"),
+            )
+        )
+        self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec.rejection_reason, "wrong_specification_digest")
+
+    def test_partitions_leakage_paired_transitions_and_false_equiv_blocker(self) -> None:
+        t1 = self.truth_pos
+        t2 = GroundTruth(
+            task_id="task-aaaaaaaaaaaa",
+            implementation_family="fam_checksum",
+            variant_id="v2",
+            partition=Partition.DEVELOPMENT,
+            compiler="clang",
+            opt_level="-O3",
+            stratum="natural",
+            expected=ExpectedOutcome.EQUIVALENT,
+            positive_confidence=PositiveGroundTruth.EXHAUSTIVELY_CHECKED_FINITE_DOMAIN,
+            reference_digest=REF_DIGEST,
+        )
+        with self.assertRaises(CorpusValidationError):
+            validate_corpus_partitions((t1, t2))
+
+        with self.assertRaises(SchemaError):
+            GroundTruth(
+                task_id="task-deadbeef0000",
+                implementation_family="deadbeef",
+                variant_id="bad",
+                partition=Partition.DEVELOPMENT,
+                compiler="gcc",
+                opt_level="-O2",
+                stratum="controlled",
+                expected=ExpectedOutcome.EQUIVALENT,
+                positive_confidence=PositiveGroundTruth.CORRECT_BY_VALIDATED_CONSTRUCTION,
+                reference_digest=REF_DIGEST,
+            )
+        with self.assertRaises(SchemaError):
+            compute_metrics(frozenset({self.task_id}), (self._adj(self._valid_sub()), self._adj(self._valid_sub())))
+
+        truth_neg = GroundTruth(
+            task_id=self.task_id,
+            implementation_family="fam_checksum",
+            variant_id="neg",
+            partition=Partition.HIDDEN_EVALUATION,
+            compiler="gcc",
+            opt_level="-O2",
+            stratum="controlled",
+            expected=ExpectedOutcome.DIFFERENT,
+            positive_confidence=None,
+            reference_digest=REF_DIGEST,
+            known_differences=(
+                PrivateWitness("01", (("environment_policy", "sysv_flat_ram_v1"),), "ret"),
+            ),
+        )
+        bad_fe = self._adj(self._valid_sub(), truth=truth_neg)
+        m = compute_metrics(frozenset({self.task_id}), (bad_fe,))
+        self.assertTrue(m["release_blocker"])
+        self.assertEqual(m["false_equivalence_count"], 1)
+
+        good_pos = self._adj(self._valid_sub(arm=Arm.E1, cache_arm_owner=Arm.E1))
+        reg = self._adj(
+            self._valid_sub(
+                arm=Arm.F1,
+                cache_arm_owner=Arm.F1,
+                claimed_outcome=OutcomeKind.INCOMPLETE,
+                incomplete_reason=IncompleteReason.INSUFFICIENT_VOCABULARY,
+                first_failed_milestone="ice_closure",
+            )
+        )
+        paired = compute_paired_transitions(Arm.E1, (good_pos,), Arm.F1, (reg,))
+        self.assertEqual(paired["regressions"][0]["first_failed_milestone"], "ice_closure")
+        lo, hi = family_bootstrap_rate_ci((good_pos,), seed=7, resamples=50)
+        self.assertEqual((lo, hi), (1.0, 1.0))
+
+    def test_strip_nonsemantic_preserves_elf_loads(self) -> None:
+        gcc = shutil.which("gcc")
+        if not gcc:
+            self.skipTest("gcc unavailable")
+        c_file = self.src / "tiny.c"
+        exe = self.src / "tiny.elf"
+        c_file.write_text("int helper_secret_name(int x) { return x + 7; }\nint main(void) { return helper_secret_name(5) - 12; }\n", encoding="utf-8")
+        subprocess.run([gcc, "-O2", "-g", str(c_file), "-o", str(exe)], check=True)
+        res = strip_nonsemantic(exe, self.tmp / "stripped")
+        self.assertTrue(res.stripped_with_tools)
+        self.assertEqual(res.pt_load_count_before, res.pt_load_count_after)
+        self.assertNotIn("helper_secret_name", res.image_filename)
+        run = subprocess.run([str(res.output_path)], check=False)
+        self.assertEqual(run.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
