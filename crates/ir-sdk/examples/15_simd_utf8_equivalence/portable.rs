@@ -208,6 +208,23 @@ fn hash(path: &Path) -> Result<String> {
     Ok(hex_bytes(&digest.finish()))
 }
 
+/// The finite packets below remain independent regression fixtures. The
+/// unbounded result is one ranked, two-projection monitor theorem.
+pub fn symbolic(
+    image: &Image,
+    s: &ir_sat::proof::Terms,
+    raw: &ir_sat::proof::RawExprArena,
+    theorem: &ir_sat::proof::CheckedEquivalence<'_>,
+    prove: std::time::Duration,
+) -> Result<()> {
+    use ir_sat::proof::export_v2::symbolic::{LratProfile, Standalone, simulation};
+    let checker = Standalone::build()?;
+    checker.gate("utf8_scalar == utf8_ssse3", prove, || {
+        simulation(s, raw, theorem, [&image.text; 2], LratProfile::RupOnly)
+    })?;
+    Ok(())
+}
+
 pub fn verify(
     image: &Image,
     scalar: &Body,

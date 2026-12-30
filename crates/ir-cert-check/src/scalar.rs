@@ -291,6 +291,7 @@ pub(crate) fn compute(
         | Select
         | AddCarry
         | SubBorrow
+        | TrailingZeros
         | ByteSelect
         | LaneMap { .. }
         | ReadInput { .. }

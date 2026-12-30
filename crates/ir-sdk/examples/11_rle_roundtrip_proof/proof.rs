@@ -8,7 +8,10 @@ mod wrapper;
 use image::Image;
 // Use the same live kernel and theorem issuer as the SDK: ProofPlan does not
 // yet expose structured entry contracts or import/export call bindings.
-use ir_sat::proof::{Procedure, RawSort, Solver};
+use ir_sat::proof::{
+    Procedure, RawSort, Solver,
+    export_v2::symbolic::{self, Standalone},
+};
 use ir_sdk::verify::script::{
     BlockId, Body, Classification, Error, Register, Scope, Slice, Snapshot, Term,
     TerminationStatus, Terms, Unsigned, X86Reg, bytes_eq,
@@ -27,22 +30,31 @@ fn solver() -> Solver {
     s
 }
 
-fn seal(name: &str, s: &mut Solver, plan: &Procedure<'_>, domain: Term) -> Result<SealedTheorem> {
+fn seal(
+    name: &str,
+    image: &Image,
+    checker: &Standalone,
+    s: &mut Solver,
+    plan: &Procedure<'_>,
+    domain: Term,
+) -> Result<SealedTheorem> {
     let start = Instant::now();
     let theorem = script::check_with_replay(s, domain, plan, EDGES, REPLAY_STEPS)
         .map_err(|e| format!("{name}: {e}"))?;
     let summary = theorem.summary();
     summary.require(TerminationStatus::Total, Scope::Conditional)?;
+    let prove = start.elapsed();
+    let file = image.text()?;
+    checker.gate(name, prove, || {
+        symbolic::procedure(s, summary, file, symbolic::LratProfile::RupOnly)
+    })?;
     let json = theorem.canonical_json()?;
     let cert = theorem.certificate();
     assert!(cert.subjects[&cert.root].image.is_some());
-    let again = script::recheck(&json, s, domain, plan, EDGES)
-        .map_err(|e| format!("{name} recheck: {e}"))?;
-    assert_eq!(json, again.canonical_json()?);
-    // Digest for display only. Authority comes from the live check above.
+    // Keep the historical comparison digest, not a second proof path.
     let digest = arch_common::hex_bytes(&arch_common::sha256::digest(&json));
     println!(
-        "{name} @ {:#x}: SealedTheorem {:?}/{:?} (rechecked, {:.2?})",
+        "{name} @ {:#x}: SealedTheorem {:?}/{:?} (including standalone replay, {:.2?})",
         summary.address().pc,
         summary.termination(),
         summary.scope(),
@@ -256,21 +268,26 @@ pub fn run() -> Result<[SealedTheorem; 3]> {
     let body = image.body("my_memcpy")?;
     let mut s = solver();
     let (plan, domain) = copy(&mut s, &body, false)?;
-    let copied = seal("my_memcpy", &mut s, &plan, domain)?;
+    let checker = Standalone::build()?;
+    let copied = seal("my_memcpy", &image, &checker, &mut s, &plan, domain)?;
     corrupt_copy()?;
     println!("RLE: N <= SIZE_MAX / 2, tmp capacity 2*N, output capacity N");
     println!("  A valid 2*N scratch slice therefore implies N <= 2^46, not an added length cap");
     let mut arena = solver();
-    let enc = encoder::check(&mut arena, &image)?;
-    let decoded = encoder::roundtrip(&image)?;
+    let enc = encoder::check(&mut arena, &image, &checker)?;
+    let (dec, prove) = encoder::standalone(&mut arena, &image)?;
+    wrapper::check(&mut arena, &image, enc.summary(), &dec, &checker)?;
+    let file = image.text()?;
+    checker.gate("rle_decode", prove, || {
+        symbolic::procedure(&arena, &dec, file, symbolic::LratProfile::RupOnly)
+    })?;
+    let decoded = encoder::roundtrip(&image, &checker)?;
     encoder::negatives()?;
-    let dec = encoder::standalone(&mut arena, &image)?;
-    wrapper::check(&mut arena, &image, enc.summary(), &dec)?;
     for premise in decoded.summary().assumptions() {
         println!("premise: {premise}");
     }
     println!(
-        "11_rle_roundtrip_proof OK: copy, encoder, standalone decoder, two-call and independent inline roundtrips; live checks in {:.2?}",
+        "11_rle_roundtrip_proof OK: copy, encoder, standalone decoder, two-call and independent inline roundtrips; prove, export and standalone checks in {:.2?}",
         start.elapsed()
     );
     Ok([copied, enc, decoded])

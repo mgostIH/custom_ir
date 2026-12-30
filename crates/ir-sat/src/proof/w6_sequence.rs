@@ -304,6 +304,80 @@ fn output_word(s: &mut Terms, ram: Term, index: usize) -> Term {
     value
 }
 
+/// Lift the same external sequence specification into a symbolic theorem.
+/// The symbolic image is reconstructed from the original SSA, not `Frame`,
+/// the live miter or any satisfying assignment.
+pub fn export(
+    program: &Program,
+    file: &[u8],
+    spec: Sequence,
+) -> Result<super::export_v2::symbolic::Packet, Error> {
+    use super::export_v2::symbolic::{FixedImage, LratProfile, fixed};
+    let mut s = Solver::new();
+    let run = Check::new(&mut s, program, spec)?;
+    let mut request = FixedImage {
+        domain: Some(run.domain),
+        ..FixedImage::default()
+    };
+    request.registers.insert(x86::RSP, SP);
+    request.registers.insert(SYSV.args[0], LEFT);
+    if !matches!(spec, Sequence::Reduce { .. }) {
+        request.registers.insert(SYSV.args[1], RIGHT);
+        request
+            .registers
+            .insert(SYSV.args[2], run.left.len() as u64);
+    }
+    for (base, words) in [(LEFT, &run.left), (RIGHT, &run.right)] {
+        let mut addr = base;
+        for &t in words {
+            request.inputs.push((addr, t));
+            addr += u64::from(s.width(t) / 8);
+        }
+        if addr != base {
+            request.reads.push((base, addr - base));
+        }
+    }
+    request.reads.push((SP, 8));
+    request.data.extend(
+        RETURN_PC
+            .to_le_bytes()
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| (SP + i as u64, b)),
+    );
+    request.results.push((SYSV.results[0], run.result));
+    if let Sequence::Prefix { n } = spec {
+        request.reads.push((RIGHT, 4 * u64::from(n)));
+        request.writes.push((RIGHT, 4 * u64::from(n)));
+        let mut acc = s.bv_zero(32);
+        for (i, &word) in run.left.iter().enumerate() {
+            acc = s.bvadd(acc, word);
+            request.outputs.push((RIGHT + 4 * i as u64, acc));
+        }
+    }
+    let body = program.machine_body().ok_or(Error::InvalidTransition)?;
+    for probe in run.probes {
+        let index = program
+            .original()
+            .function()
+            .blocks
+            .iter()
+            .enumerate()
+            .position(|(i, _)| {
+                let origin = body.provenance.origin(Site::Term(BlockId(i as u32)));
+                origin.machine().is_some_and(|site| {
+                    site.original_local_site == Site::Term(BlockId(0))
+                        && site.window_address.pc == probe.pc
+                })
+            })
+            .ok_or(Error::InvalidTransition)?;
+        request
+            .probes
+            .push((index as u32, probe.register, probe.expected, probe.required));
+    }
+    fixed(&s, program, file, &request, LratProfile::RupOnly)
+}
+
 impl<'a> Check<'a> {
     fn new(s: &mut Solver, program: &'a Program, spec: Sequence) -> Result<Self, Error> {
         if program.machine() != MachineKind::X86SysVElf64

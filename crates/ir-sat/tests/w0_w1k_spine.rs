@@ -717,6 +717,59 @@ fn raw_procedure_keeps_scopes_occurrences_and_the_temporary_boundary() -> Test {
 }
 
 #[test]
+fn symbolic_algebraic_rows_bind_exact_input_bits() -> Test {
+    use export_v2::symbolic::{LratProfile, Standalone, equation};
+    use ir_cert_check::{
+        ExprId as Id,
+        exchange::{Algebraic, Contradiction, RowOrigin},
+        gf2::{Bit, Gf2Row, Gf2Rule, Gf2System},
+    };
+    let mut raw = RawExprArena::new();
+    let x = raw.declare("x", RawSort::bv(8)?).expr();
+    let zero = raw.bv(BvVal::from_u64(0, 8));
+    let one = raw.bv(BvVal::from_u64(1, 8));
+    let a = raw.apply(RawOp::Eq, &[x, zero])?;
+    let b = raw.apply(RawOp::Eq, &[x, one])?;
+    let formula = raw.apply(RawOp::And, &[a, b])?;
+    let no = raw.boolean(false);
+    let row = |id: ExprId, rhs| Gf2Row {
+        origin: RowOrigin::Input {
+            expr: Id(id.index()),
+            bit: 0,
+        },
+        rule: Gf2Rule::PositiveWordEquality,
+        coefficients: vec![1],
+        rhs,
+    };
+    let packet = |bit| {
+        equation(
+            &raw,
+            formula,
+            no,
+            LratProfile::RupOnly,
+            Some(Algebraic {
+                exchanges: vec![],
+                contradiction: Contradiction::Gf2 {
+                    system: Gf2System {
+                        round: 1,
+                        columns: vec![Bit {
+                            expr: Id(x.index()),
+                            bit,
+                        }],
+                        rows: vec![row(a, false), row(b, true)],
+                    },
+                    lambda: vec![3],
+                },
+            }),
+        )
+    };
+    let checker = Standalone::build()?;
+    checker.mathematical(&packet(0)?)?;
+    assert!(checker.mathematical(&packet(1)?).is_err());
+    Ok(())
+}
+
+#[test]
 fn raw_cover_is_a_bijection_and_weak_sat_requires_the_original_query() -> Test {
     let source = SourceId::new(&ir(0, ID)?, 0);
     let mut arena = RawArena::new(&[None])?;
@@ -819,6 +872,29 @@ fn raw_cover_is_a_bijection_and_weak_sat_requires_the_original_query() -> Test {
     assert!(
         matches!(evidence.evidence(), [RawEvidence::Witness(_,WitnessKind::Entry),RawEvidence::Refutation(q,_),RawEvidence::Refutation(r,_)] if *q==prefix && *r==full)
     );
+    // Repeated `x` occurrences must keep their separate positions. A
+    // witness proves a closed instantiation, not the quantified root.
+    {
+        use export_v2::symbolic::{self, RawPacket};
+        let packets = symbolic::obligations(
+            &plan,
+            &cover(&[prefix, full]),
+            &evidence,
+            symbolic::LratProfile::RupRat,
+        )?;
+        let [
+            RawPacket::Witness(q, WitnessKind::Entry, entry),
+            RawPacket::Refutation(r, main),
+        ] = packets.as_slice()
+        else {
+            panic!("missing independent cover")
+        };
+        assert_eq!((*q, *r), (witness, root));
+        let checker = symbolic::Standalone::build()?;
+        checker.mathematical(entry)?;
+        checker.mathematical(main)?;
+        assert!(checker.lifted(main).is_err());
+    }
     let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let record = events.clone();
     let fallback = with_query_telemetry(

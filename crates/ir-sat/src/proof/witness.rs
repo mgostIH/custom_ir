@@ -121,7 +121,11 @@ impl Procedure<'_> {
         let term = s.declare(&format!("entry.import.{name}"), sort);
         for ghosts in std::iter::once(&mut self.entry.ghosts)
             .chain(std::iter::once(&mut self.exit.ghosts))
-            .chain(self.points.values_mut().map(|p| &mut p.state.ghosts))
+            .chain(
+                std::sync::Arc::make_mut(&mut self.points)
+                    .values_mut()
+                    .map(|p| &mut p.state.ghosts),
+            )
         {
             ghosts.insert_vacant(name.clone(), term, GhostRole::Imported);
         }

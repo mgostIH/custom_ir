@@ -2,8 +2,8 @@
 
 `custom-ir` lifts machine code into an intermediate representation (IR). The
 primary API and workflow is the safe Rust crate [`crates/ir-sdk`](crates/ir-sdk/README.md)
-(`#![forbid(unsafe_code)]`) together with its thirteen compiled Rust examples
-(`01_inspect_and_annotate` through `13_live_dynamic_unpacker`). The thin
+(`#![forbid(unsafe_code)]`) together with its compiled Rust examples
+(`01_inspect_and_annotate` through `15_simd_utf8_equivalence`). The thin
 `custom-ir` launcher builds and queries indexes (`index`), audits traces
 (`trace-audit`), renders pseudocode (`pseudo`), and checks installed packages
 (`self-test`). Legacy CLI subcommands and the MCP server were retired in Round 90.
@@ -47,12 +47,14 @@ ir=./target/release/custom-ir
 
 See [`crates/ir-sdk/README.md`](crates/ir-sdk/README.md) and
 [`crates/ir-sdk/API.md`](crates/ir-sdk/API.md) for the SDK quickstart, feature
-flags, compile-time soundness guarantees, and all thirteen Rust examples. Remove
+flags, compile-time soundness guarantees, and Rust examples. Remove
 `--offline` on a first build without a populated Cargo cache.
 
 `--version` prints `custom-ir 0.1.0 (IRPB v8, schema V34, qidx v15)`.
 Live adapters negotiate IRPB v9 separately for dynamic code observations.
-SDK proof scripts use the separate `custom-ir-theorem-cert-v1` certificate profile.
+SDK proof scripts retain the separate `custom-ir-theorem-cert-v1` profile.
+Examples 11, 12, 14 and 15 also export `custom-ir-symbolic-theorem-cert-v3r3`
+and replay it in the standalone, solver-free `ir-cert-check` executable.
 
 Look for `format_version: 3` in `pseudo --format json` and exit `0` from
 `self-test compare-ram`. Add `--mutate` to see a replayed one-byte difference

@@ -392,10 +392,11 @@ pub(super) fn check(
     image: &Image,
     enc: &CheckedSummary,
     dec: &CheckedSummary,
+    checker: &super::Standalone,
 ) -> Result<()> {
     let body = image.body("rle_roundtrip")?;
     let (plan, domain) = driver(s, &body, enc, dec, Variant::Original)?;
-    let theorem = seal("rle_roundtrip", s, &plan, domain)?;
+    let theorem = seal("rle_roundtrip", image, checker, s, &plan, domain)?;
     let summary = theorem.summary();
     let cert = theorem.certificate();
     assert_eq!(cert.subjects.len(), 3);

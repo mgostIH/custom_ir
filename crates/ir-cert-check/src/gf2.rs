@@ -335,6 +335,7 @@ impl Plan {
         dag: &TypedDag<'_>,
         columns: &[Bit],
         ordered: bool,
+        mut emit: Option<&mut Vec<Bit>>,
         budget: &mut CheckerBudget,
         at: ErrorLocation,
     ) -> Result<()> {
@@ -415,6 +416,9 @@ impl Plan {
             };
             node.slot = u32::try_from(dst).map_err(|_| at.exceeded("live row slots"))?;
             if opaque {
+                if let Some(keys) = emit.as_deref_mut() {
+                    budget.push(keys, key, at)?;
+                }
                 let col = match node.column.map(|n| n.get() as usize - 1) {
                     Some(col) if !ordered || col == introduced => {
                         introduced += 1;
@@ -520,6 +524,50 @@ impl Equation {
     }
 }
 
+/// Construct a proposal in the exact demanded-bit order. Unlike replay this
+/// supplies no column identities up front. It records each discovered atom
+/// and fails if any of the demanded rows differ. No judgment is issued here.
+pub fn propose_equality(
+    dag: &TypedDag<'_>,
+    left: ExprId,
+    right: ExprId,
+    budget: &mut CheckerBudget,
+) -> Result<AffineEquality> {
+    let at = ErrorLocation::new(crate::Section::Proofs);
+    let lhs = dag.expr(left, at)?;
+    let w = width(lhs.sort);
+    if w == 0 || dag.expr(right, at)?.sort != lhs.sort {
+        return Err(at.invalid("affine equality requires matching scalar sorts"));
+    }
+    let ordered = if lhs.args.is_empty() {
+        [right, left]
+    } else {
+        [left, right]
+    };
+    let mut demanded_roots = budget.reserve(2 * usize::from(w), at)?;
+    let mut plan = Plan::new(dag, budget, at)?;
+    for expr in ordered {
+        for bit in (0..w).rev() {
+            let root = Bit { expr, bit };
+            plan.demand(dag, root, budget, at)?;
+            demanded_roots.push(root);
+        }
+    }
+    let mut shared_atoms = Vec::new();
+    plan.evaluate(dag, &[], false, Some(&mut shared_atoms), budget, at)?;
+    for i in 0..w {
+        Equation::pair(left, right, i).compare(&plan, &[], false, budget, at)?;
+    }
+    Ok(AffineEquality {
+        assertion: None,
+        left,
+        right,
+        demanded_roots,
+        shared_atoms,
+        conclusion: AffineConclusion::Equal,
+    })
+}
+
 pub(crate) fn equality(
     dag: &TypedDag<'_>,
     out: &Judgment,
@@ -565,7 +613,7 @@ pub(crate) fn equality(
     for &root in &proof.demanded_roots {
         plan.demand(dag, root, budget, at)?;
     }
-    plan.evaluate(dag, &proof.shared_atoms, true, budget, at)?;
+    plan.evaluate(dag, &proof.shared_atoms, true, None, budget, at)?;
     match proof.conclusion {
         AffineConclusion::Equal => {
             for i in 0..w {
@@ -652,7 +700,7 @@ pub(crate) fn check(
             fact.bits()
         }
     };
-    plan.evaluate(s.dag, &system.columns, false, budget, at)?;
+    plan.evaluate(s.dag, &system.columns, false, None, budget, at)?;
     for (row, eq) in system.rows.iter().zip(equations) {
         eq.compare(&plan, &row.coefficients, row.rhs, budget, at)?;
     }

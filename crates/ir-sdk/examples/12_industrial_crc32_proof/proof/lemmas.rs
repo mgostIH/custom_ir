@@ -85,6 +85,7 @@ pub(super) fn apply(
 }
 
 struct Equations<'a> {
+    checker: &'a super::Standalone,
     s: &'a mut Solver,
     budget: &'a mut AttemptBudget,
     count: usize,
@@ -116,6 +117,22 @@ impl Equations<'_> {
         );
         assert_eq!(delta.fresh_gates, 0, "{name}");
         assert_eq!(delta.cdcl_ticks, 0, "{name}");
+        let clock = Instant::now();
+        let packet = super::symbolic::equation(
+            raw,
+            sides.0,
+            sides.1,
+            super::symbolic::LratProfile::RupOnly,
+            None,
+        )?;
+        let elapsed = clock.elapsed();
+        let clock = Instant::now();
+        self.checker.mathematical(&packet)?;
+        println!(
+            "  {name} v3r3: {} bytes, export={elapsed:?}, standalone={:?}",
+            packet.certificate.len(),
+            clock.elapsed()
+        );
         self.count += 1;
         Ok(lemma)
     }
@@ -137,6 +154,7 @@ pub(super) fn prove(
     reference: &StreamSpec,
     m: &AffineMap,
     budget: &mut AttemptBudget,
+    checker: &super::Standalone,
 ) -> Result<Lemmas> {
     let start = Instant::now();
     let maps = algebra::Maps::new(m)?;
@@ -145,6 +163,7 @@ pub(super) fn prove(
         start.elapsed()
     );
     let mut eq = Equations {
+        checker,
         s,
         budget,
         count: 0,

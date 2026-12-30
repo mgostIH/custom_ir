@@ -2,14 +2,14 @@ use super::Result;
 use ir_eval::{Executable, Exit, memory::Ram};
 use ir_sdk::{Elf64, Program, verify::script::*};
 use object::{Object, ObjectSymbol};
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
-#[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt;
 
 struct WorkDir(PathBuf);
 impl Drop for WorkDir {
@@ -20,6 +20,7 @@ impl Drop for WorkDir {
 
 pub(super) struct Image {
     program: Program<Elf64>,
+    pub(super) file: Vec<u8>,
     symbols: BTreeMap<String, u64>,
 }
 
@@ -62,7 +63,8 @@ impl Image {
             .filter_map(|symbol| Some((symbol.name().ok()?.to_owned(), symbol.address())))
             .collect();
         Ok(Self {
-            program: Program::from_elf_bytes(bytes)?,
+            program: Program::from_elf_bytes(bytes.clone())?,
+            file: bytes,
             symbols,
         })
     }

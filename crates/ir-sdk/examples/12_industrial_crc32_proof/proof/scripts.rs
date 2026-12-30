@@ -22,11 +22,7 @@ fn stack(s: &mut Terms, plan: &mut ProofPlan<'_>, buffers: &[Slice]) -> Result<T
     Ok(s.and2(layout, ret))
 }
 
-fn start<'a>(
-    s: &mut Terms,
-    body: &'a Body,
-    result_label: &str,
-) -> Result<(ProofPlan<'a>, Term)> {
+fn start<'a>(s: &mut Terms, body: &'a Body, result_label: &str) -> Result<(ProofPlan<'a>, Term)> {
     let mut plan = ProofPlan::new(s, body)?;
     let base = plan.entry().reg(X86Reg::RSI.id())?;
     let n = plan.entry().reg(X86Reg::RDX.id())?;
@@ -232,7 +228,11 @@ pub(super) fn detection(image: &Image, body: &Body) -> Result<SealedTheorem> {
 // A and B partition the original buffer at an arbitrary split. The machine
 // complements and restarts at the split, but `raw` never stops or restarts.
 // Simultaneously derive the external-checksum formula T^|B| CRC(A) xor CRC(B).
-pub(super) fn streaming(image: &Image, body: &Body) -> Result<SealedTheorem> {
+pub(super) fn streaming(
+    image: &Image,
+    body: &Body,
+    checker: &super::Standalone,
+) -> Result<SealedTheorem> {
     let mut s = solver();
     let (mut plan, layout) = start(&mut s, body, "complemented CRC32C")?;
     let split = plan.entry().reg(X86Reg::RCX.id())?;
@@ -283,13 +283,38 @@ pub(super) fn streaming(image: &Image, body: &Body) -> Result<SealedTheorem> {
         "U(U(seed,A),B) = T^len2 U(seed,A) xor U(0,B)",
         s.eq(actual, combined),
     )?;
-    seal(&plan, &mut s, domain)
+    certify("crc32c_stream", image, checker, &plan, &mut s, domain)
+}
+
+fn certify(
+    name: &str,
+    image: &Image,
+    checker: &super::Standalone,
+    plan: &ProofPlan<'_>,
+    s: &mut Solver,
+    domain: Term,
+) -> Result<SealedTheorem> {
+    let start = std::time::Instant::now();
+    let proof = seal(plan, s, domain)?;
+    checker.gate(name, start.elapsed(), || {
+        super::symbolic::procedure(
+            s,
+            proof.summary(),
+            &image.file,
+            super::symbolic::LratProfile::RupOnly,
+        )
+    })?;
+    Ok(proof)
 }
 
 // Exponentiation by squaring in the compact matrix basis checked in ladder().
 // `left`, `power`, and `remaining` run the reference on their own state;
 // the proof checks both machine paths and strict descent of uint64_t len2.
-pub(super) fn combine(image: &Image, body: &Body) -> Result<SealedTheorem> {
+pub(super) fn combine(
+    image: &Image,
+    body: &Body,
+    checker: &super::Standalone,
+) -> Result<SealedTheorem> {
     let mut s = solver();
     let mut plan = ProofPlan::new(&mut s, body)?;
     let domain = stack(&mut s, &mut plan, &[])?;
@@ -341,5 +366,5 @@ pub(super) fn combine(image: &Image, body: &Body) -> Result<SealedTheorem> {
     let result = plan.exit().reg(X86Reg::RAX.id())?;
     plan.ensures("all length bits consumed", consumed)?
         .ensures("T^len2 crc1 xor crc2", s.eq(result, output))?;
-    seal(&plan, &mut s, domain)
+    certify("crc32_combine", image, checker, &plan, &mut s, domain)
 }

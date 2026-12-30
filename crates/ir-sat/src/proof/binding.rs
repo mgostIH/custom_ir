@@ -261,7 +261,7 @@ impl Procedure<'_> {
         self.arena(s)?;
         self.validate_call(site, callee)?;
         // Validate owners before even reading a point's expression scope.
-        for (&block, p) in &self.points {
+        for (&block, p) in self.points.iter() {
             self.validate_point(block, p)?;
         }
         binding.validate(s, self, site, callee)?;
@@ -282,7 +282,7 @@ impl Procedure<'_> {
                     GhostRole::Exported,
                 );
             }
-            for (&block, p) in &mut self.points {
+            for (&block, p) in std::sync::Arc::make_mut(&mut self.points) {
                 if visible(self.program, site, block) {
                     p.state.ghosts.insert_vacant(
                         name.clone(),
@@ -352,9 +352,16 @@ mod tests {
         assert_eq!(b.ghost(&mut s, "x", one), Err(Error::InvalidCut(2)));
         // Recreate the stale template that used to survive swapping back.
         // Public lookup now refuses to lend either displaced point.
-        let displaced = b.points.get_mut(&done).expect("displaced point");
+        let displaced = std::sync::Arc::make_mut(&mut b.points)
+            .get_mut(&done)
+            .expect("displaced point");
         displaced.state.ghosts.insert("x".into(), one)?;
-        std::mem::swap(a.points.get_mut(&done).expect("holder"), displaced);
+        std::mem::swap(
+            std::sync::Arc::make_mut(&mut a.points)
+                .get_mut(&done)
+                .expect("holder"),
+            displaced,
+        );
         let word = RawSort::bv(64)?;
         let binding = CallBinding::new()
             .export("first", "y", word)

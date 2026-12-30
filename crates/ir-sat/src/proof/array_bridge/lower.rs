@@ -23,10 +23,17 @@ impl Lowered {
         let mut nodes = Vec::new();
         let mut source = Vec::new();
         let mut ids = HashMap::new();
-        let profile = ProofProfile {
+        let mut profile = ProofProfile {
             require_original: true,
             ..ProofProfile::default()
         };
+        // A path residual budgets the *sum* of the canonical clause arena,
+        // binary DRAT and SLR1. Do not spend the elaborator's output allowance
+        // a second time on the two intermediate representations.
+        if pure {
+            profile.max_evidence_bytes = 256 << 20;
+            profile.max_proof_ticks = 16_000_000_000;
+        }
         for id in arena.topological(roots)? {
             let node = arena.node(id)?;
             let sort = node.sort.solver_sort();

@@ -480,9 +480,11 @@ Runnable examples under `crates/ir-sdk/examples/` (`cargo run --locked --offline
 - `08_live_patch_attestation` — mock GDB RSP patch/revert attestation and optional Linux `diff_exec` (`live` feature).
 - `09_emerald_rtc_gameplay` — GBA `RtcEpoch`, `KeysSource`, save/state separation, and optional headless Emerald replay (`live` feature).
 - `10_dynamic_materialize` — x86-64 stream-cipher unpacker materialization into `FrozenCode<Elf64>`, conditional comparison, GBA Thumb/N64 RDRAM contexts, and self-load non-folding check.
-- `11_rle_roundtrip_proof` — x86-64 ELF copy, RLE encoder, and **inlined** roundtrip proofs with certificate rechecks and mutant replay (GCC 16 register allocation).
-- `12_industrial_crc32_proof` — CRC32C streaming, combine, and single-bit detection proofs, plus a four-lane fold observer, a standalone Barrett projection proof and `ir-eval` cross-checks. Full fold/scalar equivalence remains open.
+- `11_rle_roundtrip_proof` — x86-64 ELF copy, RLE encoder, decoder and both inline and two-call roundtrips with standalone symbolic replay (GCC 16 register allocation).
+- `12_industrial_crc32_proof` — standalone CRC32C scalar/four-lane equivalence, streaming and combine, plus single-bit detection, Barrett projection and `ir-eval` cross-checks.
 - `13_live_dynamic_unpacker` — observe RW → RX over IRPB v9, freeze code and a read-only constant in two spans, and check conditional RAX equivalence against a static reference (Linux x86-64, `live`, `ir-linux-adapter`, and `CC`).
+- `14_overlapping_memmove` — standalone byte and REP MOVSB loop proofs and a local 16-byte vector lemma.
+- `15_simd_utf8_equivalence` — standalone unbounded UTF-8 stream equivalence, finite cert-v2 regression cases and mutant replay.
 
 - Note: stable `rustdoc` verifies `compile_fail` rejection; run
   `python3 tools/check_doctest_codes.py` to verify the annotated `E####`

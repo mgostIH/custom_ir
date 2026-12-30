@@ -63,10 +63,11 @@ mod build {
         let target = env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| tests.join("../../../target"));
-        let libs = target.join("debug");
+        let libs = target.join("release");
         let mut cargo = Command::new(env!("CARGO"));
         cargo.env("CARGO_TARGET_DIR", &target).args([
             "build",
+            "--release",
             "--locked",
             "--offline",
             "--lib",
@@ -156,11 +157,13 @@ mod driver {
     use ir_sat::{
         proof::{
             AttemptBudget, Error, Exhaustion, Judgment, Peaks, QueryKind, QueryOutcome, QueryRun,
-            RawExprArena, RawKind, RawOp, Solver, Work, with_query_telemetry,
+            RawExprArena, RawKind, RawOp, Solver, Work,
+            export_v2::symbolic::Standalone,
             w6_sequence::{
                 CheckedSequence, ComparePoints, Counterexample, LEFT, Outcome, OutputRegionId,
-                RETURN_PC, RIGHT, Reduction, SP, Sequence, Violation, check,
+                RETURN_PC, RIGHT, Reduction, SP, Sequence, Violation, check, export,
             },
+            with_query_telemetry,
         },
         receipt::{MachineKind, Program},
     };
@@ -170,6 +173,7 @@ mod driver {
     };
 
     struct Image {
+        checker: Standalone,
         elf: elf::Executable,
         symbols: BTreeMap<String, (u64, u64)>,
     }
@@ -183,7 +187,11 @@ mod driver {
                 .into_iter()
                 .map(|symbol| (symbol.name.to_owned(), (symbol.address, symbol.size)))
                 .collect();
-            Self { elf, symbols }
+            Self {
+                elf,
+                symbols,
+                checker: Standalone::build().expect("standalone checker"),
+            }
         }
 
         fn lift(&self, name: &str, required: &[&str]) -> Program {
@@ -389,8 +397,8 @@ mod driver {
         panic!("clipped replay");
     }
 
-    #[derive(Default)]
-    struct Counts {
+    struct Counts<'a> {
+        image: &'a Image,
         proved: usize,
         obligations: usize,
         rejected: usize,
@@ -401,13 +409,33 @@ mod driver {
         AttemptBudget::new(Work::UNLIMITED, 1_000_000_000)
     }
 
-    impl Counts {
+    impl<'a> Counts<'a> {
+        fn new(image: &'a Image) -> Self {
+            Self {
+                image,
+                proved: 0,
+                obligations: 0,
+                rejected: 0,
+                emissions: 0,
+            }
+        }
         fn prove(&mut self, p: &Program, spec: Sequence) -> CheckedSequence {
+            let start = std::time::Instant::now();
             let outcome = check(p, spec, &mut budget())
                 .unwrap_or_else(|e| panic!("{spec:?} at {:?}: {e:?}", p.entry()));
             let Outcome::Proved(proof) = outcome else {
                 panic!("{spec:?}: {outcome:?}")
             };
+            let bytes = self.image.elf.bytes(p.entry().pc).expect("mapped image");
+            let file = &bytes[..p.machine_body().expect("machine").mapped_len as usize];
+            self.image
+                .checker
+                .gate(
+                    &format!("W6 {spec:?} @ {:#x}", p.entry().pc),
+                    start.elapsed(),
+                    || export(p, file, spec),
+                )
+                .expect("standalone sequence proof");
             self.proved += 1;
             self.obligations += proof.obligations();
             self.emissions += proof.scan().map_or(0, |s| s.emissions().len());
@@ -443,7 +471,7 @@ mod driver {
     }
 
     fn comparisons(image: &Image) {
-        let mut counts = Counts::default();
+        let mut counts = Counts::new(image);
         let scalar = image.lift("cmp_scalar", &[]);
         let vector = image.lift("cmp_xmm", &["pcmpeqb", "pmovmskb", "bsf"]);
         let points = Some(image.compare_points("cmp_xmm"));
@@ -541,7 +569,7 @@ mod driver {
 
     fn reductions(image: &Image) {
         use Reduction::*;
-        let mut counts = Counts::default();
+        let mut counts = Counts::new(image);
         let mut lemmas = 0;
         for (op, scalar, vector, instructions) in [
             (Sum32, "sum_scalar", "sum_xmm", ["paddd", "psrldq"]),
@@ -674,7 +702,7 @@ mod driver {
     }
 
     fn scans(image: &Image) {
-        let mut counts = Counts::default();
+        let mut counts = Counts::new(image);
         let scalar = image.lift("prefix_scalar", &[]);
         let pair = image.lift("prefix_pair", &[]);
         return_slot_regression(scalar.entry());

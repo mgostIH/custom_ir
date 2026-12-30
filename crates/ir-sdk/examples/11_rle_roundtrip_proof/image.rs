@@ -81,6 +81,13 @@ impl Image {
         Ok(Self(fs::read(elf)?))
     }
 
+    pub fn text(&self) -> Result<&[u8]> {
+        Ok(object::File::parse(&self.0[..])?
+            .section_by_name(".text")
+            .ok_or("missing .text")?
+            .data()?)
+    }
+
     pub fn body(&self, name: &str) -> Result<Body> {
         let obj = object::File::parse(&self.0[..])?;
         let text = obj.section_by_name(".text").ok_or("missing .text")?;

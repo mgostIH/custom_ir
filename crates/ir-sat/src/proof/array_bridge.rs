@@ -9,6 +9,7 @@ use sat_smt::proof::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod lower;
+mod rup;
 mod wire;
 use lower::Lowered;
 
@@ -77,6 +78,12 @@ pub struct Proof {
     pub residual: ExprId,
     pub split_top_and: bool,
     pub slr1: Vec<u8>,
+}
+
+impl Proof {
+    pub(super) fn arena(&self) -> &RawExprArena {
+        &self.statement.arena
+    }
 }
 
 impl Statement {
@@ -528,11 +535,17 @@ impl Bridge {
                 continue;
             }
             let image = if let RawKind::Apply(op) = n.kind {
-                let mut args = [id; 3];
-                for (slot, arg) in args.iter_mut().zip(n.args()) {
-                    *slot = images[arg];
+                if n.args().len() > 3 {
+                    let args: Vec<_> = n.args().iter().map(|a| images[a]).collect();
+                    self.statement.arena.frame(op, &args)?
+                } else {
+                    let mut args = [id; 3];
+                    for (slot, arg) in args.iter_mut().zip(n.args()) {
+                        *slot = images[arg];
+                    }
+                    let arity = n.args().len();
+                    self.statement.arena.frame(op, &args[..arity])?
                 }
-                self.apply(op, &args[..n.args().len()])?
             } else {
                 id
             };
@@ -564,11 +577,12 @@ impl Bridge {
         }
         let limits = ElaborationLimits {
             profile: self.statement.profile,
+            max_input_bytes: 96 << 20,
+            max_output_bytes: 128 << 20,
+            max_emitted_hints: 1 << 25,
+            max_literal_visits: (1usize << 30).saturating_mul(8),
+            max_propagation_steps: 1 << 27,
             ..ElaborationLimits::default()
-        };
-        let mode = match limits.profile {
-            LratProfile::RupOnly => BooleanProofMode::RupOriented,
-            LratProfile::RupRat => BooleanProofMode::General,
         };
         let mut refinements = HashSet::new();
         loop {
@@ -580,12 +594,27 @@ impl Bridge {
                 std::slice::from_ref(&residual)
             };
             let raw = Lowered::new(&self.statement.arena, roots, true)?;
-            match raw.query.prove_boolean(mode, limits) {
-                BooleanProofOutcome::Unsat(proof) => {
-                    let slr1 = proof
-                        .lrat
-                        .to_bytes(limits)
-                        .map_err(|e| Error::Unsupported(format!("SLR1: {e:?}")))?;
+            let outcome = match limits.profile {
+                LratProfile::RupOnly => rup::prove(&raw.query, limits)?,
+                LratProfile::RupRat => {
+                    match raw.query.prove_boolean(BooleanProofMode::General, limits) {
+                        BooleanProofOutcome::Unsat(proof) => rup::Outcome::Unsat(
+                            proof
+                                .lrat
+                                .to_bytes(limits)
+                                .map_err(|e| Error::Unsupported(format!("SLR1: {e:?}")))?,
+                        ),
+                        BooleanProofOutcome::Sat(model) => rup::Outcome::Sat(model),
+                        BooleanProofOutcome::AbstractionSat(_) => return Err(Error::InvalidTerm),
+                        BooleanProofOutcome::Incomplete(e)
+                        | BooleanProofOutcome::UnsatWithoutProof(e) => {
+                            return Err(Error::Unsupported(format!("canonical refutation: {e:?}")));
+                        }
+                    }
+                }
+            };
+            match outcome {
+                rup::Outcome::Unsat(slr1) => {
                     let abstraction = (!replacements.is_empty()).then_some(Abstraction {
                         from: self.from,
                         to: residual,
@@ -602,7 +631,7 @@ impl Bridge {
                         slr1,
                     });
                 }
-                BooleanProofOutcome::Sat(model) => {
+                rup::Outcome::Sat(model) => {
                     let before = refinements.len();
                     if !self.bases.is_empty() {
                         for (a, b) in raw.collisions(&model, &self.bases, &images)? {
@@ -616,10 +645,6 @@ impl Bridge {
                             "satisfiable residual is not a source verdict".into(),
                         ));
                     }
-                }
-                BooleanProofOutcome::AbstractionSat(_) => return Err(Error::InvalidTerm),
-                BooleanProofOutcome::Incomplete(e) | BooleanProofOutcome::UnsatWithoutProof(e) => {
-                    return Err(Error::Unsupported(format!("canonical refutation: {e:?}")));
                 }
             }
         }

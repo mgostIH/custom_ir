@@ -71,7 +71,7 @@ cargo run --locked --offline -p ir-sdk --example 01_inspect_and_annotate
 
 ## Runnable examples
 
-All thirteen examples live under `crates/ir-sdk/examples/` and run with:
+Examples live under `crates/ir-sdk/examples/` and run with:
 
 ```sh
 cargo run --locked --offline -p ir-sdk --example <NAME>
@@ -89,9 +89,16 @@ cargo run --locked --offline -p ir-sdk --example <NAME>
 | `08_live_patch_attestation` | `live` | Self-contained ELF64 live patch/revert attestation via a pure-Rust mock GDB RSP server (`Session<Elf64, Gdb>`) confirming permanent `EvidenceError::CodeGenerationMutated` after revert, plus Linux `diff_exec` when `ir-linux-adapter` is present. | `CUSTOM_IR_PTRACE_ADAPTER`, `CUSTOM_IR_GDB_ADAPTER`, `CUSTOM_IR_REQUIRE_LIVE=1` |
 | `09_emerald_rtc_gameplay` | `live` | Portable GBA `RtcEpoch` bounds (`946_684_800..=4_030_862_011`), `TZ=UTC0`/`TZDIR=/dev/null` isolation, `KeysSource`, distinct `GbaSaveRamInput`/`GbaStateInput` types, and GPIO/RTC MMIO exclusion. Optional headless Emerald replay checks determinism, idle divergence, and epoch divergence. | `POKEEMERALD_DIR`, `MGBA_BUILD_DIR`, `CUSTOM_IR_MGBA_ADAPTER`, `CUSTOM_IR_REQUIRE_LIVE=1` |
 | `10_dynamic_materialize` | default | End-to-end Dynamic Code D1: x86-64 ARX/XOR stream-cipher unpacker + fixup materialized into `FrozenCode<Elf64>`, lifted to IR/pseudo-C, checked and conditionally compared against a static reference, GBA Thumb / N64 RDRAM snapshot isolation, and negative control verifying self-loads remain dynamic. | none |
-| `11_rle_roundtrip_proof` | default | x86-64 ELF copy, RLE encoder, and **inlined** roundtrip proofs with `custom-ir-theorem-cert-v1` rechecks and corrupt-copy mutant replay. | GCC 16 (`CC`/default `gcc`) |
-| `12_industrial_crc32_proof` | default | CRC32C combine, streaming concatenation, single-bit detection, four-lane fold observer, standalone monolithic `Barrett(z:bv512) = M(z)` proof (`0` SAT gates), and `ir-eval` cross-checks. Full fold/scalar equivalence remains open. | assembler/linker (`CC`) |
+| `11_rle_roundtrip_proof` | default | Copy, RLE encoder/decoder, inline and two-call roundtrips. Standalone replay includes shared run-count and prefix-map witnesses. | GCC 16 (`CC`/default `gcc`) |
+| `12_industrial_crc32_proof` | default | CRC32C scalar/four-lane equivalence, combine, streaming concatenation, single-bit detection, affine projections and `ir-eval` cross-checks. | assembler/linker (`CC`) |
 | `13_live_dynamic_unpacker` | `live` | Observes RW → RX over IRPB v9, freezes code and a read-only constant in two spans, and checks conditional `RAX` equivalence against a static reference. | Linux x86-64, `ir-linux-adapter`, `CC` |
+| `14_overlapping_memmove` | default | Overlapping byte and REP MOVSB loops plus a local 16-byte MOVDQU lemma. | `CC` |
+| `15_simd_utf8_equivalence` | default | Scalar/SSSE3 equivalence for symbolic UTF-8 streams; separate finite cert-v2 regressions. | `CC` |
+
+Use `--release` for 11, 12, 14 and 15. They export symbolic v3r3 proofs
+and build `ir-cert-check` directly with `rustc`. Replay checks the supplied
+lifted IR against the expected problem, not the correctness of the lifter.
+Export (including SLR1 elaboration) and standalone replay are timed separately.
 
 ## Compile-time soundness guarantees
 

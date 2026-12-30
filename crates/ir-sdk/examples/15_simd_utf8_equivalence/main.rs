@@ -68,6 +68,7 @@ fn main() -> Result<()> {
     let root = compose_refinements(&left, &right, &request)?;
     assert_eq!(root.request().termination, TerminationRequirement::Total);
     let prove = scalar_proof + start.elapsed();
+    portable::symbolic(&image, &s, &r, &root, prove)?;
     println!(
         "Logical gates: entry + induction + terminal, sticky rejection, EOF sentinel catches pending, register-only zero padding (commit lane 0), each byte consumed once, unsigned remaining rank."
     );

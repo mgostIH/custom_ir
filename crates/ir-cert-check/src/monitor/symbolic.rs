@@ -171,7 +171,14 @@ pub(crate) fn stream(
     k.fact(proof.bounds, facts)?;
     let mut state = point.state;
     for step in &proof.consume {
-        let actual = k.operand(env, step.actual)?;
+        // A monitor can also run directly over the independently reconstructed
+        // entry snapshot. This is a reference-only step, not a machine read.
+        // No other nonliteral immediate is allowed, even at this proof site.
+        let actual = if step.actual == Operand::Immediate(step.snapshot_byte) {
+            step.snapshot_byte
+        } else {
+            k.operand(env, step.actual)?
+        };
         if k.width(actual)? != 8 {
             return Err(k.at.invalid("non-byte consumption"));
         }
@@ -189,8 +196,14 @@ pub(crate) fn stream(
             let target = trace.phases[*phase as usize]
                 .stream
                 .ok_or_else(|| k.at.invalid("missing successor monitor"))?;
-            k.instance(target.cursor, proof.cursor, bindings)?;
-            k.instance(target.state, state, bindings)
+            // Exact forwarding needs no substitution, including when a
+            // continuation still mentions a preceding cut's parameters.
+            if bindings.is_empty() && target.cursor == proof.cursor && target.state == state {
+                Ok(())
+            } else {
+                k.instance(target.cursor, proof.cursor, bindings)?;
+                k.instance(target.state, state, bindings)
+            }
         }
         (Conclusion::Exit(_), Some(finish)) => {
             match (finish.absorbing, finish.consumed) {

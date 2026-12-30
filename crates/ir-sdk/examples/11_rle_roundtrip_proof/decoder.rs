@@ -109,7 +109,7 @@ pub(super) fn invariant(
     Ok(())
 }
 
-pub(super) fn check(s: &mut Solver, body: &Body) -> Result<CheckedSummary> {
+pub(super) fn check(s: &mut Solver, body: &Body) -> Result<(CheckedSummary, std::time::Duration)> {
     let mut plan = Procedure::new(s, body.program())?;
     // The logical source snapshot is a flat byte array plus its absolute
     // coordinate, not a fourth machine argument and not decoder entry RAM.
@@ -198,12 +198,14 @@ pub(super) fn check(s: &mut Solver, body: &Body) -> Result<CheckedSummary> {
     let first = plan.check_contract(s, &contract, EDGES)?;
     first.require(TerminationStatus::Total, Scope::Conditional)?;
     contract.inhabitation = nonempty;
+    let start = std::time::Instant::now();
     let checked = plan.check_contract(s, &contract, EDGES)?;
+    let prove = start.elapsed();
     checked.require(TerminationStatus::Total, Scope::Conditional)?;
     assert!(checked.inhabitation().is_some() && first.inhabitation().is_some());
     println!(
         "rle_decode @ {:#x}: total, quantified encoded runs; independent empty and nonempty seeds checked",
         checked.address().pc
     );
-    Ok(checked)
+    Ok((checked, prove))
 }

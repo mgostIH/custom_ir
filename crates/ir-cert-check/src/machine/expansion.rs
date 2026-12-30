@@ -125,11 +125,9 @@ impl<'a> Builder<'a> {
         Self::new(dag.nodes, budget, ErrorLocation::new(Section::Statement))
     }
 
-    pub(crate) fn new(
-        prefix: &'a [Expr],
-        budget: &'a mut CheckerBudget,
-        at: ErrorLocation,
-    ) -> Self {
+    /// Proposers may construct an expansion over an unfinished prefix. This
+    /// is syntax construction only; verification checks the complete DAG.
+    pub fn new(prefix: &'a [Expr], budget: &'a mut CheckerBudget, at: ErrorLocation) -> Self {
         Self {
             prefix,
             nodes: Vec::new(),
@@ -234,7 +232,7 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
-    pub(super) fn scalar(mut self, op: Operation, args: &[ExprId]) -> Result<Expansion> {
+    pub fn scalar(mut self, op: Operation, args: &[ExprId]) -> Result<Expansion> {
         use Operation::*;
         let invalid = || {
             ErrorLocation::new(Section::Statement)
@@ -276,6 +274,19 @@ impl<'a> Builder<'a> {
                 let one = self.number(1, 1)?;
                 let condition = self.eq(c, one)?;
                 self.emit(self.sort(a)?, Op::Ite, &[condition, a, b])?
+            }
+            (TrailingZeros, &[a]) => {
+                // Start with the zero-input result. Visiting high to low
+                // leaves precisely the index of the least significant set bit.
+                let mut out = self.number(w, u64::from(w))?;
+                let one = self.number(1, 1)?;
+                for i in (0..w).rev() {
+                    let bit = self.extract(a, i, 1)?;
+                    let set = self.eq(bit, one)?;
+                    let n = self.number(w, u64::from(i))?;
+                    out = self.emit(bv(w), Op::Ite, &[set, n, out])?;
+                }
+                out
             }
             (PopCount, &[a]) => {
                 let mut parts = self.budget.reserve(usize::from(w), self.at)?;
@@ -395,7 +406,7 @@ impl<'a> Builder<'a> {
         self.span(slice.base, len, zero, one)
     }
 
-    pub(super) fn layout(mut self, slices: &[Slice]) -> Result<Expansion> {
+    pub fn layout(mut self, slices: &[Slice]) -> Result<Expansion> {
         let (first, rest) = slices
             .split_first()
             .ok_or_else(|| self.at.invalid("empty layout proof"))?;
@@ -575,7 +586,7 @@ impl<'a> Builder<'a> {
         self.finish(&results, Some(safe))
     }
 
-    pub(super) fn transfer(
+    pub fn transfer(
         mut self,
         access: Access,
         mut ram: ExprId,

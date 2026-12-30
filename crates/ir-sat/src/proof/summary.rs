@@ -113,6 +113,8 @@ pub(super) struct Summary {
     pub inhabitation: Option<CheckedInhabitation>,
     pub witnesses: WitnessEnvironment,
     pub calls: BTreeMap<BlockId, CheckedInvocation>,
+    // Frozen proof proposals, not assumptions. A later plan edit detaches.
+    pub points: Arc<BTreeMap<BlockId, super::Point>>,
     pub ensures: Clauses,
     pub layout: Layout,
     pub assumptions: BTreeSet<String>,

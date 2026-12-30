@@ -259,6 +259,9 @@ pub enum Operation {
     Select,
     NotEqual,
     PopCount,
+    /// Number of low zero bits; all zero yields the input width.
+    /// Symbolic machine profile only (wire opcode 19).
+    TrailingZeros,
     AddCarry,
     SubBorrow,
     ByteSelect,
@@ -619,7 +622,7 @@ impl<'a> Kernel<'a> {
                 .and_then(|&x| self.literal(x))
         };
         if self.symbolic
-            && (matches!(op, ByteSelect | LaneMap { .. })
+            && (matches!(op, ByteSelect | LaneMap { .. } | TrailingZeros)
                 || (matches!(op, AddCarry | SubBorrow | Select | NotEqual | PopCount)
                     && !matches!(self.expr(out)?.op, Op::Bits(_))))
         {
@@ -672,6 +675,7 @@ impl<'a> Kernel<'a> {
             | Constant(_)
             | AddCarry
             | SubBorrow
+            | TrailingZeros
             | ByteSelect
             | LaneMap { .. }
             | ReadInput { .. }
@@ -716,6 +720,7 @@ impl<'a> Kernel<'a> {
                     Constant(_)
                     | Select
                     | PopCount
+                    | TrailingZeros
                     | NotEqual
                     | AddCarry
                     | SubBorrow

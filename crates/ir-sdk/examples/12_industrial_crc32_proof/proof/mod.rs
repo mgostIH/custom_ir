@@ -8,6 +8,7 @@ mod scripts;
 mod stream;
 
 use image::{DATA, Image, execute};
+use ir_sat::proof::export_v2::symbolic::{self, Standalone};
 use ir_sdk::verify::script::*;
 use std::time::Instant;
 
@@ -89,21 +90,20 @@ fn vectors(fold: &Body, scalar: &Body, stream: &Body, combine: &Body) -> Result<
     Ok(())
 }
 
-fn observer(image: &Image, body: &Body) -> Result<()> {
+fn observer(image: &Image, body: &Body, checker: &Standalone) -> Result<()> {
     let start = Instant::now();
     let mut s = scripts::solver();
     let (plan, domain) = scripts::folding(&mut s, image, body)?;
     let theorem = scripts::seal(&plan, &mut s, domain)
         .map_err(|e| format!("Factored ELF observer induction: {e}"))?;
-    let bytes = theorem.canonical_json()?;
-    let checked = plan.recheck(&mut s, domain, scripts::EDGES, &bytes)?;
-    assert_eq!(bytes, checked.canonical_json()?);
-    println!(
-        "Factored ELF observer: SealedTheorem Total/Conditional, {} obligations, canonical JSON rechecked ({} bytes), {:.2?} total",
-        theorem.summary().proof().obligations().len(),
-        bytes.len(),
-        start.elapsed()
-    );
+    checker.gate("crc32c_fold observer", start.elapsed(), || {
+        symbolic::procedure(
+            &s,
+            theorem.summary(),
+            &image.file,
+            symbolic::LratProfile::RupOnly,
+        )
+    })?;
     Ok(())
 }
 
@@ -148,7 +148,8 @@ pub fn run() -> Result<Vec<String>> {
     let stream = image.lift("crc32c_stream")?;
     let combine = image.lift("crc32_combine")?;
     vectors(&fold, &scalar, &stream, &combine)?;
-    stream::prove(&image, &scalar, &fold)?;
+    let checker = Standalone::build()?;
+    stream::prove(&image, &scalar, &fold, &checker)?;
     let show = |name: &str, result: Result<SealedTheorem>| -> Result<()> {
         let proof = result.map_err(|e| format!("{name}: {e}"))?;
         println!(
@@ -160,11 +161,11 @@ pub fn run() -> Result<Vec<String>> {
     };
     show(
         "crc32_combine (uint64_t len2)",
-        scripts::combine(&image, &combine),
+        scripts::combine(&image, &combine, &checker),
     )?;
     show(
         "streaming concatenation (crc32c_stream)",
-        scripts::streaming(&image, &stream),
+        scripts::streaming(&image, &stream, &checker),
     )?;
     show(
         "single-bit detection (all N, all positions) (crc32c_scalar)",
@@ -172,7 +173,7 @@ pub fn run() -> Result<Vec<String>> {
     )?;
     // Keep the independent R94 original-IR checks and receipt round trip.
     projection::prove_barrett()?;
-    observer(&image, &fold)?;
+    observer(&image, &fold, &checker)?;
     projection::reject_bad_column()?;
     lemmas::reject_polynomial()?;
     let original = negatives(&[

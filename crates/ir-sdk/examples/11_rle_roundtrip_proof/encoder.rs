@@ -292,13 +292,17 @@ fn codec<'a>(
     Ok((plan, domain))
 }
 
-pub(super) fn check(s: &mut Solver, image: &Image) -> Result<SealedTheorem> {
+pub(super) fn check(
+    s: &mut Solver,
+    image: &Image,
+    checker: &super::Standalone,
+) -> Result<SealedTheorem> {
     let body = image.body("rle_encode")?;
     let (plan, domain) = codec(s, &body, false, false)?;
-    seal("rle_encode", s, &plan, domain.requested)
+    seal("rle_encode", image, checker, s, &plan, domain.requested)
 }
 
-pub(super) fn roundtrip(image: &Image) -> Result<SealedTheorem> {
+pub(super) fn roundtrip(image: &Image, checker: &super::Standalone) -> Result<SealedTheorem> {
     let body = image.body("rle_roundtrip_inline")?;
     let mut s = solver();
     let (plan, domain) = codec(&mut s, &body, true, false)?;
@@ -307,10 +311,20 @@ pub(super) fn roundtrip(image: &Image) -> Result<SealedTheorem> {
         .expect_err("missing separation must not pass");
     assert_eq!(rejected, Error::NarrowedDomain);
     println!("missing buffer disjointness: rejected (NarrowedDomain)");
-    seal("rle_roundtrip_inline", &mut s, &plan, domain.requested)
+    seal(
+        "rle_roundtrip_inline",
+        image,
+        checker,
+        &mut s,
+        &plan,
+        domain.requested,
+    )
 }
 
-pub(super) fn standalone(s: &mut Solver, image: &Image) -> Result<CheckedSummary> {
+pub(super) fn standalone(
+    s: &mut Solver,
+    image: &Image,
+) -> Result<(CheckedSummary, std::time::Duration)> {
     decoder::check(s, &image.body("rle_decode")?)
 }
 

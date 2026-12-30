@@ -486,6 +486,25 @@ impl<'a> Reader<'a> {
                     bytes: self.blob(n, budget)?,
                 }
             }
+            30 if symbolic => Fold,
+            31 if symbolic => {
+                Conjuncts(self.list(1, budget.limits.max_proofs, budget, Self::proof)?)
+            }
+            32 if symbolic => {
+                Substitute(self.list(3, budget.limits.max_expressions, budget, |r| {
+                    Ok((
+                        r.expr()?,
+                        r.expr()?,
+                        match r.byte()? {
+                            0 => None,
+                            1 => Some(r.proof()?),
+                            _ => return Err(at.malformed("invalid substitution kind")),
+                        },
+                    ))
+                })?)
+            }
+            33 if symbolic => ByRefutation(self.proof()?),
+            34 if symbolic => Discharge(self.proof()?),
             _ => return Err(at.malformed("unknown proof rule")),
         };
         Ok(ProofNode { conclusion, rule })
@@ -784,6 +803,34 @@ impl Writer {
             BooleanRefutation(proof) => {
                 self.0.push(26);
                 self.boolean_refutation(proof)?;
+            }
+            Fold => self.0.push(30),
+            Substitute(pairs) => {
+                self.0.push(32);
+                self.count(pairs.len())?;
+                for &(x, y, proof) in pairs {
+                    self.uint(x.0);
+                    self.uint(y.0);
+                    self.0.push(u8::from(proof.is_some()));
+                    if let Some(p) = proof {
+                        self.uint(p.0)
+                    }
+                }
+            }
+            Discharge(p) => {
+                self.0.push(34);
+                self.uint(p.0);
+            }
+            ByRefutation(p) => {
+                self.0.push(33);
+                self.uint(p.0);
+            }
+            Conjuncts(ids) => {
+                self.0.push(31);
+                self.count(ids.len())?;
+                for id in ids {
+                    self.uint(id.0);
+                }
             }
             WeakenConjuncts(indices) => {
                 self.0.push(27);

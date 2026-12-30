@@ -11,7 +11,10 @@ mod cases;
 mod fixture;
 
 use fixture::Fixture;
+use ir_sat::proof::export_v2::symbolic;
 use ir_sdk::verify::script::*;
+use object::{Object, ObjectSection};
+use std::time::Instant;
 use std::{env, fs, path::PathBuf};
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
@@ -324,6 +327,11 @@ fn proof<'a>(
 fn main() -> Result<()> {
     let bytes = fixture::compile()?;
     let obj = object::File::parse(&bytes[..])?;
+    let text = obj
+        .section_by_name(".text")
+        .ok_or("missing .text")?
+        .data()?;
+    let checker = symbolic::Standalone::build()?;
     let output = env::var_os("MEMMOVE_PROOF_DIR").map(PathBuf::from);
     if let Some(dir) = &output {
         fs::create_dir_all(dir)?;
@@ -340,12 +348,16 @@ fn main() -> Result<()> {
         let mut s = Solver::new();
         s.set_tick_limit(Some(TICKS));
         let (plan, domain) = proof(&mut s, &fixture, family)?;
+        let start = Instant::now();
         let theorem = plan
             .check(&mut s, domain, EDGES)
             .map_err(|e| format!("{name}: {e}"))?;
         theorem
             .summary()
             .require(TerminationStatus::Total, Scope::Conditional)?;
+        checker.gate(name, start.elapsed(), || {
+            symbolic::procedure(&s, theorem.summary(), text, symbolic::LratProfile::RupOnly)
+        })?;
         let cert = theorem.certificate();
         let subject = &cert.subjects[&cert.root];
         assert!(subject.image.is_some());

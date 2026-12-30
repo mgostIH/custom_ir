@@ -4,13 +4,13 @@ use std::num::NonZeroU16;
 use crate::CheckerBudget;
 use crate::error::{ErrorLocation, Result, Section};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DeclId(pub u32);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ExprId(pub u32);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Sort {
     Bool,
     Bv(NonZeroU16),
@@ -41,7 +41,7 @@ impl Sort {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CheckedBitVector {
     width: NonZeroU16,
     bytes: Vec<u8>,
@@ -85,7 +85,7 @@ pub struct Declaration {
     pub ownership: Ownership,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Op {
     Bool(bool),
     Bits(CheckedBitVector),
@@ -125,7 +125,7 @@ pub enum Op {
     ConstArray,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Expr {
     pub sort: Sort,
     pub op: Op,

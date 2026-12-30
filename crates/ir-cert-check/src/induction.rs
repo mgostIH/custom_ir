@@ -412,7 +412,24 @@ fn graph(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<Vec<bool>> 
         }
     }
     if visited != blocks.len() {
-        return Err(k.at.invalid("uncut original cycle"));
+        // Fixed-size symbolic leaves can unfold a loop completely. This is
+        // not permission to stop at a bound: every original arm must still
+        // be discharged and the *entire* derivation graph must be forward.
+        // No cyclic hypothesis, induction cut, or product is admitted here.
+        k.budget.charge(d.phases.len().saturating_mul(3), k.at)?;
+        if !k.symbolic
+            || p.progress != Progress::Ranked
+            || !d.cuts.is_empty()
+            || k.derivation().is_none()
+            || k.profile.is_some_and(|s| s.product.is_some())
+            || d.phases.iter().enumerate().any(|(i, q)| {
+                q.outgoing.len() > 2 || q.outgoing.iter().any(|arm| {
+                    matches!(arm.conclusion, Conclusion::Next { phase, .. } if phase as usize <= i)
+                })
+            })
+        {
+            return Err(k.at.invalid("uncut original cycle"));
+        }
     }
     let mut reached = k.budget.filled(d.phases.len(), false, k.at)?;
     k.budget.push(&mut pending, 0, k.at)?;
@@ -663,6 +680,25 @@ pub(crate) fn check(
     let trace = k.derivation();
     let mut scopes = k.budget.reserve(d.phases.len(), k.at)?;
     let tuples = trace.is_some_and(|t| t.phases.iter().any(|q| !q.rank.is_empty()));
+    // A ranked symbolic segment may have several original blocks. An empty
+    // tuple at a non-entry, non-cut phase denotes an in-flight continuation,
+    // never a new induction hypothesis. It must have one forward incoming
+    // edge, the exact post-state, and no new variables, facts or rank. The
+    // sequent (including opened calls) and source rank stay live to the cut.
+    // Product scheduling has its own phase scopes; do not mix the rules.
+    let continuation = |i: usize| {
+        tuples
+            && p.progress == Progress::Ranked
+            && i != 0
+            && !cuts[d.phases[i].block as usize]
+            && trace.is_some_and(|t| t.phases[i].rank.is_empty())
+    };
+    let mut pending = k.budget.reserve(d.phases.len(), k.at)?;
+    let mut openings = k.budget.reserve(d.phases.len(), k.at)?;
+    for _ in &d.phases {
+        pending.push(None);
+        openings.push(std::cell::OnceCell::new());
+    }
     for (i, phase) in d.phases.iter().enumerate() {
         phase.entry_env.shape(k, p)?;
         if let Some(owners) = &mut owners {
@@ -672,6 +708,21 @@ pub(crate) fn check(
                     || (q.sample.is_some() && !cuts[phase.block as usize])
             }) {
                 return Err(k.at.invalid("uninitiated universal or sample outside cut"));
+            }
+            if continuation(i) {
+                let q = info.ok_or_else(|| k.at.invalid("missing continuation"))?;
+                if k.profile.is_some_and(|s| s.product.is_some())
+                    || phase.invariant.is_some()
+                    || phase.rank.is_some()
+                    || !q.universal.is_empty()
+                    || q.sample.is_some()
+                    || q.arms.len() != phase.outgoing.len()
+                    || q.stream.is_some() != k.spec().is_some_and(|s| s.stream.is_some())
+                {
+                    return Err(k.at.invalid("new hypothesis or rank in a continuation"));
+                }
+                scopes.push(Vec::new());
+                continue;
             }
             let pairs = symbolic::phase_scope(k, phase, info)?;
             for &(id, _) in &pairs {
@@ -705,10 +756,21 @@ pub(crate) fn check(
         }
         let info = trace.map(|t| &t.phases[phase_index]);
         let pairs = scopes.get(phase_index).map_or(&[][..], Vec::as_slice);
-        let mut source = symbolic::start(k, p, phase, info, pairs)?;
-        if let Some(q) = info {
-            product::defined(k, &q.rank, &source.facts)?;
-        }
+        let (origin, mut source) = if continuation(phase_index) {
+            let (origin, mut seq): (usize, Sequent<'_>) = pending[phase_index]
+                .take()
+                .ok_or_else(|| k.at.invalid("missing continuation edge"))?;
+            let q = info.ok_or_else(|| k.at.invalid("missing continuation sequent"))?;
+            k.scoped(symbolic::slots(phase, info), &seq.visible, true)?;
+            seq.instantiate(k, &q.instances)?;
+            (origin, seq)
+        } else {
+            let source = symbolic::start(k, p, phase, info, pairs)?;
+            if let Some(q) = info {
+                product::defined(k, &q.rank, &source.facts)?;
+            }
+            (phase_index, source)
+        };
         let mut after = phase.entry_env.copy(k)?;
         k.execute(
             p,
@@ -790,7 +852,6 @@ pub(crate) fn check(
             }
             updates(k, p, block, phase, arm, &mut env)?;
             crate::monitor::advance(k, p, &mut env, &arm.consume)?;
-            let opened;
             if let Terminator::Call { .. } = block.term {
                 let application = arm
                     .call
@@ -800,7 +861,7 @@ pub(crate) fn check(
                     let call = extra
                         .and_then(|a| a.call.as_ref())
                         .ok_or_else(|| k.at.invalid("missing relational application"))?;
-                    opened = call.apply(
+                    let opened = call.apply(
                         k,
                         &subjects[..index],
                         p,
@@ -811,7 +872,15 @@ pub(crate) fn check(
                         &mut env,
                         &mut seq,
                     )?;
-                    call.open(k, application.callee as usize, &opened, &mut seq)?;
+                    openings[phase_index]
+                        .set(opened)
+                        .map_err(|_| k.at.invalid("duplicate call opening"))?;
+                    call.open(
+                        k,
+                        application.callee as usize,
+                        openings[phase_index].get().expect("just installed"),
+                        &mut seq,
+                    )?;
                 } else {
                     if extra.is_some_and(|a| a.call.is_some()) {
                         return Err(k.at.invalid("relational application without array RAM"));
@@ -846,6 +915,29 @@ pub(crate) fn check(
                     if Some(target.block) != arm.target {
                         return Err(k.at.invalid("wrong successor phase"));
                     }
+                    if continuation(*to as usize) {
+                        let a = extra.ok_or_else(|| k.at.invalid("missing continuation proof"))?;
+                        k.budget.charge(
+                            env.ssa.len() + env.regs.len() + env.ghosts.len() + env.memory.len(),
+                            k.at,
+                        )?;
+                        if *to as usize <= phase_index
+                            || env != target.entry_env
+                            || !bindings.is_empty()
+                            || invariant.is_some()
+                            || descent.is_some()
+                            || !a.universal.is_empty()
+                            || !a.rank.is_empty()
+                            || a.ensures.is_some()
+                            || a.returned.is_some()
+                            || a.frame.is_some()
+                            || pending[*to as usize].is_some()
+                        {
+                            return Err(k.at.invalid("changed or merged continuation"));
+                        }
+                        pending[*to as usize] = Some((origin, seq));
+                        continue;
+                    }
                     k.preserve(&env, &target.entry_env, bindings)?;
                     match (target.invariant, *invariant) {
                         (None, None) => (),
@@ -865,13 +957,14 @@ pub(crate) fn check(
                         }
                         k.scoped(bindings.iter().map(|x| x.1), &seq.visible, true)?;
                     }
-                    if let (Some(t), Some(q), Some(a)) = (trace, info, extra) {
+                    if let (Some(t), Some(a)) = (trace, extra) {
                         if a.returned.is_some() || a.ensures.is_some() || a.frame.is_some() {
                             return Err(k.at.invalid("terminal evidence on an internal edge"));
                         }
                         let next = &t.phases[*to as usize];
                         seq.prove(k, &next.universal, bindings, &a.universal)?;
                         if tuples {
+                            let q = &t.phases[origin];
                             let mut grade = p.progress;
                             if grade == Progress::Ranked
                                 && descent.is_none()

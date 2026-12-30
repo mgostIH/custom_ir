@@ -5,6 +5,10 @@
 use ir_core::{ast::*, verified::VerifiedFunction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// Symbolic procedure and simulation export has a separate statement,
+/// evidence path and wire profile. The finite encoder below is unchanged.
+pub mod symbolic;
+
 pub const PROFILE: &str = "custom-ir-theorem-cert-v2";
 const SYSV_ARGS: [u16; 6] = [7, 6, 2, 1, 8, 9];
 const SYSV_SAVED: [u16; 6] = [3, 5, 12, 13, 14, 15];

@@ -221,6 +221,7 @@ impl Field for Operation {
             Select => w.0.push(5),
             NotEqual => w.0.push(6),
             PopCount => w.0.push(7),
+            TrailingZeros => w.0.push(19),
             AddCarry => w.0.push(8),
             SubBorrow => w.0.push(9),
             ReadReg(r) => w.fields(10, &[r.into()]),
@@ -279,6 +280,7 @@ impl Field for Operation {
                     InputKind::Undefined
                 },
             },
+            19 if r.bounds.symbolic => TrailingZeros,
             _ => return Err(r.at().malformed("instruction opcode")),
         })
     }

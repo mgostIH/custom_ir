@@ -1196,6 +1196,7 @@ dependencies = [
  "arch-common",
  "arch-gba",
  "ir-analysis",
+ "ir-cert-check",
  "ir-core",
  "ir-cranelift",
  "ir-eval",

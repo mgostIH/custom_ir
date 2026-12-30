@@ -1,5 +1,7 @@
 //! Logical directions are types of judgments, not flags on a rewrite. In
 //! particular, no equality rule consumes a whole-formula SAT reduction.
+mod local;
+pub mod word;
 use crate::context::{ROOT, establishes};
 use crate::error::{ErrorLocation, Result, Section};
 use crate::{
@@ -105,6 +107,19 @@ pub enum Rule {
     BooleanRefutation(crate::circuit::BooleanRefutation),
     WeakenConjuncts(Vec<u32>),
     CompleteCover(Vec<Partition>),
+    /// v3: a closed scalar operation, boolean identity or literal RAM read.
+    Fold,
+    /// v3: prove the ordered, distinct, non-assumed leaves of a conjunction.
+    Conjuncts(Vec<ProofId>),
+    /// v3: model-preserving replacement using a source conjunct (None)
+    /// or a proved equality in exactly this sequent (Some). When the
+    /// negative goal is an implication its antecedent is a further fact
+    /// of every countermodel. Never grants the converse direction.
+    Substitute(Vec<(ExprId, ExprId, Option<ProofId>)>),
+    /// v3: a closed proof of `not(a == b)` being impossible implies a == b.
+    ByRefutation(ProofId),
+    /// v3: open the antecedent of a negated implication in its own sequent.
+    Discharge(ProofId),
     /// v3 only. Split precisely the designated outer And, never its children.
     Slr1 {
         split_top_and: bool,
@@ -494,6 +509,29 @@ impl<'a> JudgmentChecker<'a> {
                 }
             }
             (&TermEq { lhs, rhs, .. }, Refl) => lhs == rhs,
+            (&TermEq { lhs, rhs, .. }, &ByRefutation(id)) if self.profile.is_some() => {
+                let Refutation { formula } = *self.proof(id)? else {
+                    return Ok(false);
+                };
+                let bad = self.expr(formula)?;
+                if bad.op != Op::Not {
+                    return Ok(false);
+                }
+                let eq = self.expr(bad.args[0])?;
+                eq.op == Op::Eq && eq.args == [lhs, rhs]
+            }
+            (&Refutation { formula }, &Discharge(id)) if self.profile.is_some() => {
+                self.discharge(formula, id, budget)?
+            }
+            (&SatPreserving { from, to }, Substitute(pairs)) if self.profile.is_some() => {
+                self.substitute(from, to, pairs, budget)?
+            }
+            (&TermEq { lhs, rhs, .. }, Fold) if self.profile.is_some() => {
+                self.fold(lhs, rhs, budget)?
+            }
+            (&Refutation { formula }, Conjuncts(parts)) if self.profile.is_some() => {
+                self.conjuncts(formula, parts, budget)?
+            }
             (&TermEq { ctx, lhs, rhs }, &Sym(p)) => self.equality(p, ctx)? == [rhs, lhs],
             (&TermEq { ctx, lhs, rhs }, &Trans(p, q)) => {
                 let [a, b] = self.equality(p, ctx)?;
@@ -640,7 +678,12 @@ impl<'a> JudgmentChecker<'a> {
                     [a, b] == [from, to]
                         && self.dag.decl(fresh, self.at)?.ownership == Ownership::Auxiliary
                 }
-                TermEq { .. } | CondEq { .. } | SatPreserving { .. } | Refutation { .. } => false,
+                // Only unconditional, exact Boolean equalities can transport
+                // an entire refutation. No conditional rewrite crosses a scope.
+                TermEq { ctx, lhs, rhs } => {
+                    self.profile.is_some() && ctx == ROOT && [lhs, rhs] == [from, to]
+                }
+                CondEq { .. } | SatPreserving { .. } | Refutation { .. } => false,
             },
             (&SatPreserving { from, to }, &Compose(p, q)) => {
                 let SatPreserving { from: a, to: b } = *self.proof(p)? else {

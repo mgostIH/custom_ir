@@ -341,7 +341,11 @@ impl Sites<'_> {
         );
         let delta = self.s.stats().delta_since(&before);
         let proof = result.map_err(|e| {
-            format!("{name}: {e}; {}; {:?}", super::work(&delta), self.budget.spent())
+            format!(
+                "{name}: {e}; {}; {:?}",
+                super::work(&delta),
+                self.budget.spent()
+            )
         })?;
         proof
             .summary()
@@ -362,7 +366,12 @@ impl Sites<'_> {
     }
 }
 
-pub(super) fn prove(image: &Image, scalar: &Body, fold: &Body) -> Result<()> {
+pub(super) fn prove(
+    image: &Image,
+    scalar: &Body,
+    fold: &Body,
+    checker: &super::Standalone,
+) -> Result<()> {
     let mut raw = RawExprArena::new();
     let spec = CRC32CSpec::new(&mut raw)?;
     let request = EquivalenceProblem {
@@ -391,7 +400,8 @@ pub(super) fn prove(image: &Image, scalar: &Body, fold: &Body) -> Result<()> {
         // solver results nor live theorem handles from the manual path.
         let mut s = scripts::solver();
         let mut budget = AttemptBudget::new(Work::UNLIMITED, u64::MAX);
-        let proofs = lemmas::prove(&mut s, &mut raw, &spec.reference, &m, &mut budget)?;
+        let proofs = lemmas::prove(&mut s, &mut raw, &spec.reference, &m, &mut budget, checker)?;
+        let clock = Instant::now();
         let mut refine = |body, projection| {
             Sites {
                 raw: &mut raw,
@@ -405,6 +415,15 @@ pub(super) fn prove(image: &Image, scalar: &Body, fold: &Body) -> Result<()> {
         let right = refine(fold, Some(&m))?;
         let root = compose_refinements(&left, &right, &request)?;
         assert_eq!(root.request().termination, TerminationRequirement::Total);
+        checker.gate("crc32c_scalar == crc32c_fold", clock.elapsed(), || {
+            super::symbolic::simulation(
+                &s,
+                &raw,
+                &root,
+                [&image.file; 2],
+                super::symbolic::LratProfile::RupOnly,
+            )
+        })?;
         let stats = s.stats();
         println!(
             "  {path}: crc32c_scalar == crc32c_fold, CheckedEquivalence Total, {} checked term lemmas (9 + 2 transport), 2 refinements; peak live nodes={}, packed work={}, SAT gates={}, CDCL ticks={}, {:.2?}",

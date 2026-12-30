@@ -22,6 +22,7 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Debug)]
 pub struct Point {
     arena: u64,
     owner: Term,
@@ -114,7 +115,7 @@ pub struct Procedure<'a> {
     pub termination: TerminationStatus,
     /// Optional scheduling policy. It never participates in VC construction.
     pub partitioner: Option<super::Partitioner>,
-    pub(super) points: BTreeMap<BlockId, Point>,
+    pub(super) points: Arc<BTreeMap<BlockId, Point>>,
     pub(super) calls: BTreeMap<BlockId, CheckedInvocation>,
     pub(super) witnesses: WitnessEnvironment,
     assumptions: BTreeSet<String>,
@@ -211,7 +212,7 @@ impl<'a> Procedure<'a> {
             ensures: Clauses::default(),
             termination: TerminationStatus::Total,
             partitioner: None,
-            points: BTreeMap::new(),
+            points: Arc::default(),
             calls: BTreeMap::new(),
             witnesses: WitnessEnvironment::default(),
             assumptions,
@@ -246,7 +247,7 @@ impl<'a> Procedure<'a> {
     pub(super) fn preflight_ghost(&self, name: &str) -> Result<(), Error> {
         self.witnesses.unused(self.entry.ghosts(), name)?;
         self.exit.ghosts.vacant(name)?;
-        for (&block, point) in &self.points {
+        for (&block, point) in self.points.iter() {
             point.check_owner(self.arena, self.entry.ram, block)?;
             point.state.ghosts.vacant(name)?;
         }
@@ -271,7 +272,7 @@ impl<'a> Procedure<'a> {
             s.declare(&format!("exit.ghost.{name}"), sort),
             GhostRole::Local,
         );
-        for (block, point) in &mut self.points {
+        for (block, point) in Arc::make_mut(&mut self.points) {
             point.state.ghosts.insert_vacant(
                 name.clone(),
                 s.declare(&format!("bb{}.ghost.{name}", block.0), sort),
@@ -286,7 +287,7 @@ impl<'a> Procedure<'a> {
     pub fn point(&mut self, s: &mut Terms, block: BlockId) -> Result<&mut Point, Error> {
         self.arena(s)?;
         use std::collections::btree_map::Entry;
-        Ok(match self.points.entry(block) {
+        Ok(match Arc::make_mut(&mut self.points).entry(block) {
             Entry::Occupied(p) => {
                 p.get().check_owner(self.arena, self.entry.ram, block)?;
                 p.into_mut()
@@ -341,8 +342,7 @@ impl<'a> Procedure<'a> {
 
     fn point_existing_checked(&mut self, s: &Terms, block: BlockId) -> Result<&mut Point, Error> {
         self.arena(s)?;
-        let point = self
-            .points
+        let point = Arc::make_mut(&mut self.points)
             .get_mut(&block)
             .ok_or(Error::InvalidCut(block.0 as usize))?;
         point.check_owner(self.arena, self.entry.ram, block)?;
@@ -455,7 +455,7 @@ impl<'a> Procedure<'a> {
             }
         }
         self.ensures.validate(s, Some(&scope))?;
-        for (&block, p) in &self.points {
+        for (&block, p) in self.points.iter() {
             self.validate_point(block, p)?;
             let mut scope = entry.clone();
             scope.extend(p.state.variables(s));
@@ -788,6 +788,7 @@ impl<'a> Procedure<'a> {
             inhabitation,
             witnesses: self.witnesses.clone(),
             calls: self.calls.clone(),
+            points: Arc::clone(&self.points),
             ensures: self.ensures.clone(),
             layout: self.layout.clone(),
             assumptions,

@@ -335,6 +335,7 @@ mod tests {
         let mut cargo = Command::new(env!("CARGO"));
         cargo.env("CARGO_TARGET_DIR", &target).args([
             "build",
+            "--release",
             "--locked",
             "--offline",
             "--lib",
@@ -422,7 +423,10 @@ mod driver {
     use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
     use ir_image::elf;
     use ir_sat::{
-        proof::{AttemptBudget, BvVal, Exhaustion, Term, Work},
+        proof::{
+            AttemptBudget, BvVal, Exhaustion, RawExprArena, RawOp, RawSort, Term, Work,
+            export_v2::symbolic::{FixedImage, LratProfile, RawMemory, Standalone, fixed},
+        },
         receipt::{MachineKind, Program},
     };
     use std::{collections::BTreeMap, fs};
@@ -433,6 +437,7 @@ mod driver {
     const DST: u64 = 0x2000;
 
     struct Image {
+        checker: Standalone,
         elf: elf::Executable,
         symbols: BTreeMap<String, (u64, u64)>,
     }
@@ -592,6 +597,7 @@ mod driver {
     }
 
     struct Trace {
+        constants: BTreeMap<u64, u8>,
         source: Vec<Term>,
         entry: Vec<Term>,
         output: Vec<Term>,
@@ -636,6 +642,7 @@ mod driver {
         let mut output = entry.clone();
         let mut stack = fresh(128);
         let mut touches = Vec::new();
+        let mut constants = BTreeMap::new();
         call(src).project(program, s, budget, |s, at, a: Access, data| {
             assert_eq!(a.endian, Endian::Little);
             let n = usize::from(a.width.bits() / 8);
@@ -673,6 +680,7 @@ mod driver {
                 }
                 if elf.immutable_bytes(at, n) {
                     let bytes = &elf.bytes(at).expect("mapped rodata")[..n];
+                    constants.extend(bytes.iter().enumerate().map(|(j, &b)| (at + j as u64, b)));
                     return Ok(Some(
                         s.bv(BvVal::from_le_bytes(bytes, a.width.bits().into())),
                     ));
@@ -684,6 +692,7 @@ mod driver {
             )))
         })?;
         Ok(Trace {
+            constants,
             source,
             entry,
             output,
@@ -741,6 +750,81 @@ mod driver {
         )
     }
 
+    fn portable(
+        image: &Image,
+        name: &str,
+        s: &Solver,
+        p: &Program,
+        t: &Trace,
+        expected: &[Term],
+        mut req: FixedImage,
+    ) {
+        let (pc, size) = image.symbols[name];
+        let file = &image.elf.bytes(pc).expect("code")[..size as usize];
+        let fixed_call = call(t.source.len());
+        req.registers = [
+            (SYSV.args[0], fixed_call.arguments[0]),
+            (SYSV.args[1], DST),
+            (x86::RSP, SP),
+        ]
+        .into();
+        req.reads.extend([
+            (SP, 8),
+            (SP - 128, 128),
+            (SRC, t.source.len() as u64),
+            (DST, t.entry.len() as u64),
+        ]);
+        req.writes
+            .extend([(SP - 128, 128), (DST, t.entry.len() as u64)]);
+        req.data.extend(
+            RET.to_le_bytes()
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| (SP + i as u64, b)),
+        );
+        req.data.extend(&t.constants);
+        for &at in t.constants.keys() {
+            if let Some((base, len)) = req.reads.last_mut()
+                && *base + *len == at
+            {
+                *len += 1;
+            } else {
+                req.reads.push((at, 1));
+            }
+        }
+        for (base, bytes) in [(SRC, &t.source), (DST, &t.entry)] {
+            req.inputs
+                .extend(bytes.iter().enumerate().map(|(i, &t)| (base + i as u64, t)));
+        }
+        if let Some(raw) = &req.raw {
+            assert_eq!(
+                raw.outputs
+                    .iter()
+                    .map(|(_, x)| raw.expressions.sort(*x).unwrap().width().unwrap() as usize)
+                    .sum::<usize>(),
+                t.entry.len() * 8
+            );
+        } else {
+            assert_eq!(expected.len(), t.entry.len());
+        }
+        req.outputs.extend(
+            expected
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| (DST + i as u64, t)),
+        );
+        let packet = fixed(s, p, file, &req, LratProfile::RupOnly)
+            .unwrap_or_else(|e| panic!("{name}: export: {e:?}"));
+        image
+            .checker
+            .lifted(&packet)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        println!(
+            "W6 {name}: {} bytes, standalone ranked lifted proof",
+            packet.certificate.len()
+        );
+    }
+
     fn permutations(image: &Image) {
         let mut b = budget();
         let permutation =
@@ -780,6 +864,17 @@ mod driver {
             let claim = eq(&mut s, &trace.output, &expected);
             let model = witness(&mut s, &mut b, &trace, claim);
             assert_eq!(model.is_none(), good, "{name}");
+            if good {
+                portable(
+                    image,
+                    name,
+                    &s,
+                    &program,
+                    &trace,
+                    &expected,
+                    FixedImage::default(),
+                );
+            }
             let tags: Vec<_> = (0..src).map(|i| (i ^ (i >> 8)) as u8).collect();
             if vector {
                 let observed = replay(&image.elf, &program, &tags, &[0; 16]).expect("tag replay");
@@ -887,6 +982,41 @@ mod driver {
                 .multiset_violation
                 .as_ref()
                 .or(proof.ordering_violation.as_ref());
+            if model.is_none() {
+                let mut words: Vec<_> = trace
+                    .entry
+                    .chunks_exact(4)
+                    .map(|a| load(&mut s, a))
+                    .collect();
+                let mut stores = Vec::new();
+                for gate in &exchanges {
+                    let [a, b] = gate.wires;
+                    let (x, y) = (words[a], words[b]);
+                    let swap = match required {
+                        Signed => s.bvslt(y, x),
+                        Unsigned => s.bvult(y, x),
+                    };
+                    words[a] = s.ite(swap, y, x);
+                    words[b] = s.ite(swap, x, y);
+                    stores.extend([(words[a], vec![x, y]), (words[b], vec![x, y])]);
+                }
+                let mut expected = trace.entry.clone();
+                for (bytes, word) in expected.chunks_exact_mut(4).zip(words) {
+                    store(&mut s, bytes, word);
+                }
+                portable(
+                    image,
+                    name,
+                    &s,
+                    &program,
+                    &trace,
+                    &expected,
+                    FixedImage {
+                        stores,
+                        ..FixedImage::default()
+                    },
+                );
+            }
             let sample = [u32::MAX, 1, 0x80000000, 1, 0, 0x7fffffff];
             let input = model.map_or(&sample[..lanes], Vec::as_slice);
             let packed: Vec<_> = input.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -931,6 +1061,60 @@ mod driver {
         (acc, acc.map(|v| ((v * 3 + 16) >> 5).clamp(0, 255) as u8))
     }
 
+    // Keep centering and the accumulator ring in the raw statement. The
+    // live solver may distribute a centered product and reassociate it.
+    fn raw_gemm() -> Result<RawMemory, Error> {
+        use RawOp::*;
+        let mut raw = RawExprArena::new();
+        let byte = RawSort::bv(8)?;
+        let inputs: Vec<_> = (0..16)
+            .map(|i| (raw.declare("tile", byte), SRC + i))
+            .collect();
+        let [zero, two, three, five, half, max] =
+            [0, 2, 3, 5, 16, 255].map(|n| raw.bv(BvVal::from_u64(n, 32)));
+        let mut outputs = vec![];
+        let mut stores = vec![];
+        let mut tails = vec![];
+        let mut quantized = vec![];
+        for lane in 0..4 {
+            let (i, j) = (lane / 2, lane % 2);
+            let bias = raw.bv(BvVal::from_u64([11, (-13i32) as u32 as u64][j], 32));
+            let mut acc = bias;
+            for k in 0..4 {
+                let a = raw.apply(Sext(24), &[inputs[i * 4 + k].0.expr()])?;
+                let b = raw.apply(Zext(24), &[inputs[8 + k * 2 + j].0.expr()])?;
+                let x = raw.apply(Add, &[a, two])?;
+                let y = raw.apply(Sub, &[b, three])?;
+                let product = raw.apply(Mul, &[x, y])?;
+                acc = raw.apply(Add, &[acc, product])?;
+                if k == 1 {
+                    stores.push((acc, vec![]));
+                }
+            }
+            tails.push((acc, vec![]));
+            let scaled = raw.apply(Mul, &[acc, three])?;
+            let nearest = raw.apply(Add, &[scaled, half])?;
+            let value = raw.apply(AShr, &[nearest, five])?;
+            let low = raw.apply(Slt, &[value, zero])?;
+            let high = raw.apply(Slt, &[max, value])?;
+            let cap = raw.apply(Ite, &[high, max, value])?;
+            let clamp = raw.apply(Ite, &[low, zero, cap])?;
+            let result = raw.apply(Extract { hi: 7, lo: 0 }, &[clamp])?;
+            outputs.extend([
+                (DST + lane as u64 * 4, acc),
+                (DST + 16 + lane as u64, result),
+            ]);
+            quantized.push((result, vec![acc]));
+        }
+        stores.extend(tails);
+        stores.extend(quantized);
+        Ok(RawMemory {
+            expressions: raw,
+            inputs,
+            outputs,
+            stores,
+        })
+    }
     fn gemm(image: &Image) {
         let mut b = budget();
         let bias = [word(11), word(-13)];
@@ -1012,6 +1196,13 @@ mod driver {
             let claim = eq(&mut s, &trace.output[16..], &expected);
             let model = witness(&mut s, &mut b, &trace, claim);
             assert_eq!(model.is_none(), name == "gemm", "{name}");
+            if name == "gemm" {
+                let req = FixedImage {
+                    raw: Some(raw_gemm().expect("pre-rewrite GEMM")),
+                    ..FixedImage::default()
+                };
+                portable(image, name, &s, &program, &trace, &[], req);
+            }
             let (input, initial) = model.unwrap_or_else(|| {
                 (
                     vec![0, 255, 1, 128, 127, 7, 10, 8, 2, 4, 0, 9, 180, 4, 1, 200],
@@ -1166,7 +1357,11 @@ mod driver {
             .into_iter()
             .map(|symbol| (symbol.name.to_owned(), (symbol.address, symbol.size)))
             .collect();
-        let image = Image { elf, symbols };
+        let image = Image {
+            elf,
+            symbols,
+            checker: Standalone::build().expect("standalone checker"),
+        };
         projection_guards();
         permutations(&image);
         sorting(&image);

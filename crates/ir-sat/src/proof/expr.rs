@@ -58,7 +58,7 @@ impl RawSort {
         Ok(Self::Bv(NonZeroU16::new(width).ok_or(Error::InvalidTerm)?))
     }
 
-    fn width(self) -> Result<u16, Error> {
+    pub fn width(self) -> Result<u16, Error> {
         if let Self::Bv(w) = self {
             Ok(w.get())
         } else {
@@ -237,14 +237,23 @@ pub enum RawKind {
 pub struct RawNode {
     pub sort: RawSort,
     pub kind: RawKind,
-    // All operations have arity at most three. No allocation per operand list.
-    args: [ExprId; 3],
-    arity: u8,
+    args: Arguments,
+}
+
+// The public scalar grammar has at most three operands. Only private
+// symbolic checker frames need ordered variadic And/Or occurrences.
+#[derive(Debug, Eq, PartialEq, Hash)]
+enum Arguments {
+    Inline([ExprId; 3], u8),
+    Frame(Box<[ExprId]>),
 }
 
 impl RawNode {
     pub fn args(&self) -> &[ExprId] {
-        &self.args[..self.arity as usize]
+        match &self.args {
+            Arguments::Inline(args, n) => &args[..*n as usize],
+            Arguments::Frame(args) => args,
+        }
     }
 }
 
@@ -295,13 +304,14 @@ impl RawExprArena {
 
     fn insert(&mut self, sort: RawSort, kind: RawKind, args: &[ExprId]) -> ExprId {
         let fresh = matches!(kind, RawKind::Declaration(_) | RawKind::Bound(_));
-        let mut node = RawNode {
-            sort,
-            kind,
-            args: [ExprId { arena: 0, index: 0 }; 3],
-            arity: args.len() as u8,
+        let args = if args.len() <= 3 {
+            let mut short = [ExprId { arena: 0, index: 0 }; 3];
+            short[..args.len()].copy_from_slice(args);
+            Arguments::Inline(short, args.len() as u8)
+        } else {
+            Arguments::Frame(args.into())
         };
-        node.args[..args.len()].copy_from_slice(args);
+        let node = RawNode { sort, kind, args };
         if !fresh && let Some(&id) = self.intern.get(&node) {
             return id;
         }
@@ -351,6 +361,18 @@ impl RawExprArena {
         }
         let sort = op.result(&sorts[..args.len()])?;
         Ok(self.insert(sort, RawKind::Apply(op), args))
+    }
+
+    pub(super) fn frame(&mut self, op: RawOp, args: &[ExprId]) -> Result<ExprId, Error> {
+        if args.len() > 2 && matches!(op, RawOp::And | RawOp::Or) {
+            for &id in args {
+                if self.sort(id)? != RawSort::Bool {
+                    return Err(Error::InvalidTerm);
+                }
+            }
+            return Ok(self.insert(RawSort::Bool, RawKind::Apply(op), args));
+        }
+        self.apply(op, args)
     }
 
     /// Dense, child-first IDs allow an iterative mark followed by a linear
@@ -415,12 +437,21 @@ impl RawExprArena {
                     .copied()
                     .unwrap_or_else(|| s.declare(name, n.sort.solver_sort())),
                 RawKind::Apply(op) => {
+                    let args = n.args();
                     let child =
-                        |i: usize| lowering.lookup(n.args[i].index).expect("topological child");
+                        |i: usize| lowering.lookup(args[i].index).expect("topological child");
                     let a = child(0);
-                    match n.arity {
+                    match args.len() {
                         1 => op.lower(s, &[a]),
                         2 => op.lower(s, &[a, child(1)]),
+                        _ if matches!(op, RawOp::And | RawOp::Or) => {
+                            let roots: Vec<_> = (0..args.len()).map(child).collect();
+                            if *op == RawOp::And {
+                                s.and(&roots)
+                            } else {
+                                s.or(&roots)
+                            }
+                        }
                         _ => op.lower(s, &[a, child(1), child(2)]),
                     }
                 }
@@ -660,14 +691,15 @@ impl CheckedSubstitution {
             } else if let Some(&replacement) = self.pairs.get(&id) {
                 replacement
             } else if let RawKind::Apply(op) = node.kind {
-                let mut args = node.args;
-                for a in &mut args[..node.arity as usize] {
-                    *a = result[a.index as usize].expect("topological child");
+                let mut args = [id; 3];
+                let args = &mut args[..node.args().len()];
+                for (a, child) in args.iter_mut().zip(node.args()) {
+                    *a = result[child.index as usize].expect("topological child");
                 }
-                if args == node.args {
+                if args == node.args() {
                     id
                 } else {
-                    raw.apply(op, &args[..node.arity as usize])?
+                    raw.apply(op, args)?
                 }
             } else {
                 id
