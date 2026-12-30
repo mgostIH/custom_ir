@@ -927,6 +927,7 @@ fn coordinator_enforces_verified_replay_witness_resolution_and_checklist_binding
     ));
     assert!(!cap_zero.has_pending_dfa_revision());
     assert_eq!(cap_zero.dfa_revisions(), 0);
+    assert!(cap_zero.persistent_blocker().is_some());
 
     // Genuine paired implementation mismatch rejects aliased arena and publishes
     // valid discrepancy without revising the DFA.
@@ -956,7 +957,12 @@ fn coordinator_enforces_verified_replay_witness_resolution_and_checklist_binding
         CoordinatorAction::PublishDiscrepancy {
             replay_trace_id: 77,
             input_word: bad_word,
+            word_bytes: arena.get(bad_word).expect("bytes").into(),
         }
+    );
+    assert_eq!(
+        coord.open_discrepancy(),
+        Some((77, bad_word, arena.get(bad_word).expect("bytes")))
     );
     assert_eq!(
         coord.seal_if_closed(rel, good_chk),
@@ -1182,4 +1188,188 @@ fn horn_critical_pair_breaks_source_join_and_duplicate_sample_not_truncated() {
     catalog.populate(dup.points(), &[]);
     assert!(!catalog.is_truncated());
     assert_eq!(catalog.candidates_seen(), 1);
+}
+
+#[test]
+fn coordinator_records_persistent_blocker_on_budget_exhaustion_for_valid_counterexample() {
+    let (mut arena, frozen) = make_frozen_utf8(40);
+    let bad_word = arena.intern(&[0xc0, 0xaf]).expect("intern");
+    let replay = VerifiedScalarReplay::from_entry_replay(55, bad_word, &arena, |_| true)
+        .expect("replay");
+    let rel = CandidateRelation {
+        dfa: {
+            let (spec_id, content_hash) = frozen.identity();
+            DfaIdentity {
+                spec_id,
+                content_hash,
+            }
+        },
+        invariant_epoch: 0,
+        suffix_epoch: 0,
+        mode: RelationMode::ConjunctiveFixed {
+            classifier: vec![Some(StateId(0))],
+            feature_evals: vec![BitSet::new(1, true)],
+            kept_predicates: Default::default(),
+            accepted_memberships: 0,
+        },
+        unclassified_is_bottom: true,
+    };
+    let chk = ObligationChecklist {
+        relation_digest: rel.digest(),
+        entry_closed: true,
+        transition_closed: true,
+        exit_closed: true,
+        progress_closed: true,
+        unclassified_reachable: 0,
+    };
+
+    // Bogus counterexample at max_iterations == 0 must NOT poison sealing.
+    let mut iter_cap = FrozenDfaCoordinator::new(
+        FrozenReference::new(frozen.clone(), 1),
+        CoordinatorBudget {
+            max_iterations: 0,
+            ..CoordinatorBudget::default()
+        },
+    );
+    assert!(matches!(
+        iter_cap.handle_request(
+            RefinementRequest::ScalarLanguageMismatch {
+                replay: replay.clone(),
+                dfa_accepts: false,
+                origin: PointOrigin::EntryReplay(999),
+            },
+            &arena,
+        ),
+        CoordinatorAction::StopWithBlocker { .. }
+    ));
+    assert!(iter_cap.seal_if_closed(rel.clone(), chk).is_ok());
+
+    // Valid counterexample at max_iterations == 0 MUST record a persistent blocker.
+    assert!(matches!(
+        iter_cap.handle_request(
+            RefinementRequest::ScalarLanguageMismatch {
+                replay: replay.clone(),
+                dfa_accepts: false,
+                origin: PointOrigin::EntryReplay(55),
+            },
+            &arena,
+        ),
+        CoordinatorAction::StopWithBlocker { .. }
+    ));
+    assert!(matches!(
+        iter_cap.seal_if_closed(rel.clone(), chk),
+        Err(SealError::PersistentBlocker { .. })
+    ));
+
+    // Valid counterexample hitting max_dfa_revisions == 0 MUST block sealing.
+    let mut rev_cap = FrozenDfaCoordinator::new(
+        FrozenReference::new(frozen, 2),
+        CoordinatorBudget {
+            max_dfa_revisions: 0,
+            ..CoordinatorBudget::default()
+        },
+    );
+    assert!(matches!(
+        rev_cap.handle_request(
+            RefinementRequest::ScalarLanguageMismatch {
+                replay,
+                dfa_accepts: false,
+                origin: PointOrigin::EntryReplay(55),
+            },
+            &arena,
+        ),
+        CoordinatorAction::StopWithBlocker {
+            component: CoordinatorComponent::DfaLearner,
+            ..
+        }
+    ));
+    assert!(matches!(
+        rev_cap.seal_if_closed(rel, chk),
+        Err(SealError::PersistentBlocker { .. })
+    ));
+
+    // Valid ImplementationMismatch at max_iterations == 0 retains pinned bytes and blocks sealing.
+    let mismatch =
+        VerifiedPairedMismatch::from_paired_replay(66, bad_word, &arena, |_| false, |_| true)
+            .expect("mismatch");
+    let (_, frozen2) = make_frozen_utf8(40);
+    let mut disc_cap = FrozenDfaCoordinator::new(
+        FrozenReference::new(frozen2, 3),
+        CoordinatorBudget {
+            max_iterations: 0,
+            ..CoordinatorBudget::default()
+        },
+    );
+    assert!(matches!(
+        disc_cap.handle_request(
+            RefinementRequest::ImplementationMismatch { mismatch },
+            &arena,
+        ),
+        CoordinatorAction::StopWithBlocker { .. }
+    ));
+    assert_eq!(
+        disc_cap.open_discrepancy(),
+        Some((66, bad_word, arena.get(bad_word).expect("bytes")))
+    );
+    assert!(matches!(
+        disc_cap.seal_if_closed(
+            CandidateRelation {
+                dfa: disc_cap.reference().identity(),
+                invariant_epoch: 0,
+                suffix_epoch: 0,
+                mode: RelationMode::ConjunctiveFixed {
+                    classifier: vec![Some(StateId(0))],
+                    feature_evals: vec![BitSet::new(1, true)],
+                    kept_predicates: Default::default(),
+                    accepted_memberships: 0,
+                },
+                unclassified_is_bottom: true,
+            },
+            ObligationChecklist {
+                relation_digest: 0,
+                entry_closed: true,
+                transition_closed: true,
+                exit_closed: true,
+                progress_closed: true,
+                unclassified_reachable: 0,
+            },
+        ),
+        Err(SealError::PersistentBlocker { .. })
+    ));
+}
+
+#[test]
+fn deep_predicate_hash_is_iterative_and_widening_respects_horn_work_limit() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut expr = PredicateExpr::ByteZero { slot: 0 };
+    for _ in 0..2000 {
+        expr = PredicateExpr::Not(Box::new(expr));
+    }
+    let mut h1 = DefaultHasher::new();
+    expr.hash(&mut h1);
+    let mut h2 = DefaultHasher::new();
+    expr.hash(&mut h2);
+    assert_eq!(h1.finish(), h2.finish());
+
+    let phase = PhaseKey(31);
+    let mut store = IceConstraintStore::new(dfa_id(1, 31), 1, 2, IceLimits::default()).expect("ok");
+    store
+        .add_point(phase, None, &[0x41, 0x42], &[], Some(true), PointOrigin::EntryReplay(1))
+        .expect("ok");
+    let tight = RefinementConfig {
+        horn: HornConfig {
+            max_work: 5,
+            ..HornConfig::default()
+        },
+        widening: WideningLimits::default(),
+        max_feature_additions: 4,
+    };
+    assert!(matches!(
+        refine_with_horn_and_widening(&store, &[], &[], &[], tight).expect("ok"),
+        Err(DiscoveryBlocker::BudgetExceeded {
+            component: "ice_vocabulary",
+            ..
+        })
+    ));
 }

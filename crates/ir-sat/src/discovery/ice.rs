@@ -1022,30 +1022,40 @@ impl IceConstraintStore {
                 }
             }
 
-            // Enqueue unconditional consequences directly from (step.point, step.class),
-            // skipping destinations provably excluded on this phase.
+            // Enqueue unconditional consequences directly from (step.point, step.class).
+            // Never erase an established implication whose destination carries MayExclude:
+            // an accepted antecedent forcing an excluded destination is a contradiction.
             if let Some(edge_indices) = by_src_pc.get(&(step.point, step.class)) {
                 for &idx in edge_indices {
                     if !charge(&mut work, 1) {
                         return Ok(Stage1Outcome::BudgetExhausted { work });
                     }
                     let stored = &self.constraints[idx];
-                    if let IceConstraint::Implies(edge) = stored.constraint
-                        && !excluded.contains_key(&edge.destination)
-                        && !accepted.contains_key(&(edge.destination, edge.destination_class))
-                    {
-                        let next_idx = nodes.len();
-                        nodes.push(DerivationStep {
-                            point: edge.destination,
-                            class: edge.destination_class,
-                            reason: ActivationReason::Implication {
+                    if let IceConstraint::Implies(edge) = stored.constraint {
+                        if let Some(&excl_id) = excluded.get(&edge.destination) {
+                            let dst_phase = self.points[edge.destination.0 as usize].phase;
+                            return Ok(Stage1Outcome::ExcludedConflict {
                                 constraint: stored.id,
-                                from_point: step.point,
-                                from_class: step.class,
-                                parent_node: node_idx,
-                            },
-                        });
-                        queue.push_back(next_idx);
+                                exclusion: excl_id,
+                                point: edge.destination,
+                                class: edge.destination_class,
+                                phase: dst_phase,
+                            });
+                        }
+                        if !accepted.contains_key(&(edge.destination, edge.destination_class)) {
+                            let next_idx = nodes.len();
+                            nodes.push(DerivationStep {
+                                point: edge.destination,
+                                class: edge.destination_class,
+                                reason: ActivationReason::Implication {
+                                    constraint: stored.id,
+                                    from_point: step.point,
+                                    from_class: step.class,
+                                    parent_node: node_idx,
+                                },
+                            });
+                            queue.push_back(next_idx);
+                        }
                     }
                 }
             }

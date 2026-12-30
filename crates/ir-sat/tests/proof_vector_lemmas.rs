@@ -231,3 +231,34 @@ fn raw_sign_bits_miss_low_bit_errors() -> Result<(), Error> {
     reject(&raw, converted);
     Ok(())
 }
+
+#[test]
+fn vector_library_enforces_combined_retained_bytes_across_cached_lemmas() -> Result<(), Error> {
+    let mut raw1 = RawExprArena::new();
+    let mut solver1 = Solver::new();
+    let mut unlimited = AttemptBudget::new(Work::UNLIMITED, u64::MAX);
+    let mut measure = CheckedVectorLemmaLibrary::new(&mut raw1, &mut solver1, &mut unlimited);
+    measure.prove(History { distance: 1 })?;
+    let one = measure.retained_bytes();
+    assert!(one > 0);
+    measure.prove(History { distance: 2 })?;
+    let two = measure.retained_bytes();
+    assert!(two > one);
+
+    // Budget fits one cached lemma, but must reject the second live entry.
+    let mut raw2 = RawExprArena::new();
+    let mut solver2 = Solver::new();
+    let mut tight = AttemptBudget::new(Work::UNLIMITED, u64::MAX).with_peaks(Peaks {
+        live_nodes: u64::MAX,
+        retained_bytes: one,
+    });
+    let mut lib = CheckedVectorLemmaLibrary::new(&mut raw2, &mut solver2, &mut tight);
+    lib.prove(History { distance: 1 })?;
+    // Re-reading the cached entry stays within the limit.
+    lib.prove(History { distance: 1 })?;
+    assert_eq!(
+        lib.prove(History { distance: 2 }).expect_err("combined footprint exceeds cap"),
+        Error::Resource(Exhaustion::BudgetExceeded("retained_bytes"))
+    );
+    Ok(())
+}

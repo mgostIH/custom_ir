@@ -257,29 +257,74 @@ pub fn refine_with_horn_and_widening(
     if initial_features.len() > store.limits().max_features {
         return Err(IceError::CapacityExceeded("initial feature count exceeds limit"));
     }
+    let mut remaining_work = config.horn.max_work;
+    let charge_work = |rem: &mut usize, cost: usize| -> bool {
+        if *rem < cost {
+            *rem = 0;
+            false
+        } else {
+            *rem -= cost;
+            true
+        }
+    };
+
+    let mut feature_costs: Vec<usize> = Vec::with_capacity(initial_features.len());
     for expr in initial_features {
-        if expr.depth() > MAX_EXPR_DEPTH {
+        let Some((depth, nodes)) = expr.depth_and_cost_bounded(remaining_work) else {
+            return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                component: "ice_vocabulary",
+                reason: "initial feature inspection work exhausted",
+            }));
+        };
+        if !charge_work(&mut remaining_work, nodes) {
+            return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                component: "ice_vocabulary",
+                reason: "initial feature inspection work exhausted",
+            }));
+        }
+        if depth > MAX_EXPR_DEPTH {
             return Err(IceError::ExpressionDepthExceeded);
         }
+        feature_costs.push(nodes);
     }
     let mut catalog = VocabularyCatalog::new(config.widening);
-    catalog.populate(store.points(), extra_byte_values);
+    if !catalog.populate_with_work(store.points(), extra_byte_values, &mut remaining_work) {
+        return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+            component: "ice_vocabulary",
+            reason: "grammar enumeration work exhausted",
+        }));
+    }
     let catalog_truncated = catalog.is_truncated();
 
+    let retained = catalog.retained_ordered();
+    if !charge_work(&mut remaining_work, retained.len()) {
+        return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+            component: "ice_vocabulary",
+            reason: "vocabulary merge work exhausted",
+        }));
+    }
     let mut feature_exprs: Vec<PredicateExpr> = initial_features.to_vec();
-    for expr in catalog.retained_ordered() {
+    for expr in retained {
         if feature_exprs.len() >= store.limits().max_features {
             break;
         }
         if !feature_exprs.contains(&expr) {
+            feature_costs.push(expr.node_cost());
             feature_exprs.push(expr);
         }
     }
 
-    let feature_evals: Vec<BitSet> = feature_exprs
-        .iter()
-        .map(|expr| expr.eval_all(store.points()))
-        .collect();
+    let mut feature_evals: Vec<BitSet> = Vec::with_capacity(feature_exprs.len());
+    for (expr, &cost) in feature_exprs.iter().zip(feature_costs.iter()) {
+        let eval_work = 1usize.saturating_add(store.points().len().saturating_mul(cost));
+        if !charge_work(&mut remaining_work, eval_work) {
+            return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                component: "ice_vocabulary",
+                reason: "initial feature evaluation work exhausted",
+            }));
+        }
+        feature_evals.push(expr.eval_all(store.points()));
+    }
 
     let mut active: Vec<FeatureId> = Vec::with_capacity(initial_features.len());
     for i in 0..initial_features.len().min(feature_exprs.len()) {
@@ -291,8 +336,23 @@ pub fn refine_with_horn_and_widening(
     let mut attempted: Vec<FeatureId> = active.clone();
 
     for step in 0..=config.max_feature_additions {
-        match solve_horn_partition(store, &active, &feature_evals, config.horn)? {
-            HornOutcome::Consistent { partition, .. } => {
+        let horn_cfg = HornConfig {
+            max_work: remaining_work,
+            ..config.horn
+        };
+        match solve_horn_partition(store, &active, &feature_evals, horn_cfg)? {
+            HornOutcome::Consistent { partition, work } => {
+                remaining_work = remaining_work.saturating_sub(work);
+                let per_state_cost = active
+                    .iter()
+                    .fold(1usize, |acc, fid| acc.saturating_add(feature_costs[fid.0 as usize]));
+                let cov_work = reachable_states.len().saturating_mul(per_state_cost);
+                if !charge_work(&mut remaining_work, cov_work) {
+                    return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                        component: "ice_horn",
+                        reason: "reachable coverage check work exhausted",
+                    }));
+                }
                 // Reuse `HornPartition::check_reachable_coverage` so multi-class
                 // and unseen reachable cells are both rejected identically.
                 let keys: Vec<(PhaseKey, FeatureKey)> = reachable_states
@@ -335,7 +395,8 @@ pub fn refine_with_horn_and_widening(
                     unclassified_is_bottom: true,
                 }));
             }
-            HornOutcome::Conflict { conflict, .. } => {
+            HornOutcome::Conflict { conflict, work } => {
+                remaining_work = remaining_work.saturating_sub(work);
                 let Some(next_fid) =
                     select_separating_feature(&conflict, &active, &feature_evals)
                 else {
@@ -360,8 +421,9 @@ pub fn refine_with_horn_and_widening(
                 point,
                 class,
                 phase,
-                ..
+                work,
             } => {
+                let _ = work;
                 return Ok(Err(DiscoveryBlocker::ExcludedConflict {
                     constraint,
                     exclusion,

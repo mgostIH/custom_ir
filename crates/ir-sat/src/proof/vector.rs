@@ -50,6 +50,7 @@ pub struct CheckedVectorLemmaLibrary<'a> {
     solver: &'a mut Solver,
     budget: &'a mut AttemptBudget,
     lemmas: BTreeMap<VectorEquation, CheckedTermLemma>,
+    retained_bytes: u64,
 }
 
 impl<'a> CheckedVectorLemmaLibrary<'a> {
@@ -63,6 +64,7 @@ impl<'a> CheckedVectorLemmaLibrary<'a> {
             solver,
             budget,
             lemmas: BTreeMap::new(),
+            retained_bytes: 0,
         }
     }
 
@@ -78,23 +80,44 @@ impl<'a> CheckedVectorLemmaLibrary<'a> {
                     checker_work: 1,
                     ..Work::default()
                 })?;
-                self.budget.reserve(
-                    Work::default(),
-                    Peaks {
-                        live_nodes: self.solver.len() as u64,
-                        retained_bytes: (size_of::<CheckedTermLemma>()
-                            + size_of::<TypedParameter>())
-                            as u64,
-                    },
-                )?;
-                let statement = equation.build(&mut StatementBuilder {
-                    raw: self.raw,
-                    budget: Some(self.budget),
+                let prior = usize::try_from(self.retained_bytes)
+                    .map_err(|_| Error::Resource(Exhaustion::BudgetExceeded("retained_bytes")))?;
+                let min_entry_bytes = (size_of::<VectorEquation>()
+                    + size_of::<CheckedTermLemma>()
+                    + size_of::<TypedParameter>()) as u64;
+                let (lemma, entry_bytes) = self.budget.with_retained(prior, |budget| {
+                    budget.reserve(
+                        Work::default(),
+                        Peaks {
+                            live_nodes: self.solver.len() as u64,
+                            retained_bytes: min_entry_bytes,
+                        },
+                    )?;
+                    let statement = equation.build(&mut StatementBuilder {
+                        raw: self.raw,
+                        budget: Some(budget),
+                    })?;
+                    let lemma =
+                        statement.prove_with_budget(self.raw, self.solver, &[], budget)?;
+                    let entry_bytes = (size_of::<VectorEquation>() as u64)
+                        .saturating_add(lemma.retained_bytes() as u64);
+                    budget.reserve(
+                        Work::default(),
+                        Peaks {
+                            live_nodes: self.solver.len() as u64,
+                            retained_bytes: entry_bytes,
+                        },
+                    )?;
+                    Ok((lemma, entry_bytes))
                 })?;
-                let lemma = statement.prove_with_budget(self.raw, self.solver, &[], self.budget)?;
+                self.retained_bytes = self.retained_bytes.saturating_add(entry_bytes);
                 slot.insert(lemma)
             }
         })
+    }
+
+    pub fn retained_bytes(&self) -> u64 {
+        self.retained_bytes
     }
 
     pub fn into_lemmas(self) -> BTreeMap<VectorEquation, CheckedTermLemma> {

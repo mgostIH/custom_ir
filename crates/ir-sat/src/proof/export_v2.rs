@@ -85,14 +85,26 @@ fn instruction(
     let mut results = Vec::new();
     let mut access = Vec::new();
     match inst.op {
-        Op::ReadReg(r, _) => results.push(
-            state
+        Op::ReadReg(r, w) => {
+            let val = state
                 .registers
                 .get(&r)
-                .ok_or_else(|| format!("unbound {r:?}"))?
-                .clone(),
-        ),
-        Op::WriteReg(r, _) => {
+                .ok_or_else(|| format!("unbound {r:?}"))?;
+            if val.width() != w {
+                return Err(format!(
+                    "register {r:?} width mismatch: expected {w:?}, got {:?}",
+                    val.width()
+                ));
+            }
+            results.push(val.clone());
+        }
+        Op::WriteReg(r, w) => {
+            if args[0].width() != w {
+                return Err(format!(
+                    "write register {r:?} width mismatch: expected {w:?}, got {:?}",
+                    args[0].width()
+                ));
+            }
             *state
                 .registers
                 .get_mut(&r)
@@ -101,13 +113,20 @@ fn instruction(
         Op::ReadMem(a) | Op::WriteMem(a) => {
             let base = args[0].low_u64();
             let store = matches!(inst.op, Op::WriteMem(_));
+            let byte_len = usize::from(a.width.bits() / 8);
             if store {
                 access = args[1].to_le_bytes();
+                if access.len() < byte_len {
+                    return Err(format!(
+                        "store operand width mismatch: expected {byte_len} bytes, got {}",
+                        access.len()
+                    ));
+                }
                 if a.endian == Endian::Big {
                     access.reverse();
                 }
             }
-            for i in 0..usize::from(a.width.bits() / 8) {
+            for i in 0..byte_len {
                 let address = base.checked_add(i as u64).ok_or("address wrap")?;
                 let cell = state
                     .memory
@@ -175,6 +194,16 @@ impl Run<'_> {
         let verified = VerifiedFunction::verify(f).map_err(|e| e.to_string())?;
         if f.params.len() != state.parameters.len() {
             return Err("entry parameter count".into());
+        }
+        for (binding, value) in f.params.iter().zip(&state.parameters) {
+            if binding.width != value.width() {
+                return Err(format!(
+                    "entry parameter {:?} width mismatch: expected {:?}, got {:?}",
+                    binding.id,
+                    binding.width,
+                    value.width()
+                ));
+            }
         }
         let mut values = f
             .params

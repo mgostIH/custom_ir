@@ -180,6 +180,23 @@ fn refute(s: &mut Solver, roots: &[Term], attempt: &mut AttemptBudget) -> Result
     }
 }
 
+pub(super) fn lemma_retained_bytes(parameters: usize, premises: usize, dependencies: usize) -> usize {
+    size_of::<CheckedTermLemma>()
+        + parameters * size_of::<TypedParameter>()
+        + premises * size_of::<ExprId>()
+        + dependencies * size_of::<TheoremId>()
+}
+
+impl CheckedTermLemma {
+    pub(super) fn retained_bytes(&self) -> usize {
+        lemma_retained_bytes(
+            self.statement.parameters.len(),
+            self.statement.premises.len(),
+            self.dependencies.len(),
+        )
+    }
+}
+
 impl LemmaStatement {
     /// A dependency is an already checked instance, never a caller-supplied
     /// equality. Its entire local context must be among this theorem's premises.
@@ -226,10 +243,11 @@ impl LemmaStatement {
             roots.extend(instance.substitution.iter().map(|&(_, v)| v));
         }
         let order = scoped_order(raw, &roots, Some(&scope))?;
-        let lemma_bytes = size_of::<CheckedTermLemma>()
-            + self.parameters.len() * size_of::<TypedParameter>()
-            + self.premises.len() * size_of::<ExprId>()
-            + dependencies.len() * size_of::<TheoremId>();
+        let lemma_bytes = lemma_retained_bytes(
+            self.parameters.len(),
+            self.premises.len(),
+            dependencies.len(),
+        );
         attempt.reserve(
             Work::default(),
             super::Peaks {

@@ -92,7 +92,7 @@ fn compiled_originals_and_shared_finishes() -> Result<(), Box<dyn std::error::Er
     let libs = target.join("debug");
     let driver = dir.0.join("driver");
     let mut cargo = Command::new(env!("CARGO"));
-    cargo.args(["build", "--locked", "--offline", "--lib"]);
+    cargo.args(["build", "--locked", "--offline", "--lib", "--message-format=json"]);
     let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
     rustc.args(["--edition=2024", "-Dwarnings"]);
     for package in [
@@ -111,23 +111,64 @@ fn compiled_originals_and_shared_finishes() -> Result<(), Box<dyn std::error::Er
             .arg("--extern")
             .arg(format!("{name}={}", path.display()));
     }
-    run(&mut cargo);
-    // Cargo supports both a common deps/ and per-unit build/*/*/out/
-    // directories. Supply the dependency search path for the active layout.
+    let output = cargo.output().expect("build utf8 driver libraries");
+    assert!(
+        output.status.success(),
+        "cargo build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Supply only the active dependency search paths emitted by Cargo so old
+    // cached build/*/*/out directories on a shared target dir cannot overflow
+    // the linker's command-line limit (ARG_MAX).
     let deps = libs.join("deps");
     if deps.is_dir() {
         rustc.arg("-L").arg(deps);
     } else {
-        for package in fs::read_dir(libs.join("build"))? {
-            let path = package?.path();
-            if path.is_dir() {
-                for unit in fs::read_dir(path)? {
-                    let output = unit?.path().join("out");
-                    if output.is_dir() {
-                        rustc.arg("-L").arg(output);
+        let mut search_dirs = std::collections::BTreeSet::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if !line.contains("\"reason\":\"compiler-artifact\"") {
+                continue;
+            }
+            let Some(pos) = line.find("\"filenames\":[") else {
+                continue;
+            };
+            let rest = &line[pos + "\"filenames\":[".len()..];
+            let Some(end) = rest.find(']') else {
+                continue;
+            };
+            let mut chars = rest[..end].chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch != '"' {
+                    continue;
+                }
+                let mut item = String::new();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        if let Some(esc) = chars.next() {
+                            item.push(esc);
+                        }
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        item.push(c);
                     }
                 }
+                let artifact = Path::new(&item);
+                if artifact
+                    .extension()
+                    .is_some_and(|e| e == "rlib" || e == "so" || e == "rmeta")
+                    && let Some(parent) = artifact.parent()
+                {
+                    search_dirs.insert(parent.to_path_buf());
+                }
             }
+        }
+        assert!(
+            !search_dirs.is_empty(),
+            "no active artifact search paths returned by cargo build"
+        );
+        for search in search_dirs {
+            rustc.arg("-L").arg(search);
         }
     }
     run(rustc

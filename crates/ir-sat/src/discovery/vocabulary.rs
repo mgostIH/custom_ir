@@ -28,7 +28,7 @@ pub enum GrammarTier {
 
 pub const MAX_EXPR_DEPTH: usize = 32;
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PredicateExpr {
     /// G0: exact byte equality on `machine[slot]`.
     ByteEq { slot: usize, value: u8 },
@@ -65,6 +65,94 @@ pub enum PredicateExpr {
         lo: u8,
         hi: u8,
     },
+}
+
+impl std::hash::Hash for PredicateExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Iterative traversal matching `mix_hash` so deeply nested public
+        // expressions never overflow the call stack.
+        let mut stack: Vec<&PredicateExpr> = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::ByteEq { slot, value } => {
+                    state.write_u8(1);
+                    state.write_usize(*slot);
+                    state.write_u8(*value);
+                }
+                Self::ImportBit { bit } => {
+                    state.write_u8(2);
+                    state.write_usize(*bit);
+                }
+                Self::ByteZero { slot } => {
+                    state.write_u8(3);
+                    state.write_usize(*slot);
+                }
+                Self::ByteMaskNonZero { slot, mask } => {
+                    state.write_u8(4);
+                    state.write_usize(*slot);
+                    state.write_u8(*mask);
+                }
+                Self::HighNibbleEq { slot, nibble } => {
+                    state.write_u8(5);
+                    state.write_usize(*slot);
+                    state.write_u8(*nibble);
+                }
+                Self::LowNibbleEq { slot, nibble } => {
+                    state.write_u8(6);
+                    state.write_usize(*slot);
+                    state.write_u8(*nibble);
+                }
+                Self::ByteGe { slot, threshold } => {
+                    state.write_u8(7);
+                    state.write_usize(*slot);
+                    state.write_u8(*threshold);
+                }
+                Self::ByteRange { slot, lo, hi } => {
+                    state.write_u8(8);
+                    state.write_usize(*slot);
+                    state.write_u8(*lo);
+                    state.write_u8(*hi);
+                }
+                Self::SlotsEq { a, b } => {
+                    state.write_u8(9);
+                    state.write_usize(*a);
+                    state.write_usize(*b);
+                }
+                Self::SlotsLt { a, b } => {
+                    state.write_u8(10);
+                    state.write_usize(*a);
+                    state.write_usize(*b);
+                }
+                Self::Not(inner) => {
+                    state.write_u8(11);
+                    stack.push(inner);
+                }
+                Self::And(a, b) => {
+                    state.write_u8(12);
+                    stack.push(b);
+                    stack.push(a);
+                }
+                Self::Or(a, b) => {
+                    state.write_u8(13);
+                    stack.push(b);
+                    stack.push(a);
+                }
+                Self::XorMaskNonZero { a, b, mask } => {
+                    state.write_u8(14);
+                    state.write_usize(*a);
+                    state.write_usize(*b);
+                    state.write_u8(*mask);
+                }
+                Self::MaskedRange { slot, mask, lo, hi } => {
+                    state.write_u8(15);
+                    state.write_usize(*slot);
+                    state.write_u8(*mask);
+                    state.write_u8(*lo);
+                    state.write_u8(*hi);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for PredicateExpr {
@@ -244,6 +332,43 @@ impl PredicateExpr {
         }
     }
 
+    /// Iterative bounded depth + node-visit check returning `Some((depth, nodes))`
+    /// or `None` if inspecting the expression would exceed `max_nodes`.
+    pub fn depth_and_cost_bounded(&self, max_nodes: usize) -> Option<(usize, usize)> {
+        let mut max_depth = 0usize;
+        let mut visits = 0usize;
+        let mut stack: Vec<(&PredicateExpr, usize)> = vec![(self, 1)];
+        while let Some((node, d)) = stack.pop() {
+            visits = visits.checked_add(1)?;
+            if visits > max_nodes {
+                return None;
+            }
+            if d > max_depth {
+                max_depth = d;
+            }
+            match node {
+                Self::ByteEq { .. }
+                | Self::ImportBit { .. }
+                | Self::ByteZero { .. }
+                | Self::ByteMaskNonZero { .. }
+                | Self::HighNibbleEq { .. }
+                | Self::LowNibbleEq { .. }
+                | Self::ByteGe { .. }
+                | Self::ByteRange { .. }
+                | Self::SlotsEq { .. }
+                | Self::SlotsLt { .. }
+                | Self::XorMaskNonZero { .. }
+                | Self::MaskedRange { .. } => {}
+                Self::Not(inner) => stack.push((inner, d.saturating_add(1))),
+                Self::And(a, b) | Self::Or(a, b) => {
+                    stack.push((a, d.saturating_add(1)));
+                    stack.push((b, d.saturating_add(1)));
+                }
+            }
+        }
+        Some((max_depth, visits))
+    }
+
     /// Iterative depth check so untrusted caller-supplied boxed expressions
     /// cannot overflow the stack.
     pub fn depth(&self) -> usize {
@@ -415,6 +540,7 @@ pub struct VocabularyCatalog {
     buckets: BTreeMap<(BitSet, usize), Vec<PredicateExpr>>,
     candidates_seen: usize,
     truncated: bool,
+    work_exhausted: bool,
 }
 
 impl VocabularyCatalog {
@@ -424,6 +550,7 @@ impl VocabularyCatalog {
             buckets: BTreeMap::new(),
             candidates_seen: 0,
             truncated: false,
+            work_exhausted: false,
         }
     }
 
@@ -437,6 +564,10 @@ impl VocabularyCatalog {
 
     pub fn is_truncated(&self) -> bool {
         self.truncated
+    }
+
+    pub fn work_exhausted(&self) -> bool {
+        self.work_exhausted
     }
 
     pub fn retained_count(&self) -> usize {
@@ -461,17 +592,35 @@ impl VocabularyCatalog {
     /// Deterministically enumerates predicates from `G0` up to `limits.max_tier`
     /// under `limits.max_candidates` and deduplicates by sample signature.
     pub fn populate(&mut self, points: &[ConcretePoint], extra_byte_values: &[u8]) {
+        let mut unlimited = usize::MAX;
+        let _ = self.populate_with_work(points, extra_byte_values, &mut unlimited);
+    }
+
+    /// Same as [`Self::populate`], but charges enumeration, deduplication, and
+    /// candidate evaluation work against `remaining_work`. Returns `false` if
+    /// `remaining_work` was exhausted (setting `work_exhausted` and `truncated`).
+    pub fn populate_with_work(
+        &mut self,
+        points: &[ConcretePoint],
+        extra_byte_values: &[u8],
+        remaining_work: &mut usize,
+    ) -> bool {
         self.buckets.clear();
         self.candidates_seen = 0;
         self.truncated = false;
+        self.work_exhausted = false;
 
         let mut atoms_for_g4 = Vec::new();
         let slots = self.limits.max_slots;
 
         // G0: Import bits and observed/extra byte equalities.
         for bit in 0..self.limits.max_import_bits {
-            if !self.insert_candidate(PredicateExpr::ImportBit { bit }, points) {
-                return;
+            if !self.insert_candidate_with_work(
+                PredicateExpr::ImportBit { bit },
+                points,
+                remaining_work,
+            ) {
+                return !self.work_exhausted;
             }
         }
         // Emit caller-supplied extra bytes in G0, checking candidate cap before
@@ -481,16 +630,19 @@ impl VocabularyCatalog {
         let mut seen_eq: BTreeSet<(usize, u8)> = BTreeSet::new();
         for slot in 0..slots {
             for &value in extra_byte_values {
+                if !self.charge_work(remaining_work, 1) {
+                    return false;
+                }
                 if !seen_eq.insert((slot, value)) {
                     continue;
                 }
                 if self.candidates_seen >= self.limits.max_candidates {
                     self.truncated = true;
-                    return;
+                    return true;
                 }
                 let expr = PredicateExpr::ByteEq { slot, value };
-                if !self.insert_candidate(expr.clone(), points) {
-                    return;
+                if !self.insert_candidate_with_work(expr.clone(), points, remaining_work) {
+                    return !self.work_exhausted;
                 }
                 if atoms_for_g4.len() < self.limits.max_combinator_atoms
                     && !atoms_for_g4.contains(&expr)
@@ -503,30 +655,37 @@ impl VocabularyCatalog {
         if self.limits.max_tier >= GrammarTier::G1 {
             for slot in 0..slots {
                 let zero = PredicateExpr::ByteZero { slot };
-                if !self.insert_candidate(zero.clone(), points) {
-                    return;
+                if !self.insert_candidate_with_work(zero.clone(), points, remaining_work) {
+                    return !self.work_exhausted;
                 }
                 if atoms_for_g4.len() < self.limits.max_combinator_atoms {
                     atoms_for_g4.push(zero);
                 }
                 for mask in [0x80u8, 0x40, 0x20, 0x10, 0x0f] {
                     let expr = PredicateExpr::ByteMaskNonZero { slot, mask };
-                    if !self.insert_candidate(expr.clone(), points) {
-                        return;
+                    if !self.insert_candidate_with_work(expr.clone(), points, remaining_work) {
+                        return !self.work_exhausted;
                     }
                     if atoms_for_g4.len() < self.limits.max_combinator_atoms {
                         atoms_for_g4.push(expr);
                     }
                 }
                 for nibble in 0u8..=15 {
-                    if !self.insert_candidate(PredicateExpr::HighNibbleEq { slot, nibble }, points)
-                    {
-                        return;
+                    if !self.insert_candidate_with_work(
+                        PredicateExpr::HighNibbleEq { slot, nibble },
+                        points,
+                        remaining_work,
+                    ) {
+                        return !self.work_exhausted;
                     }
                 }
                 for nibble in [0u8, 1, 2, 4, 8, 13, 15] {
-                    if !self.insert_candidate(PredicateExpr::LowNibbleEq { slot, nibble }, points) {
-                        return;
+                    if !self.insert_candidate_with_work(
+                        PredicateExpr::LowNibbleEq { slot, nibble },
+                        points,
+                        remaining_work,
+                    ) {
+                        return !self.work_exhausted;
                     }
                 }
             }
@@ -547,14 +706,18 @@ impl VocabularyCatalog {
             ];
             for slot in 0..slots {
                 for &threshold in &thresholds {
-                    if !self.insert_candidate(PredicateExpr::ByteGe { slot, threshold }, points) {
-                        return;
+                    if !self.insert_candidate_with_work(
+                        PredicateExpr::ByteGe { slot, threshold },
+                        points,
+                        remaining_work,
+                    ) {
+                        return !self.work_exhausted;
                     }
                 }
                 for &(lo, hi) in &ranges {
                     let expr = PredicateExpr::ByteRange { slot, lo, hi };
-                    if !self.insert_candidate(expr.clone(), points) {
-                        return;
+                    if !self.insert_candidate_with_work(expr.clone(), points, remaining_work) {
+                        return !self.work_exhausted;
                     }
                     if atoms_for_g4.len() < self.limits.max_combinator_atoms {
                         atoms_for_g4.push(expr);
@@ -566,11 +729,19 @@ impl VocabularyCatalog {
         if self.limits.max_tier >= GrammarTier::G3 {
             for a in 0..slots {
                 for b in (a + 1)..slots {
-                    if !self.insert_candidate(PredicateExpr::SlotsEq { a, b }, points) {
-                        return;
+                    if !self.insert_candidate_with_work(
+                        PredicateExpr::SlotsEq { a, b },
+                        points,
+                        remaining_work,
+                    ) {
+                        return !self.work_exhausted;
                     }
-                    if !self.insert_candidate(PredicateExpr::SlotsLt { a, b }, points) {
-                        return;
+                    if !self.insert_candidate_with_work(
+                        PredicateExpr::SlotsLt { a, b },
+                        points,
+                        remaining_work,
+                    ) {
+                        return !self.work_exhausted;
                     }
                 }
             }
@@ -578,29 +749,35 @@ impl VocabularyCatalog {
 
         if self.limits.max_tier >= GrammarTier::G4 {
             for atom in &atoms_for_g4 {
-                if !self.insert_candidate(PredicateExpr::Not(Box::new(atom.clone())), points) {
-                    return;
+                if !self.insert_candidate_with_work(
+                    PredicateExpr::Not(Box::new(atom.clone())),
+                    points,
+                    remaining_work,
+                ) {
+                    return !self.work_exhausted;
                 }
             }
             for i in 0..atoms_for_g4.len() {
                 for j in (i + 1)..atoms_for_g4.len() {
-                    if !self.insert_candidate(
+                    if !self.insert_candidate_with_work(
                         PredicateExpr::And(
                             Box::new(atoms_for_g4[i].clone()),
                             Box::new(atoms_for_g4[j].clone()),
                         ),
                         points,
+                        remaining_work,
                     ) {
-                        return;
+                        return !self.work_exhausted;
                     }
-                    if !self.insert_candidate(
+                    if !self.insert_candidate_with_work(
                         PredicateExpr::Or(
                             Box::new(atoms_for_g4[i].clone()),
                             Box::new(atoms_for_g4[j].clone()),
                         ),
                         points,
+                        remaining_work,
                     ) {
-                        return;
+                        return !self.work_exhausted;
                     }
                 }
             }
@@ -610,10 +787,12 @@ impl VocabularyCatalog {
             for a in 0..slots {
                 for b in (a + 1)..slots {
                     for mask in [0x80u8, 0xc0, 0xf0, 0xff] {
-                        if !self
-                            .insert_candidate(PredicateExpr::XorMaskNonZero { a, b, mask }, points)
-                        {
-                            return;
+                        if !self.insert_candidate_with_work(
+                            PredicateExpr::XorMaskNonZero { a, b, mask },
+                            points,
+                            remaining_work,
+                        ) {
+                            return !self.work_exhausted;
                         }
                     }
                 }
@@ -625,11 +804,12 @@ impl VocabularyCatalog {
                     (0xc0, 0x80, 0x80),
                     (0xfe, 0xc0, 0xc0),
                 ] {
-                    if !self.insert_candidate(
+                    if !self.insert_candidate_with_work(
                         PredicateExpr::MaskedRange { slot, mask, lo, hi },
                         points,
+                        remaining_work,
                     ) {
-                        return;
+                        return !self.work_exhausted;
                     }
                 }
             }
@@ -638,18 +818,26 @@ impl VocabularyCatalog {
         // Trailing observed-byte equalities in chronological `(point_idx, slot)` order.
         for pt in points {
             for (slot, &value) in pt.machine.iter().take(slots).enumerate() {
+                if !self.charge_work(remaining_work, 1) {
+                    return false;
+                }
                 if !seen_eq.insert((slot, value)) {
                     continue;
                 }
                 if self.candidates_seen >= self.limits.max_candidates {
                     self.truncated = true;
-                    return;
+                    return true;
                 }
-                if !self.insert_candidate(PredicateExpr::ByteEq { slot, value }, points) {
-                    return;
+                if !self.insert_candidate_with_work(
+                    PredicateExpr::ByteEq { slot, value },
+                    points,
+                    remaining_work,
+                ) {
+                    return !self.work_exhausted;
                 }
             }
         }
+        true
     }
 
     /// Deterministically re-enumerates the bounded catalog against the updated
@@ -663,14 +851,35 @@ impl VocabularyCatalog {
         self.populate(points, extra_byte_values);
     }
 
-    fn insert_candidate(&mut self, expr: PredicateExpr, points: &[ConcretePoint]) -> bool {
+    fn charge_work(&mut self, remaining_work: &mut usize, cost: usize) -> bool {
+        if *remaining_work < cost {
+            *remaining_work = 0;
+            self.truncated = true;
+            self.work_exhausted = true;
+            false
+        } else {
+            *remaining_work -= cost;
+            true
+        }
+    }
+
+    fn insert_candidate_with_work(
+        &mut self,
+        expr: PredicateExpr,
+        points: &[ConcretePoint],
+        remaining_work: &mut usize,
+    ) -> bool {
         if self.candidates_seen >= self.limits.max_candidates {
             self.truncated = true;
             return false;
         }
+        let cost = expr.node_cost();
+        let eval_work = 1usize.saturating_add(points.len().saturating_mul(cost));
+        if !self.charge_work(remaining_work, eval_work) {
+            return false;
+        }
         self.candidates_seen += 1;
         let sig = expr.eval_all(points);
-        let cost = expr.node_cost();
         let bucket = self.buckets.entry((sig, cost)).or_default();
         if bucket.len() < self.limits.max_reps_per_signature && !bucket.contains(&expr) {
             bucket.push(expr);

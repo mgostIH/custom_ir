@@ -341,7 +341,6 @@ pub fn solve_horn_partition(
         }
         if let IceConstraint::Implies(edge) = stored.constraint
             && !excluded.contains_key(&edge.source)
-            && !excluded.contains_key(&edge.destination)
             && let (Some(&(sp, sc)), Some(&(dp, dc))) =
                 (point_cell.get(&edge.source), point_cell.get(&edge.destination))
         {
@@ -564,6 +563,16 @@ pub fn solve_horn_partition(
                 if !charge(&mut work, 1) {
                     return Ok(HornOutcome::BudgetExhausted {
                         reason: "horn edge propagation work exhausted",
+                        work,
+                    });
+                }
+                if let Some(&excl_id) = excluded.get(&out.dst_point) {
+                    return Ok(HornOutcome::ExcludedConflict {
+                        constraint: out.constraint,
+                        exclusion: excl_id,
+                        point: out.dst_point,
+                        class: out.dst_class,
+                        phase: out.dst_phase,
                         work,
                     });
                 }
@@ -906,6 +915,85 @@ mod tests {
                 },
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn excluded_destination_raises_conflict_in_stage1_and_horn() {
+        let phase = PhaseKey(9);
+        let dfa = DfaIdentity {
+            spec_id: 1,
+            content_hash: 90,
+        };
+        let mut store = IceConstraintStore::new(dfa, 3, 2, IceLimits::default()).expect("ok");
+        let st = store.current_stamp();
+        let a = store
+            .add_point(phase, None, &[1], &[], Some(true), PointOrigin::EntryReplay(1))
+            .expect("ok");
+        let b = store
+            .add_point(phase, Some(5), &[2], &[], None, PointOrigin::CutReplay(2))
+            .expect("ok");
+        let excl = ExclusionProof::from_checked_digest_at_epoch(
+            PhaseDomainKey {
+                phase_id: phase.0,
+                domain_id: 3,
+                predicate_id: 5,
+            },
+            [9; 32],
+            store.invariant_epoch(),
+        );
+        let imp_id = store
+            .add_constraint(
+                st,
+                IceConstraint::Implies(IceEdge {
+                    source: a,
+                    destination: b,
+                    input: InputBlockId(1),
+                    source_class: StateId(0),
+                    destination_class: StateId(1),
+                    guard_context: ContextKey(0),
+                    transition_evidence: TransitionEvidence::Established { step_id: 42 },
+                }),
+            )
+            .expect("ok");
+        store
+            .add_constraint(
+                st,
+                IceConstraint::MustContain {
+                    point: a,
+                    class: StateId(0),
+                    evidence_id: 1,
+                },
+            )
+            .expect("ok");
+        store
+            .add_constraint(
+                st,
+                IceConstraint::MayExclude {
+                    point: b,
+                    exclusion: excl,
+                },
+            )
+            .expect("ok");
+
+        let cls = vec![Some(StateId(0)), Some(StateId(1))];
+        assert!(matches!(
+            store.stage1_close(&cls, &[]).expect("ok"),
+            crate::discovery::ice::Stage1Outcome::ExcludedConflict {
+                constraint,
+                point,
+                class,
+                ..
+            } if constraint == imp_id && point == b && class == StateId(1)
+        ));
+        assert!(matches!(
+            solve_horn_partition(&store, &[], &[], HornConfig::default()).expect("ok"),
+            HornOutcome::ExcludedConflict {
+                constraint,
+                point,
+                class,
+                ..
+            } if constraint == imp_id && point == b && class == StateId(1)
         ));
     }
 }

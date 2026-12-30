@@ -9,6 +9,13 @@ use crate::monitor::{Consumption, Point, Reference};
 use crate::theorem_v2::{Evidence, Kernel};
 use crate::{DeclId, ExprId, Judgment, Op, Ownership, Section, Sort};
 
+/// Progress grade for a verified procedure induction.
+///
+/// Note: `Matched` establishes partial agreement (a non-stuttering local step
+/// correspondence on taken phases), NOT synchronized progress — a returning
+/// implementation and a perpetually looping implementation need not be
+/// distinguished. Do not equate `Matched` with the stronger
+/// all-components-advance contract in `ir-sat`'s `proof/cut.rs`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Progress {
     Ranked,

@@ -236,6 +236,7 @@ pub enum CoordinatorAction {
     PublishDiscrepancy {
         replay_trace_id: u64,
         input_word: WordId,
+        word_bytes: Box<[u8]>,
     },
     StopWithBlocker {
         component: CoordinatorComponent,
@@ -274,6 +275,10 @@ pub enum SealError {
     UnauthorizedRevision,
     PendingDfaRevision,
     OpenDiscrepancy(u64),
+    PersistentBlocker {
+        component: CoordinatorComponent,
+        reason: &'static str,
+    },
     StaleEpoch,
     EpochBudgetExhausted,
     UnclassifiedMustBeBottom,
@@ -291,7 +296,8 @@ pub struct FrozenDfaCoordinator {
     invariant_epoch: u64,
     suffix_epoch: u64,
     pending_dfa_revision: Option<(WordId, Box<[u8]>, u64, bool)>,
-    open_discrepancy: Option<(u64, WordId)>,
+    open_discrepancy: Option<(u64, WordId, Box<[u8]>)>,
+    persistent_blocker: Option<(CoordinatorComponent, &'static str)>,
 }
 
 impl FrozenDfaCoordinator {
@@ -306,6 +312,7 @@ impl FrozenDfaCoordinator {
             suffix_epoch: 0,
             pending_dfa_revision: None,
             open_discrepancy: None,
+            persistent_blocker: None,
         }
     }
 
@@ -313,8 +320,14 @@ impl FrozenDfaCoordinator {
         self.pending_dfa_revision.is_some()
     }
 
-    pub fn open_discrepancy(&self) -> Option<(u64, WordId)> {
+    pub fn open_discrepancy(&self) -> Option<(u64, WordId, &[u8])> {
         self.open_discrepancy
+            .as_ref()
+            .map(|(trace_id, word, bytes)| (*trace_id, *word, bytes.as_ref()))
+    }
+
+    pub fn persistent_blocker(&self) -> Option<(CoordinatorComponent, &'static str)> {
+        self.persistent_blocker
     }
 
     pub fn reference(&self) -> &FrozenReference {
@@ -343,6 +356,46 @@ impl FrozenDfaCoordinator {
         arena: &WordArena,
     ) -> CoordinatorAction {
         if self.iterations >= self.budget.max_iterations {
+            let valid_disagreement = match &request {
+                RefinementRequest::ScalarLanguageMismatch {
+                    replay,
+                    dfa_accepts,
+                    origin,
+                } => {
+                    if origin.is_entry_replay() {
+                        self.validate_scalar_mismatch(replay, *dfa_accepts, *origin, arena)
+                            .is_ok()
+                    } else {
+                        true
+                    }
+                }
+                RefinementRequest::ImplementationMismatch { mismatch } => {
+                    if self
+                        .validate_implementation_mismatch(mismatch, arena)
+                        .is_ok()
+                    {
+                        self.open_discrepancy = Some((
+                            mismatch.trace_id(),
+                            mismatch.word(),
+                            mismatch.word_bytes().into(),
+                        ));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                RefinementRequest::MissingExperiment { .. }
+                | RefinementRequest::CoordinateConflict { .. }
+                | RefinementRequest::RelationConflict { .. }
+                | RefinementRequest::SupportingInvariantFailure { .. }
+                | RefinementRequest::ResourceFailure { .. } => true,
+            };
+            if valid_disagreement && self.persistent_blocker.is_none() {
+                self.persistent_blocker = Some((
+                    CoordinatorComponent::Coordinator,
+                    "outer iteration budget exhausted",
+                ));
+            }
             return CoordinatorAction::StopWithBlocker {
                 component: CoordinatorComponent::Coordinator,
                 reason: "outer iteration budget exhausted",
@@ -365,35 +418,10 @@ impl FrozenDfaCoordinator {
                         None,
                     );
                 }
-                if origin != PointOrigin::EntryReplay(replay_trace_id) {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::DfaLearner,
-                        reason: "entry replay trace ID does not match mismatch origin",
-                    };
-                }
-                let Some(word_bytes) = arena.get(word) else {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::DfaLearner,
-                        reason: "unknown witness word ID",
-                    };
-                };
-                if word_bytes != replay.word_bytes() {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::DfaLearner,
-                        reason: "replay witness bytes do not match arena word",
-                    };
-                }
-                if self.reference.frozen().accepts(word_bytes) != dfa_accepts {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::DfaLearner,
-                        reason: "claimed DFA acceptance does not match frozen reference",
-                    };
-                }
-                if scalar_accepts == dfa_accepts {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::DfaLearner,
-                        reason: "claimed scalar/DFA mismatch agrees on acceptance",
-                    };
+                if let Err((component, reason)) =
+                    self.validate_scalar_mismatch(&replay, dfa_accepts, origin, arena)
+                {
+                    return CoordinatorAction::StopWithBlocker { component, reason };
                 }
                 if self.pending_dfa_revision.is_some() {
                     return CoordinatorAction::StopWithBlocker {
@@ -402,10 +430,10 @@ impl FrozenDfaCoordinator {
                     };
                 }
                 if self.dfa_revisions >= self.budget.max_dfa_revisions {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::DfaLearner,
-                        reason: "DFA revision budget exhausted",
-                    };
+                    return self.block(
+                        CoordinatorComponent::DfaLearner,
+                        "DFA revision budget exhausted",
+                    );
                 }
                 // Check epoch capacity BEFORE spending a revision so pending_dfa_revision
                 // can never become permanently uninstallable at an epoch cap.
@@ -418,10 +446,10 @@ impl FrozenDfaCoordinator {
                     .checked_add(1)
                     .is_some_and(|v| v <= self.budget.max_suffix_epochs);
                 if !inv_ok || !suf_ok {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::Coordinator,
-                        reason: "epoch budget exhausted; cannot authorize DFA revision",
-                    };
+                    return self.block(
+                        CoordinatorComponent::Coordinator,
+                        "epoch budget exhausted; cannot authorize DFA revision",
+                    );
                 }
                 self.dfa_revisions = self.dfa_revisions.saturating_add(1);
                 self.pending_dfa_revision = Some((
@@ -445,10 +473,10 @@ impl FrozenDfaCoordinator {
                     .and_then(|v| v.checked_add(reserve))
                     .is_some_and(|v| v <= self.budget.max_suffix_epochs);
                 if !fits {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::SignatureClassifier,
-                        reason: "suffix epoch budget exhausted",
-                    };
+                    return self.block(
+                        CoordinatorComponent::SignatureClassifier,
+                        "suffix epoch budget exhausted",
+                    );
                 }
                 self.suffix_epoch = self.suffix_epoch.saturating_add(1);
                 CoordinatorAction::AddDistinguishingSuffix {
@@ -464,10 +492,10 @@ impl FrozenDfaCoordinator {
                     .and_then(|v| v.checked_add(reserve))
                     .is_some_and(|v| v <= self.budget.max_invariant_epochs);
                 if !fits {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::IceRefinement,
-                        reason: "invariant epoch budget exhausted",
-                    };
+                    return self.block(
+                        CoordinatorComponent::IceRefinement,
+                        "invariant epoch budget exhausted",
+                    );
                 }
                 self.invariant_epoch = self.invariant_epoch.saturating_add(1);
                 CoordinatorAction::ExpandVocabularyOrPartition {
@@ -485,10 +513,10 @@ impl FrozenDfaCoordinator {
                     .and_then(|v| v.checked_add(reserve))
                     .is_some_and(|v| v <= self.budget.max_invariant_epochs);
                 if !fits {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::IceRefinement,
-                        reason: "invariant epoch budget exhausted",
-                    };
+                    return self.block(
+                        CoordinatorComponent::IceRefinement,
+                        "invariant epoch budget exhausted",
+                    );
                 }
                 self.invariant_epoch = self.invariant_epoch.saturating_add(1);
                 CoordinatorAction::ExpandVocabularyOrPartition {
@@ -511,34 +539,23 @@ impl FrozenDfaCoordinator {
                 self.bump_invariant(reason, Some(obligation_id))
             }
             RefinementRequest::ImplementationMismatch { mismatch } => {
+                if let Err((component, reason)) =
+                    self.validate_implementation_mismatch(&mismatch, arena)
+                {
+                    return CoordinatorAction::StopWithBlocker { component, reason };
+                }
                 let input_word = mismatch.word();
                 let replay_trace_id = mismatch.trace_id();
-                let Some(word_bytes) = arena.get(input_word) else {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::ProofKernel,
-                        reason: "unknown discrepancy witness word ID",
-                    };
-                };
-                if word_bytes != mismatch.word_bytes() {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::ProofKernel,
-                        reason: "discrepancy witness bytes do not match arena word",
-                    };
-                }
-                if mismatch.scalar_accepts() == mismatch.candidate_accepts() {
-                    return CoordinatorAction::StopWithBlocker {
-                        component: CoordinatorComponent::ProofKernel,
-                        reason: "claimed implementation mismatch agrees on acceptance",
-                    };
-                }
-                self.open_discrepancy = Some((replay_trace_id, input_word));
+                let word_bytes: Box<[u8]> = mismatch.word_bytes().into();
+                self.open_discrepancy = Some((replay_trace_id, input_word, word_bytes.clone()));
                 CoordinatorAction::PublishDiscrepancy {
                     replay_trace_id,
                     input_word,
+                    word_bytes,
                 }
             }
             RefinementRequest::ResourceFailure { component, reason } => {
-                CoordinatorAction::StopWithBlocker { component, reason }
+                self.block(component, reason)
             }
         }
     }
@@ -589,10 +606,13 @@ impl FrozenDfaCoordinator {
         relation: CandidateRelation,
         obligations: ObligationChecklist,
     ) -> Result<SealedSimulationPlan, SealError> {
+        if let Some((component, reason)) = self.persistent_blocker {
+            return Err(SealError::PersistentBlocker { component, reason });
+        }
         if self.pending_dfa_revision.is_some() {
             return Err(SealError::PendingDfaRevision);
         }
-        if let Some((trace_id, _)) = self.open_discrepancy {
+        if let Some((trace_id, _, _)) = self.open_discrepancy {
             return Err(SealError::OpenDiscrepancy(trace_id));
         }
         if !relation.unclassified_is_bottom {
@@ -636,6 +656,76 @@ impl FrozenDfaCoordinator {
         })
     }
 
+    fn validate_scalar_mismatch(
+        &self,
+        replay: &VerifiedScalarReplay,
+        dfa_accepts: bool,
+        origin: PointOrigin,
+        arena: &WordArena,
+    ) -> Result<(), (CoordinatorComponent, &'static str)> {
+        if origin != PointOrigin::EntryReplay(replay.trace_id()) {
+            return Err((
+                CoordinatorComponent::DfaLearner,
+                "entry replay trace ID does not match mismatch origin",
+            ));
+        }
+        let Some(word_bytes) = arena.get(replay.word()) else {
+            return Err((CoordinatorComponent::DfaLearner, "unknown witness word ID"));
+        };
+        if word_bytes != replay.word_bytes() {
+            return Err((
+                CoordinatorComponent::DfaLearner,
+                "replay witness bytes do not match arena word",
+            ));
+        }
+        if self.reference.frozen().accepts(word_bytes) != dfa_accepts {
+            return Err((
+                CoordinatorComponent::DfaLearner,
+                "claimed DFA acceptance does not match frozen reference",
+            ));
+        }
+        if replay.scalar_accepts() == dfa_accepts {
+            return Err((
+                CoordinatorComponent::DfaLearner,
+                "claimed scalar/DFA mismatch agrees on acceptance",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_implementation_mismatch(
+        &self,
+        mismatch: &VerifiedPairedMismatch,
+        arena: &WordArena,
+    ) -> Result<(), (CoordinatorComponent, &'static str)> {
+        let Some(word_bytes) = arena.get(mismatch.word()) else {
+            return Err((
+                CoordinatorComponent::ProofKernel,
+                "unknown discrepancy witness word ID",
+            ));
+        };
+        if word_bytes != mismatch.word_bytes() {
+            return Err((
+                CoordinatorComponent::ProofKernel,
+                "discrepancy witness bytes do not match arena word",
+            ));
+        }
+        if mismatch.scalar_accepts() == mismatch.candidate_accepts() {
+            return Err((
+                CoordinatorComponent::ProofKernel,
+                "claimed implementation mismatch agrees on acceptance",
+            ));
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, component: CoordinatorComponent, reason: &'static str) -> CoordinatorAction {
+        if self.persistent_blocker.is_none() {
+            self.persistent_blocker = Some((component, reason));
+        }
+        CoordinatorAction::StopWithBlocker { component, reason }
+    }
+
     fn bump_invariant(&mut self, reason: &'static str, obligation_id: Option<u64>) -> CoordinatorAction {
         let reserve = u64::from(self.pending_dfa_revision.is_some());
         let fits = self
@@ -644,10 +734,10 @@ impl FrozenDfaCoordinator {
             .and_then(|v| v.checked_add(reserve))
             .is_some_and(|v| v <= self.budget.max_invariant_epochs);
         if !fits {
-            return CoordinatorAction::StopWithBlocker {
-                component: CoordinatorComponent::IceRefinement,
-                reason: "invariant epoch budget exhausted",
-            };
+            return self.block(
+                CoordinatorComponent::IceRefinement,
+                "invariant epoch budget exhausted",
+            );
         }
         self.invariant_epoch = self.invariant_epoch.saturating_add(1);
         CoordinatorAction::RefineInvariant {

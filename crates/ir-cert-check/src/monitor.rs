@@ -261,6 +261,10 @@ pub(crate) fn terminal(
     Ok(())
 }
 
+/// Verifies that two procedures share the same reference, observation, domain,
+/// environment, and progress grade. When the shared grade is
+/// [`Progress::Matched`], composition establishes partial agreement only, not
+/// synchronized termination/progress between returning and looping executions.
 pub(crate) fn compose(k: &mut Kernel<'_>, a: &Procedure, b: &Procedure) -> Result<Progress> {
     k.budget.charge(
         a.cells.len()

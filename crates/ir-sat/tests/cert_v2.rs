@@ -388,6 +388,16 @@ fn supplied_original_and_multiple_ranked_loops() -> Test {
     tools.prove(&loops)?;
     loops.max_blocks = 3;
     assert!(export_v2::prepare(&loops).is_err());
+
+    let mut store = supplied(
+        "fn @store64(%0:bv64, %1:bv64) -> bv64 {
+        entry:
+          write_mem[bv64, le, align=1] %0, %1
+          ret %1 }",
+    )?;
+    map(&mut store.entry, 0x2000, &[0; 8], true);
+    store.entry.parameters = vec![bv(0x2000), Bits::from_u64(Width::B8, 7)];
+    assert!(export_v2::prepare(&store).is_err());
     Ok(())
 }
 
