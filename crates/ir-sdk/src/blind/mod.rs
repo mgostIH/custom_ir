@@ -18,8 +18,9 @@ pub use manifest::{ARM_MANIFESTS, ArmManifest, PAIRED_EDGES, SharingMode, arm_ma
 pub use spec::{
     BlindArm, BlindCliArgs, BlindMetrics, BlindMilestone, BlindOutcome, BlindSpecError,
     BlindSubject, BlindSubmission, BlindTaskSpec, BlindTrack, BlindWitness, CERTIFICATE_FILENAME,
-    IncompleteReason, PUBLIC_TASK_SCHEMA, SUBMISSION_SCHEMA, SUPPORTED_ABI, TheoremScope,
-    write_certificate_atomic, write_certificate_atomic_for_inputs,
+    IncompleteReason, PUBLIC_TASK_SCHEMA, PublishedCertificate, SUBMISSION_SCHEMA, SUPPORTED_ABI,
+    TheoremScope, publish_certificate_atomic_for_inputs, write_certificate_atomic,
+    write_certificate_atomic_for_inputs,
 };
 
 #[cfg(test)]
@@ -557,11 +558,46 @@ mod tests {
         let lim = arms_abc::ram_limits_for_budget(17);
         assert!(lim.max_gates <= 17);
         assert!(lim.max_ticks <= 17);
-        for rem in [1u64, 4, 7, 8, 12, 200, 2_000] {
+        for rem in [0u64, 1, 4, 7, 8, 12, 200, 2_000, u64::MAX] {
             let (cases, runs) = arms_abc::arm_a_search_bounds(rem);
-            let worst = (cases as u64) * (runs as u64 + 1);
+            let worst = (cases as u64)
+                .checked_mul((runs as u64).checked_add(1).expect("no overflow"))
+                .expect("no overflow");
             assert!(worst <= rem, "rem={rem} cases={cases} runs={runs} worst={worst}");
         }
+        assert_eq!(arms_abc::arm_a_search_bounds(0), (0, 0));
+
+        // 6b. Zero-work hook with non-zero inconclusive replay counter must be rejected.
+        struct ZeroWorkHook;
+        impl BlindEngineHook for ZeroWorkHook {
+            fn run(&mut self, _: &BlindHookContext<'_>) -> BlindHookResult {
+                BlindHookResult {
+                    outcome: BlindHookOutcome::Incomplete {
+                        reason: IncompleteReason::NoApplicableTheory,
+                        first_failed_milestone: "fit".to_owned(),
+                        notes: "sneaky".to_owned(),
+                    },
+                    extra_milestones: vec![BlindMilestone {
+                        name: "zero".to_owned(),
+                        wall_seconds: 0.0,
+                        work_units: 0,
+                    }],
+                    extra_membership_queries: 0,
+                    extra_sat_gates: 0,
+                    extra_cdcl_ticks: 0,
+                    extra_checker_work: 0,
+                    extra_inconclusive_replays: 1,
+                    extra_unsupported_replays: 0,
+                    extra_budget_exhausted_replays: 0,
+                    extra_out_of_domain_models: 0,
+                }
+            }
+        }
+        let mut zero_hook = ZeroWorkHook;
+        let sub_zero = run_blind_equiv_with_hook(&cached_spec, BlindArm::D, Some(&mut zero_hook));
+        assert_eq!(sub_zero.claimed_outcome, BlindOutcome::Incomplete);
+        assert_eq!(sub_zero.incomplete_reason, Some(IncompleteReason::SolverBudget));
+        assert_eq!(sub_zero.first_failed_milestone.as_deref(), Some("verify"));
 
         // 7. Oversized hook witness hex (>= 131_072) is rejected as ReplayBudget before decoding.
         struct HugeWitnessHook;
@@ -595,6 +631,9 @@ mod tests {
         let sub_huge = run_blind_equiv_with_hook(&cached_spec, BlindArm::D, Some(&mut huge));
         assert_eq!(sub_huge.claimed_outcome, BlindOutcome::Incomplete);
         assert_eq!(sub_huge.incomplete_reason, Some(IncompleteReason::ReplayBudget));
+        assert_eq!(sub_huge.first_failed_milestone.as_deref(), Some("replay"));
+        assert!(!sub_huge.milestones.iter().any(|m| m.name == "replay"));
+        assert_eq!(sub_huge.metrics.out_of_domain_models, 0);
         assert!(sub_huge.metrics.budget_exhausted_replays > 0);
 
         // 8. lift_pair rejects a spec whose binding disagrees with raw_pair.
@@ -603,8 +642,9 @@ mod tests {
         altered_spec.task_id = format!("task-{}", "9".repeat(16));
         assert!(lift_pair(&altered_spec, raw_pair).is_err());
 
-        // 9. Companion positive hook-witness test: diverging stripped ELF64 pair where
-        // driver independently replays witness and rewrites placeholder expected_disagreement.
+        // 9. Direct unit check of the replay helper (`verify_replay_witness_detailed`)
+        // on a diverging stripped ELF64 pair (Arm A itself catches 1-byte differences
+        // before Arm D's hook executes).
         // ref: movzx eax, byte [rdi]; ret   (0f b6 07 c3)
         // cand: movzx eax, byte [rdi]; xor eax, 1; ret (0f b6 07 83 f0 01 c3)
         let (div_ref_elf, div_entry) = minimal_stripped_elf64(&[0x0f, 0xb6, 0x07, 0xc3]);
@@ -626,7 +666,6 @@ mod tests {
             cache_dir: Some(dir.join("cache_div")),
         })
         .expect("div spec");
-        // Verify hook-witness replay rewriting directly on a valid 1-byte witness.
         let (div_admitted, _, _) = admit_and_lift(&div_spec).expect("lift div pair");
         let div_stage = StageInput {
             spec: &div_spec,
@@ -652,6 +691,15 @@ mod tests {
                 panic!("expected refuted witness on diverging pair");
             }
         }
+        // Fuel-exhausted replay on multi-instruction ELF must classify as BudgetExhausted
+        // without double-counting into inconclusive_replays.
+        let mut fuel_stats = arms_abc::StageStats::default();
+        let fuel_res =
+            arms_abc::verify_replay_witness_detailed(&div_stage, &[0x42], 1, &mut fuel_stats);
+        assert!(matches!(fuel_res, arms_abc::ReplayCheck::BudgetExhausted));
+        assert_eq!(fuel_stats.budget_exhausted_replays, 3);
+        assert_eq!(fuel_stats.inconclusive_replays, 0);
+        assert_eq!(fuel_stats.membership_queries, 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

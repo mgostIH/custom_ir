@@ -14,8 +14,8 @@ use crate::blind::{
     manifest::{ArmManifest, arm_manifest},
     spec::{
         BlindArm, BlindMilestone, BlindOutcome, BlindSubmission, BlindTaskSpec, BlindWitness,
-        CERTIFICATE_FILENAME, IncompleteReason, TheoremScope, validate_witness_against_spec,
-        write_certificate_atomic_for_inputs,
+        IncompleteReason, TheoremScope, publish_certificate_atomic_for_inputs,
+        validate_witness_against_spec,
     },
 };
 
@@ -195,10 +195,10 @@ impl DriverState {
                     );
                 }
                 let protected = [spec.subjects[0].path.as_path(), spec.subjects[1].path.as_path()];
-                let rel =
-                    match write_certificate_atomic_for_inputs(cache_dir, &evidence_bytes, &protected)
+                let published =
+                    match publish_certificate_atomic_for_inputs(cache_dir, &evidence_bytes, &protected)
                     {
-                        Ok(rel) => rel,
+                        Ok(published) => published,
                         Err(err) => {
                             return self.finish_incomplete(
                                 IncompleteReason::CertificateBudget,
@@ -208,7 +208,7 @@ impl DriverState {
                         }
                     };
                 if self.timed_out() {
-                    let _ = std::fs::remove_file(cache_dir.join(CERTIFICATE_FILENAME));
+                    published.rollback();
                     return self.finish_incomplete(
                         IncompleteReason::Timeout,
                         "export",
@@ -220,7 +220,7 @@ impl DriverState {
                 self.sub.theorem_scope = Some(theorem_scope);
                 self.sub.first_failed_milestone = Some("export".to_owned());
                 self.sub.metrics.certificate_bytes = evidence_bytes.len() as u64;
-                self.sub.certificate_path = Some(rel);
+                self.sub.certificate_path = Some(published.relative_path().to_owned());
                 self.sub.notes = notes;
                 self.finalize()
             }
@@ -373,6 +373,11 @@ pub fn run_blind_equiv_with_hook(
         .metrics
         .inconclusive_replays
         .saturating_add(stats_a.inconclusive_replays);
+    state.sub.metrics.budget_exhausted_replays = state
+        .sub
+        .metrics
+        .budget_exhausted_replays
+        .saturating_add(stats_a.budget_exhausted_replays);
     state.sub.metrics.out_of_domain_models = state
         .sub
         .metrics
@@ -468,6 +473,11 @@ pub fn run_blind_equiv_with_hook(
         .metrics
         .inconclusive_replays
         .saturating_add(stats_b.inconclusive_replays);
+    state.sub.metrics.budget_exhausted_replays = state
+        .sub
+        .metrics
+        .budget_exhausted_replays
+        .saturating_add(stats_b.budget_exhausted_replays);
     state.sub.metrics.out_of_domain_models = state
         .sub
         .metrics
@@ -694,7 +704,11 @@ pub fn run_blind_equiv_with_hook(
             if (result.extra_membership_queries
                 | result.extra_sat_gates
                 | result.extra_cdcl_ticks
-                | result.extra_checker_work)
+                | result.extra_checker_work
+                | result.extra_inconclusive_replays
+                | result.extra_unsupported_replays
+                | result.extra_budget_exhausted_replays
+                | result.extra_out_of_domain_models)
                 > 0 =>
         {
             return state.finish_incomplete(
@@ -742,12 +756,12 @@ pub fn run_blind_equiv_with_hook(
                 );
             };
             let protected = [spec.subjects[0].path.as_path(), spec.subjects[1].path.as_path()];
-            let rel = match write_certificate_atomic_for_inputs(
+            let published = match publish_certificate_atomic_for_inputs(
                 cache_dir,
                 &certificate_bytes,
                 &protected,
             ) {
-                Ok(rel) => rel,
+                Ok(published) => published,
                 Err(err) => {
                     return state.finish_incomplete(
                         IncompleteReason::CertificateBudget,
@@ -757,7 +771,7 @@ pub fn run_blind_equiv_with_hook(
                 }
             };
             if state.timed_out() {
-                let _ = std::fs::remove_file(cache_dir.join(CERTIFICATE_FILENAME));
+                published.rollback();
                 return state.finish_incomplete(
                     IncompleteReason::Timeout,
                     "export",
@@ -768,7 +782,7 @@ pub fn run_blind_equiv_with_hook(
             state.sub.proof_origin = "independent_checker".to_owned();
             state.sub.theorem_scope = Some(theorem_scope);
             state.sub.metrics.certificate_bytes = certificate_bytes.len() as u64;
-            state.sub.certificate_path = Some(rel);
+            state.sub.certificate_path = Some(published.relative_path().to_owned());
             state.sub.notes = notes;
             state.finalize()
         }
@@ -833,6 +847,11 @@ pub fn run_blind_equiv_with_hook(
                 .metrics
                 .inconclusive_replays
                 .saturating_add(replay_stats.inconclusive_replays);
+            state.sub.metrics.budget_exhausted_replays = state
+                .sub
+                .metrics
+                .budget_exhausted_replays
+                .saturating_add(replay_stats.budget_exhausted_replays);
             state.sub.metrics.out_of_domain_models = state
                 .sub
                 .metrics
@@ -853,8 +872,6 @@ pub fn run_blind_equiv_with_hook(
             let replayed_witness = match check {
                 ReplayCheck::Refuted(w) => w,
                 ReplayCheck::BudgetExhausted => {
-                    state.sub.metrics.budget_exhausted_replays =
-                        state.sub.metrics.budget_exhausted_replays.saturating_add(1);
                     return state.finish_incomplete(
                         IncompleteReason::ReplayBudget,
                         "replay",

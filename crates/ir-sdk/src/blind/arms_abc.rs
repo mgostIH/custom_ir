@@ -116,6 +116,7 @@ pub struct StageStats {
     pub membership_queries: u64,
     pub sat_gates: u64,
     pub inconclusive_replays: u64,
+    pub budget_exhausted_replays: u64,
     pub out_of_domain_models: u64,
 }
 
@@ -358,13 +359,52 @@ fn admit_one_elf(subject: &BlindSubject) -> Result<AdmittedElf, AdmitFailure> {
     })
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct AdmittedSubjectMeta {
+    role: String,
+    path: PathBuf,
+    image_filename: String,
+    entry_pc: Option<u64>,
+    abi: String,
+    instruction_policy: String,
+    memory_model: String,
+    address_guard_policy: String,
+}
+
+impl AdmittedSubjectMeta {
+    fn from_subject(s: &BlindSubject) -> Self {
+        Self {
+            role: s.role.clone(),
+            path: s.path.clone(),
+            image_filename: s.image_filename.clone(),
+            entry_pc: s.entry_pc,
+            abi: s.abi.clone(),
+            instruction_policy: s.instruction_policy.clone(),
+            memory_model: s.memory_model.clone(),
+            address_guard_policy: s.address_guard_policy.clone(),
+        }
+    }
+
+    fn matches(&self, s: &BlindSubject) -> bool {
+        self.role == s.role
+            && self.path == s.path
+            && self.image_filename == s.image_filename
+            && self.entry_pc == s.entry_pc
+            && self.abi == s.abi
+            && self.instruction_policy == s.instruction_policy
+            && self.memory_model == s.memory_model
+            && self.address_guard_policy == s.address_guard_policy
+    }
+}
+
 /// Authenticated binding snapshot carried across `admit_pair` -> `lift_pair`.
 struct AdmittedBinding {
     task_id: String,
     contract_version: String,
     track: crate::blind::spec::BlindTrack,
-    subject_paths: [PathBuf; 2],
-    entry_pcs: [Option<u64>; 2],
+    target_arch: String,
+    abi: String,
+    subjects: [AdmittedSubjectMeta; 2],
     observation_name: String,
     observation_digest: String,
     spec_name: String,
@@ -374,16 +414,21 @@ struct AdmittedBinding {
     address_guard_policy: String,
     lifting_policy: String,
     supported_fragment: String,
+    domain: DisjointIoDomain,
 }
 
 impl AdmittedBinding {
-    fn from_spec(spec: &BlindTaskSpec) -> Self {
+    fn from_spec(spec: &BlindTaskSpec, domain: DisjointIoDomain) -> Self {
         Self {
             task_id: spec.task_id.clone(),
             contract_version: spec.contract_version.clone(),
             track: spec.track,
-            subject_paths: [spec.subjects[0].path.clone(), spec.subjects[1].path.clone()],
-            entry_pcs: [spec.subjects[0].entry_pc, spec.subjects[1].entry_pc],
+            target_arch: spec.target_arch.clone(),
+            abi: spec.abi.clone(),
+            subjects: [
+                AdmittedSubjectMeta::from_subject(&spec.subjects[0]),
+                AdmittedSubjectMeta::from_subject(&spec.subjects[1]),
+            ],
             observation_name: spec.observation_name.clone(),
             observation_digest: spec.observation_digest.clone(),
             spec_name: spec.spec_name.clone(),
@@ -393,6 +438,7 @@ impl AdmittedBinding {
             address_guard_policy: spec.address_guard_policy.clone(),
             lifting_policy: spec.lifting_policy.clone(),
             supported_fragment: spec.supported_fragment.clone(),
+            domain,
         }
     }
 
@@ -400,10 +446,10 @@ impl AdmittedBinding {
         self.task_id == spec.task_id
             && self.contract_version == spec.contract_version
             && self.track == spec.track
-            && self.subject_paths[0] == spec.subjects[0].path
-            && self.subject_paths[1] == spec.subjects[1].path
-            && self.entry_pcs[0] == spec.subjects[0].entry_pc
-            && self.entry_pcs[1] == spec.subjects[1].entry_pc
+            && self.target_arch == spec.target_arch
+            && self.abi == spec.abi
+            && self.subjects[0].matches(&spec.subjects[0])
+            && self.subjects[1].matches(&spec.subjects[1])
             && sha256[0] == spec.subjects[0].image_sha256
             && sha256[1] == spec.subjects[1].image_sha256
             && self.observation_name == spec.observation_name
@@ -415,6 +461,7 @@ impl AdmittedBinding {
             && self.address_guard_policy == spec.address_guard_policy
             && self.lifting_policy == spec.lifting_policy
             && self.supported_fragment == spec.supported_fragment
+            && self.domain == domain
             && domain.min_len() == spec.min_len
             && domain.max_len() == spec.max_len
     }
@@ -457,7 +504,7 @@ pub fn admit_pair(spec: &BlindTaskSpec) -> Result<(RawAdmittedPair, u64), AdmitF
 
     Ok((
         RawAdmittedPair {
-            binding: AdmittedBinding::from_spec(spec),
+            binding: AdmittedBinding::from_spec(spec, domain),
             raw: [elf0.raw, elf1.raw],
             sha256: [elf0.sha256, elf1.sha256],
             readonly_ranges: [elf0.readonly_ranges, elf1.readonly_ranges],
@@ -618,6 +665,13 @@ pub(crate) enum ReplayCheck {
     Inconclusive,
 }
 
+fn is_replay_budget_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("execution fuel exhausted")
+        || lower.contains("step limit")
+        || lower.contains("budget")
+}
+
 pub(crate) fn verify_replay_witness_detailed(
     input: &StageInput<'_>,
     candidate_input: &[u8],
@@ -630,43 +684,63 @@ pub(crate) fn verify_replay_witness_detailed(
     }
     let replay_res = with_contract(input.domain, input.ranges, |contract| {
         let diff = IoDifferential::new(input.functions, contract, input.placement)?;
-        diff.replay(candidate_input, steps_per_run)
+        Ok::<_, String>(diff.replay(candidate_input, steps_per_run))
     });
-    stats.work_units = stats.work_units.saturating_add(3);
-    stats.membership_queries = stats.membership_queries.saturating_add(3);
     match replay_res {
-        Ok(Ok(replay)) => {
-            let trial_errs = replay.trials.iter().filter(|t| t.is_err()).count() as u64;
-            let budget_hit = replay.trials.iter().any(|t| {
-                matches!(t, Err(msg) if {
-                    let lower = msg.to_ascii_lowercase();
-                    lower.contains("step limit") || lower.contains("budget")
-                })
-            });
-            stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(trial_errs);
+        Ok(Ok(Ok(replay))) => {
+            stats.work_units = stats.work_units.saturating_add(3);
+            stats.membership_queries = stats.membership_queries.saturating_add(3);
+            let mut budget_errs = 0u64;
+            let mut other_errs = 0u64;
+            for trial in &replay.trials {
+                if let Err(msg) = trial {
+                    if is_replay_budget_error(msg) {
+                        budget_errs = budget_errs.saturating_add(1);
+                    } else {
+                        other_errs = other_errs.saturating_add(1);
+                    }
+                }
+            }
+            stats.budget_exhausted_replays =
+                stats.budget_exhausted_replays.saturating_add(budget_errs);
+            stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(other_errs);
             if replay.refutes() {
                 match make_witness(input.spec, candidate_input, &replay) {
                     Ok(w) => ReplayCheck::Refuted(w),
-                    Err(_) => ReplayCheck::Inconclusive,
+                    Err(_) => {
+                        stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
+                        ReplayCheck::Inconclusive
+                    }
                 }
-            } else if budget_hit {
+            } else if budget_errs > 0 {
                 ReplayCheck::BudgetExhausted
             } else {
+                if other_errs == 0 {
+                    // All 3 fills completed and agreed: witness did not reproduce a difference.
+                    stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
+                }
                 ReplayCheck::Inconclusive
             }
         }
-        Ok(Err(msg)) | Err(msg) => {
-            stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("step limit") || lower.contains("budget") {
+        Ok(Ok(Err(msg))) => {
+            stats.work_units = stats.work_units.saturating_add(1);
+            if is_replay_budget_error(&msg) {
+                stats.budget_exhausted_replays = stats.budget_exhausted_replays.saturating_add(1);
                 ReplayCheck::BudgetExhausted
             } else {
+                stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
                 ReplayCheck::Inconclusive
             }
+        }
+        Ok(Err(_)) | Err(_) => {
+            stats.work_units = stats.work_units.saturating_add(1);
+            stats.inconclusive_replays = stats.inconclusive_replays.saturating_add(1);
+            ReplayCheck::Inconclusive
         }
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn verify_and_build_replay_witness(
     input: &StageInput<'_>,
     candidate_input: &[u8],
@@ -1142,22 +1216,32 @@ pub fn run_arm_b_core(
                             );
                         }
                         Verdict::Divergent(div) => {
-                            if let Some(div_input) = extract_divergence_input(input.domain, &div)
-                                && let Some(witness) = verify_and_build_replay_witness(
+                            if let Some(div_input) = extract_divergence_input(input.domain, &div) {
+                                match verify_replay_witness_detailed(
                                     input,
                                     &div_input,
                                     DEFAULT_STEPS_PER_RUN,
                                     &mut stats,
-                                )
-                            {
-                                return (
-                                    StageOutcome::ReplayedDifference {
-                                        witness,
-                                        notes: "arm B stream check found replayed difference"
-                                            .to_owned(),
-                                    },
-                                    stats,
-                                );
+                                ) {
+                                    ReplayCheck::Refuted(witness) => {
+                                        return (
+                                            StageOutcome::ReplayedDifference {
+                                                witness,
+                                                notes: "arm B stream check found replayed difference"
+                                                    .to_owned(),
+                                            },
+                                            stats,
+                                        );
+                                    }
+                                    ReplayCheck::BudgetExhausted => {
+                                        last_reason = IncompleteReason::ReplayBudget;
+                                        last_note =
+                                            "stream countermodel replay hit execution budget"
+                                                .to_owned();
+                                        continue;
+                                    }
+                                    ReplayCheck::Inconclusive => {}
+                                }
                             }
                             last_reason = IncompleteReason::ReplayInconclusive;
                             last_note = "stream countermodel failed multi-fill replay".to_owned();
@@ -1241,21 +1325,35 @@ fn finish_compare_verdict(
             )
         }
         Verdict::Divergent(div) => {
-            if let Some(div_input) = extract_divergence_input(input.domain, &div)
-                && let Some(witness) = verify_and_build_replay_witness(
+            if let Some(div_input) = extract_divergence_input(input.domain, &div) {
+                match verify_replay_witness_detailed(
                     input,
                     &div_input,
                     DEFAULT_STEPS_PER_RUN,
                     stats,
-                )
-            {
-                return (
-                    StageOutcome::ReplayedDifference {
-                        witness,
-                        notes: format!("arm {stage} check found replayed difference"),
-                    },
-                    stats.clone(),
-                );
+                ) {
+                    ReplayCheck::Refuted(witness) => {
+                        return (
+                            StageOutcome::ReplayedDifference {
+                                witness,
+                                notes: format!("arm {stage} check found replayed difference"),
+                            },
+                            stats.clone(),
+                        );
+                    }
+                    ReplayCheck::BudgetExhausted => {
+                        return (
+                            StageOutcome::Incomplete {
+                                reason: IncompleteReason::ReplayBudget,
+                                milestone: "replay",
+                                notes: "symbolic countermodel replay hit execution budget"
+                                    .to_owned(),
+                            },
+                            stats.clone(),
+                        );
+                    }
+                    ReplayCheck::Inconclusive => {}
+                }
             }
             (
                 StageOutcome::Incomplete {

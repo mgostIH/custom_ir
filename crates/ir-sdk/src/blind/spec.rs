@@ -38,6 +38,11 @@ pub const MAX_CERTIFICATE_BYTES: usize = 64 << 20;
 const LINUX_O_NOFOLLOW_NONBLOCK_CLOEXEC: i32 = 0o400000 | 0o4000 | 0o2000000;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const LINUX_O_NOFOLLOW_NONBLOCK_CLOEXEC: i32 = 0o100000 | 0o4000 | 0o2000000;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+const LINUX_O_DIR_NOFOLLOW_CLOEXEC: i32 = 0o200000 | 0o400000 | 0o2000000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const LINUX_O_DIR_NOFOLLOW_CLOEXEC: i32 = 0o40000 | 0o100000 | 0o2000000;
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Validation or I/O error raised when reading or validating a blind task spec.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -625,23 +630,145 @@ fn create_private_dir_all(dir: &Path) -> Result<(), BlindSpecError> {
     })
 }
 
+fn normalize_lexical(path: &Path) -> Result<PathBuf, BlindSpecError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| BlindSpecError::new(format!("cannot resolve cwd: {e}")))?
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(s) => out.push(s),
+        }
+    }
+    Ok(out)
+}
+
+/// Follow up to `MAX_SYMLINK_HOPS` symlink hops (including dangling targets),
+/// returning every intermediate and final resolved target. Fails closed on loops.
+fn symlink_chain_targets(path: &Path) -> Result<Vec<PathBuf>, BlindSpecError> {
+    let mut targets = Vec::new();
+    let mut cur = path.to_path_buf();
+    for hop in 0..=MAX_SYMLINK_HOPS {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if hop == MAX_SYMLINK_HOPS {
+                    return Err(BlindSpecError::new(format!(
+                        "symlink loop while checking input alias {}",
+                        path.display()
+                    )));
+                }
+                let raw = fs::read_link(&cur).map_err(|e| {
+                    BlindSpecError::new(format!("cannot read symlink {}: {e}", cur.display()))
+                })?;
+                let next = if raw.is_absolute() {
+                    raw
+                } else {
+                    cur.parent().unwrap_or(Path::new(".")).join(raw)
+                };
+                targets.push(next.clone());
+                cur = next;
+            }
+            Ok(_) | Err(_) => break,
+        }
+    }
+    Ok(targets)
+}
+
+fn paths_match_target(a: &Path, b: &Path) -> bool {
+    if let (Ok(la), Ok(lb)) = (normalize_lexical(a), normalize_lexical(b))
+        && la == lb
+    {
+        return true;
+    }
+    if let (Ok(ia), Ok(ib)) = (ir_core::io::path_identity(a), ir_core::io::path_identity(b))
+        && ia == ib
+    {
+        return true;
+    }
+    false
+}
+
+/// Handle to a published `certificate.bin` supporting fd-pinned rollback without
+/// re-resolving `cache_dir` by pathname.
+pub struct PublishedCertificate {
+    relative_path: String,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    ))]
+    parent_dir: fs::File,
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    )))]
+    fallback_path: PathBuf,
+}
+
+impl PublishedCertificate {
+    pub fn relative_path(&self) -> &str {
+        &self.relative_path
+    }
+
+    /// Best-effort rollback removing the published file through the pinned parent descriptor.
+    pub fn rollback(self) {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        ))]
+        {
+            use std::os::fd::AsRawFd;
+            let pinned_path =
+                PathBuf::from(format!("/proc/self/fd/{}", self.parent_dir.as_raw_fd()))
+                    .join(&self.relative_path);
+            let _ = fs::remove_file(pinned_path);
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        )))]
+        {
+            let _ = fs::remove_file(self.fallback_path);
+        }
+    }
+}
+
 /// Atomically persist certificate or live-kernel evidence bytes as `cache/certificate.bin`.
 ///
-/// On Linux, `ir_core::io::write_atomic_bytes` pins the parent directory descriptor via
-/// `/proc/self/fd/<fd>` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`; callers therefore
-/// require `/proc/self/fd` to be mounted (matching `pinned_output=True` on Wave 2's
+/// On Linux, `cache_dir` is opened with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and passed
+/// directly to `ir_core::io::PinnedOutput::from_dir_fd` (pinning via `/proc/self/fd/<fd>`),
+/// so callers require `/proc/self/fd` to be mounted (matching `pinned_output=True` on Wave 2's
 /// `make_blind_equiv_driver` and `custom-ir index elf`).
 pub fn write_certificate_atomic(cache_dir: &Path, bytes: &[u8]) -> Result<String, BlindSpecError> {
     write_certificate_atomic_for_inputs(cache_dir, bytes, &[])
 }
 
 /// Same as [`write_certificate_atomic`], also rejecting any destination that aliases
-/// one of `protected_inputs` (by canonical path or Unix `(dev, ino)`).
+/// one of `protected_inputs` (including chained/dangling symlinks).
 pub fn write_certificate_atomic_for_inputs(
     cache_dir: &Path,
     bytes: &[u8],
     protected_inputs: &[&Path],
 ) -> Result<String, BlindSpecError> {
+    publish_certificate_atomic_for_inputs(cache_dir, bytes, protected_inputs)
+        .map(|published| published.relative_path)
+}
+
+/// Fd-pinned variant of [`write_certificate_atomic_for_inputs`] returning a rollback handle.
+pub fn publish_certificate_atomic_for_inputs(
+    cache_dir: &Path,
+    bytes: &[u8],
+    protected_inputs: &[&Path],
+) -> Result<PublishedCertificate, BlindSpecError> {
     if bytes.is_empty() {
         return Err(BlindSpecError::new("refusing to write empty certificate"));
     }
@@ -651,6 +778,27 @@ pub fn write_certificate_atomic_for_inputs(
         )));
     }
     check_no_ancestor_symlinks(cache_dir, "cache_dir")?;
+    let dest = cache_dir.join(CERTIFICATE_FILENAME);
+
+    // Check input aliasing (including multi-hop dangling symlinks and symlink loops)
+    // before creating `cache_dir` so rejected calls leave no directory behind.
+    let mut chained_targets: Vec<(&Path, Vec<PathBuf>)> =
+        Vec::with_capacity(protected_inputs.len());
+    for &input in protected_inputs {
+        let targets = symlink_chain_targets(input)?;
+        if paths_match_target(&dest, input)
+            || targets.iter().any(|t| paths_match_target(&dest, t))
+        {
+            return Err(BlindSpecError::new(format!(
+                "certificate path {} aliases subject input {}",
+                dest.display(),
+                input.display()
+            )));
+        }
+        chained_targets.push((input, targets));
+    }
+
+    let mut created_dir = false;
     match fs::symlink_metadata(cache_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -668,6 +816,7 @@ pub fn write_certificate_atomic_for_inputs(
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             create_private_dir_all(cache_dir)?;
+            created_dir = true;
         }
         Err(err) => {
             return Err(BlindSpecError::new(format!(
@@ -676,52 +825,86 @@ pub fn write_certificate_atomic_for_inputs(
             )));
         }
     }
-    check_cache_dir_safe(cache_dir)?;
-    let dest = cache_dir.join(CERTIFICATE_FILENAME);
-    let pinned = ir_core::io::PinnedOutput::prepare(&dest, WritePolicy::Replace)
-        .map_err(|e| BlindSpecError::new(format!("cannot pin {}: {e}", dest.display())))?;
+    let cleanup_created = |created: bool| {
+        if created {
+            let _ = fs::remove_dir(cache_dir);
+        }
+    };
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    ))]
+    let (pinned, rollback_dir) = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true).custom_flags(LINUX_O_DIR_NOFOLLOW_CLOEXEC);
+        let dir_fd = opts.open(cache_dir).map_err(|e| {
+            cleanup_created(created_dir);
+            BlindSpecError::new(format!("cannot open cache_dir {}: {e}", cache_dir.display()))
+        })?;
+        let rollback_dir = dir_fd.try_clone().map_err(|e| {
+            cleanup_created(created_dir);
+            BlindSpecError::new(format!("cannot clone cache_dir fd {}: {e}", cache_dir.display()))
+        })?;
+        let pinned = ir_core::io::PinnedOutput::from_dir_fd(
+            dir_fd,
+            std::ffi::OsString::from(CERTIFICATE_FILENAME),
+            dest.clone(),
+            WritePolicy::Replace,
+        )
+        .map_err(|e| {
+            cleanup_created(created_dir);
+            BlindSpecError::new(format!("cannot pin {}: {e}", dest.display()))
+        })?;
+        (pinned, rollback_dir)
+    };
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    )))]
+    let pinned = ir_core::io::PinnedOutput::prepare(&dest, WritePolicy::Replace).map_err(|e| {
+        cleanup_created(created_dir);
+        BlindSpecError::new(format!("cannot pin {}: {e}", dest.display()))
+    })?;
+
     let pinned_target = pinned.pinned_parent().join(pinned.leaf());
     if let Ok(meta) = fs::symlink_metadata(&pinned_target)
         && (meta.file_type().is_symlink() || meta.file_type().is_dir())
     {
+        cleanup_created(created_dir);
         return Err(BlindSpecError::new(format!(
             "refusing unsafe certificate target {}",
             dest.display()
         )));
     }
-    let dest_id = ir_core::io::path_identity(&dest).ok();
-    for input in protected_inputs {
-        if pinned.aliases_path(input) {
+    for (input, targets) in &chained_targets {
+        if pinned.aliases_path(input) || targets.iter().any(|t| pinned.aliases_path(t)) {
+            cleanup_created(created_dir);
             return Err(BlindSpecError::new(format!(
                 "certificate path {} aliases subject input {}",
                 dest.display(),
                 input.display()
             )));
         }
-        if let Ok(meta) = fs::symlink_metadata(input)
-            && meta.file_type().is_symlink()
-            && let Ok(link_target) = fs::read_link(input)
-        {
-            let resolved_link = if link_target.is_absolute() {
-                link_target
-            } else {
-                input.parent().unwrap_or(Path::new(".")).join(link_target)
-            };
-            if let (Some(want), Ok(got)) = (&dest_id, ir_core::io::path_identity(&resolved_link))
-                && want == &got
-            {
-                return Err(BlindSpecError::new(format!(
-                    "certificate path {} aliases symlink input {}",
-                    dest.display(),
-                    input.display()
-                )));
-            }
-        }
     }
-    pinned
-        .write_atomic_bytes(bytes)
-        .map_err(|e| BlindSpecError::new(format!("cannot write {}: {e}", dest.display())))?;
-    Ok(CERTIFICATE_FILENAME.to_owned())
+    pinned.write_atomic_bytes(bytes).map_err(|e| {
+        cleanup_created(created_dir);
+        BlindSpecError::new(format!("cannot write {}: {e}", dest.display()))
+    })?;
+    Ok(PublishedCertificate {
+        relative_path: CERTIFICATE_FILENAME.to_owned(),
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        ))]
+        parent_dir: rollback_dir,
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        )))]
+        fallback_path: dest,
+    })
 }
 
 /// Validate strict hex witness encoding and length bounds against `spec`.
@@ -1330,7 +1513,8 @@ mod tests {
         assert!(write_certificate_atomic(&traversal, b"data").is_err());
         assert!(!new_sub.exists());
 
-        // Dangling symlink protected input pointing to destination must also be rejected.
+        // Dangling symlink protected input (1-hop, 2-hop chained, relative, and loop)
+        // must be rejected without creating `nonexist_dir`.
         #[cfg(unix)]
         {
             let nonexist_dir = dir.join("dangling_cache");
@@ -1340,6 +1524,26 @@ mod tests {
             assert!(
                 write_certificate_atomic_for_inputs(&nonexist_dir, b"data", &[&dangling]).is_err()
             );
+            assert!(!nonexist_dir.exists());
+
+            let chained_dir = dir.join("chained_cache");
+            let hop1 = dir.join("hop1");
+            let hop2 = dir.join("hop2");
+            std::os::unix::fs::symlink(
+                Path::new("chained_cache").join(CERTIFICATE_FILENAME),
+                &hop2,
+            )
+            .expect("relative hop2");
+            std::os::unix::fs::symlink(Path::new("hop2"), &hop1).expect("relative hop1");
+            assert!(write_certificate_atomic_for_inputs(&chained_dir, b"data", &[&hop1]).is_err());
+            assert!(!chained_dir.exists());
+
+            let loop_a = dir.join("loop_a");
+            let loop_b = dir.join("loop_b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).expect("loop a");
+            std::os::unix::fs::symlink(&loop_a, &loop_b).expect("loop b");
+            assert!(write_certificate_atomic_for_inputs(&chained_dir, b"data", &[&loop_a]).is_err());
+            assert!(!chained_dir.exists());
         }
 
         // Omitted requested_domain_max_len must be rejected (explicit null stays allowed).
