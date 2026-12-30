@@ -135,6 +135,8 @@ pub struct Ledger {
     pub cumulative: Work,
     pub live_bytes: u64,
     pub high_water_bytes: u64,
+    /// Missing seed history makes failure novelty uncertain, not work infeasible.
+    pub novelty_seed_skipped: bool,
     held: [Work; 4],
     reserved: [Work; 4],
 }
@@ -154,6 +156,7 @@ impl Ledger {
             cumulative: Work::ZERO,
             live_bytes: 0,
             high_water_bytes: 0,
+            novelty_seed_skipped: false,
         })
     }
 
@@ -674,7 +677,10 @@ impl Scheduler {
                 None
             };
             let memory = Resource::RetainedStateBytes;
-            let novel = failure.is_some_and(|(key, _)| !self.failures.contains(&key));
+            // An unindexed seed can be evicted and then replayed under another
+            // candidate. Keep accepting evidence, but never reward uncertain novelty.
+            let novel = !self.ledger.novelty_seed_skipped
+                && failure.is_some_and(|(key, _)| !self.failures.contains(&key));
             if novel {
                 if unit.allowance.get(memory).saturating_sub(record) < KEY_BYTES
                     || self.ledger.remaining(memory).saturating_sub(unpublished) < KEY_BYTES
@@ -761,7 +767,6 @@ impl Scheduler {
         let memory = Resource::RetainedStateBytes;
         self.ledger.live_bytes = u64::try_from(store.retained_bytes()).unwrap_or(u64::MAX);
         self.ledger.high_water_bytes = self.ledger.live_bytes;
-        let mut seed_exhausted = false;
         if workers != 0
             && !self.pending.is_empty()
             && self.ledger.live_bytes <= self.ledger.limit.get(memory)
@@ -771,7 +776,9 @@ impl Scheduler {
                     let key = FailureKey::of(failure);
                     if !self.failures.contains(&key) {
                         if self.ledger.available(memory, None) < KEY_BYTES {
-                            seed_exhausted = true;
+                            // Every key costs the same. No further seed can fit;
+                            // leave the protected pools available for dispatch.
+                            self.ledger.novelty_seed_skipped = true;
                             break;
                         }
                         self.ledger.charge_key(KEY_BYTES, 0);
@@ -784,7 +791,7 @@ impl Scheduler {
             if workers == 0 {
                 break Stop::Error(ScheduleError::InvalidProfile);
             }
-            if seed_exhausted || self.ledger.live_bytes > self.ledger.limit.get(memory) {
+            if self.ledger.live_bytes > self.ledger.limit.get(memory) {
                 break Stop::Exhausted {
                     unit: None,
                     limit: Limit::Resource(memory),

@@ -35,8 +35,8 @@ pub struct ExperimentScope {
 /// A successful export keeps the binding on the borrowed witness.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvidenceScope<W = ()> {
-    pub(crate) scope: ExperimentScope,
-    pub(crate) witness: W,
+    scope: ExperimentScope,
+    witness: W,
 }
 
 impl From<ExperimentScope> for EvidenceScope {
@@ -59,9 +59,14 @@ impl<W> EvidenceScope<W> {
 }
 
 impl<'a, W> EvidenceScope<&'a W> {
-    /// Only a scope-checked export, never a raw store record, exposes the token.
-    pub fn witness(&self) -> &'a W {
-        self.witness
+    /// Recheck at consumption: an exported handle can cross subjects. The
+    /// reachability token binds phase/domain/epoch, not image or memory, so
+    /// the evidence bus must enforce the full scope before releasing it.
+    pub fn witness(&self, expected: &EvidenceScope) -> Result<&'a W, EvidenceError> {
+        if self.scope != expected.scope {
+            return Err(EvidenceError::WrongScope);
+        }
+        Ok(self.witness)
     }
 }
 
@@ -748,7 +753,10 @@ mod tests {
         let expected = EvidenceScope::from(scope);
         let exported = db.view().exclusion(id, 8, &expected).expect("predicate");
         assert_eq!(exported.scope(), scope);
-        assert_eq!(exported.witness().key(), key);
+        assert_eq!(
+            exported.witness(&expected).expect("same subject").key(),
+            key
+        );
         assert_eq!(
             db.view().exclusion(id, 9, &expected),
             Err(EvidenceError::InvalidDependency)
@@ -763,6 +771,10 @@ mod tests {
                 ..scope
             },
         ] {
+            assert_eq!(
+                exported.witness(&changed.into()),
+                Err(EvidenceError::WrongScope)
+            );
             assert_eq!(
                 db.view().exclusion(id, 8, &changed.into()),
                 Err(EvidenceError::WrongScope)

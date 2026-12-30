@@ -1381,7 +1381,10 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
         .id;
     let exported = db.view().entry(reached, &expected).expect("entry");
     assert_eq!(exported.scope(), scope());
-    assert_eq!(exported.witness().trace_id(), 2);
+    assert_eq!(
+        exported.witness(&expected).expect("entry scope").trace_id(),
+        2
+    );
     assert_eq!(
         db.view().entry(model, &expected),
         Err(EvidenceError::InvalidDependency)
@@ -1398,7 +1401,13 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
         .id;
     let exported = db.view().difference(difference, &expected).expect("paired");
     assert_eq!(exported.scope(), scope());
-    assert_eq!(exported.witness().word_bytes(), b"ok");
+    assert_eq!(
+        exported
+            .witness(&expected)
+            .expect("paired scope")
+            .word_bytes(),
+        b"ok"
+    );
     let raw = db
         .insert(word(b"ok"), Retention::Reusable)
         .expect("word")
@@ -1514,6 +1523,12 @@ fn witness_exports_require_the_consumers_subject_even_with_matching_phase_and_do
         .insert(Evidence::Paired(paired), Retention::Pinned)
         .expect("admitted")
         .id;
+    let original = EvidenceScope::from(scope());
+    let entry = db.view().entry(entry_id, &original).expect("exported");
+    let pair = db
+        .view()
+        .difference(paired_id, &original)
+        .expect("exported");
     for other in [
         ExperimentScope {
             problem: ProblemId(42),
@@ -1533,6 +1548,8 @@ fn witness_exports_require_the_consumers_subject_even_with_matching_phase_and_do
         },
     ] {
         let expected = EvidenceScope::from(other);
+        assert_eq!(entry.witness(&expected), Err(EvidenceError::WrongScope));
+        assert_eq!(pair.witness(&expected), Err(EvidenceError::WrongScope));
         assert_eq!(
             db.view().entry(entry_id, &expected),
             Err(EvidenceError::WrongScope)
@@ -2043,23 +2060,65 @@ fn unowned_novelty_seeds_cannot_consume_any_protected_pool_floor() {
     let key = baseline.ledger.live_bytes - initial;
     assert!(key > 0);
     for headroom in [0, key - 1] {
-        let blocked = run(&mut db, headroom);
+        let protected = run(&mut db, headroom);
+        assert_eq!(protected.stop, Stop::Drained);
         assert_eq!(
-            blocked.stop,
-            Stop::Exhausted {
-                unit: None,
-                limit: Limit::Resource(memory)
-            }
+            protected.epochs[0].committed,
+            [(WorkId(1), Disposition::Finished)]
         );
-        assert!(blocked.epochs.is_empty());
-        assert_eq!(blocked.ledger.live_bytes, initial);
-        assert_eq!(blocked.ledger.high_water_bytes, initial);
-        assert_eq!(blocked.ledger.cumulative, Work::ZERO);
+        assert!(protected.ledger.novelty_seed_skipped);
+        assert_eq!(protected.ledger.live_bytes, initial);
+        assert_eq!(protected.ledger.high_water_bytes, initial + floor);
+        assert_eq!(protected.ledger.cumulative, Work::ZERO.with(memory, floor));
     }
     let exact = run(&mut db, key);
     assert_eq!(exact.stop, Stop::Drained);
+    assert!(!exact.ledger.novelty_seed_skipped);
     assert_eq!(exact.ledger.live_bytes, initial + key);
     assert_eq!(exact.ledger.high_water_bytes, initial + key + floor);
+}
+
+#[test]
+fn skipped_seed_replayed_after_eviction_cannot_earn_novelty() {
+    let memory = Resource::RetainedStateBytes;
+    let mut db = EvidenceStore::new(scope(), Epochs::default(), 1, 4096).expect("one slot");
+    db.insert(
+        Evidence::Failure(Box::new(failure(3, 5, 1))),
+        Retention::Reusable,
+    )
+    .expect("seed");
+    let size = u64::try_from(db.retained_bytes()).expect("record");
+    let mut profile = BatchProfile {
+        batch_size: 1,
+        ..Default::default()
+    };
+    profile.reserves[Pool::Certification as usize] = Work::ZERO.with(memory, size);
+    let mut engine = Scheduler::new(Work::ZERO.with(memory, 2 * size), profile).expect("budget");
+    for id in 1..=2 {
+        engine
+            .enqueue(WorkUnit {
+                stage: Stage::CheckCertificate,
+                allowance: Work::ZERO.with(memory, size),
+                ..unit(id, 1)
+            })
+            .expect("certificate");
+    }
+    let report = engine.run(&mut db, 1, |unit, _| {
+        let evidence = if unit.id == WorkId(1) {
+            word(b"evict")
+        } else {
+            Evidence::Failure(Box::new(failure(5, 3, 2)))
+        };
+        WorkResult {
+            evidence: Some((evidence, Retention::Reusable)),
+            ..WorkResult::finished(Work::ZERO)
+        }
+    });
+    assert_eq!(report.stop, Stop::Drained);
+    assert_eq!(report.epochs.len(), 2);
+    assert!(report.ledger.novelty_seed_skipped);
+    assert_eq!(report.ledger.live_bytes, size);
+    assert_eq!(report.progress[&FamilyId(1)].reusable_failures, 0);
 }
 
 #[test]
@@ -2174,15 +2233,11 @@ fn distinct_novelty_keys_remain_charged_after_record_eviction() {
             ..unit(1, 1)
         })
         .expect("work");
-    let report = engine.run(&mut seeded, 1, |_, _| panic!("seed keys are not free"));
-    assert_eq!(
-        report.stop,
-        Stop::Exhausted {
-            unit: None,
-            limit: Limit::Resource(memory)
-        }
-    );
+    let report = engine.run(&mut seeded, 1, |_, _| WorkResult::finished(Work::ZERO));
+    assert_eq!(report.stop, Stop::Drained);
+    assert!(report.ledger.novelty_seed_skipped);
     assert_eq!(report.ledger.live_bytes, size);
+    assert_eq!(report.ledger.cumulative, Work::ZERO);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
