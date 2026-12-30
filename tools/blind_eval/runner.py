@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
+import tempfile
 import time
 from typing import Any
 
@@ -77,6 +79,34 @@ class EvalReport:
     rejected_count: int
     records_by_arm: dict[str, tuple[AdjudicatedRecord, ...]]
     any_release_blocker: bool
+
+
+def _checked_abs_root(path: Path, label: str) -> Path:
+    """Make `path` absolute without collapsing `link/..` or following a final symlink."""
+    if ".." in path.parts:
+        raise SchemaError(f"refusing parent-traversal component in {label}: {path}")
+    if path.is_symlink():
+        raise SchemaError(f"refusing symlink {label}: {path}")
+    return path if path.is_absolute() else (Path.cwd() / path)
+
+
+def _read_regular_nofollow(path: Path) -> bytes:
+    """Open and read a regular file without following symlinks or blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _index_subject(
@@ -153,13 +183,8 @@ def run_blind_eval(
     if not arms:
         raise SchemaError("at least one arm is required")
 
-    # Use abspath (not resolve) on roots so downstream symlink rejections still fire.
-    if cache_root.is_symlink():
-        raise SchemaError(f"refusing symlink cache_root {cache_root}")
-    if corpus.private_root.is_symlink():
-        raise SchemaError(f"refusing symlink private_root {corpus.private_root}")
-    abs_cache_root = Path(os.path.abspath(cache_root))
-    abs_private_root = Path(os.path.abspath(corpus.private_root))
+    abs_cache_root = _checked_abs_root(cache_root, "cache_root")
+    abs_private_root = _checked_abs_root(corpus.private_root, "private_root")
     selected = corpus.tasks if tasks is None else tasks
     expected_ids = frozenset(ct.task.task_id for ct in selected)
 
@@ -183,9 +208,7 @@ def run_blind_eval(
         for ct in selected:
             pub = ct.task
             binding = pub.binding
-            if ct.public_dir.is_symlink():
-                raise CorpusValidationError(f"refusing symlink public_dir {ct.public_dir}")
-            abs_pub_dir = Path(os.path.abspath(ct.public_dir))
+            abs_pub_dir = _checked_abs_root(ct.public_dir, "public_dir")
             cache_manifest = prepare_arm_cache(abs_cache_root, arm, pub.task_id)
             cdir = cache_manifest.cache_dir
             if cdir.is_symlink():
@@ -229,7 +252,7 @@ def run_blind_eval(
                     continue
                 accessed.append(str(raw_elf))
                 try:
-                    raw_bytes = raw_elf.read_bytes()
+                    raw_bytes = _read_regular_nofollow(raw_elf)
                 except OSError as exc:
                     indexed_fail += 1
                     all_indexed = False
@@ -262,18 +285,16 @@ def run_blind_eval(
                     )
                     continue
 
-                # Write verified bytes to a private 0o400 snapshot so the indexer
-                # inspects the exact bytes that passed the SHA-256 check (no TOCTOU).
-                snap_path = cdir / f"s{idx}.input.bin"
-                snap_path.write_bytes(raw_bytes)
-                os.chmod(snap_path, 0o400)
+                # Write verified bytes into an exclusive 0o700 temp directory (not the
+                # shared cache directory) so another cache writer cannot swap the file.
                 subjects_attempted += 1
-                try:
+                with tempfile.TemporaryDirectory(prefix="blind-idx-") as snap_dir:
+                    snap_path = Path(snap_dir) / f"s{idx}.input.bin"
+                    snap_path.write_bytes(raw_bytes)
+                    os.chmod(snap_path, 0o400)
                     status, dt, sz, prof = _index_subject(
                         resolved_bin, snap_path, subj.entry_pc, cdir, f"s{idx}", remaining_s
                     )
-                finally:
-                    snap_path.unlink(missing_ok=True)
                 total_wall += dt
                 total_idx_bytes += sz
                 index_times.append(dt)
